@@ -15,6 +15,7 @@ import {
   forgetBoard,
   loadBoards,
   pickBleBoard,
+  pickWifiBoard,
   registerWifi,
   rememberBoard,
   uidForDevice,
@@ -175,6 +176,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           return;
         }
         device = typed;
+      } else if (pick.device === WIFI_SCAN) {
+        const found = await pickWifiBoard(bridge);
+        if (!found) {
+          return;
+        }
+        device = found;
       } else if (pick.device === BLE_SCAN) {
         const found = await pickBleBoard(bridge);
         if (!found) {
@@ -751,6 +758,8 @@ type PortPickItem = vscode.QuickPickItem & { device: string };
 const WIFI_ADDRESS = "wifi:address";
 /** The picker's "scan for Bluetooth boards" entry. */
 const BLE_SCAN = "ble:scan";
+/** The picker's "look for Wi-Fi boards on this network" entry. */
+const WIFI_SCAN = "wifi:scan";
 
 function serialSection(items: PortPickItem[]): PortPickItem[] {
   if (!items.length) {
@@ -775,6 +784,11 @@ function wifiQuickPicks(lastDevice: string | undefined): PortPickItem[] {
   return [
     { label: "Wi-Fi (WebREPL)", kind: vscode.QuickPickItemKind.Separator, device: "" },
     ...rows,
+    {
+      label: "$(search) Look for Wi-Fi boards…",
+      description: "boards in Home on this network, over SSDP",
+      device: WIFI_SCAN,
+    },
     {
       label: "$(edit) Type a Wi-Fi address…",
       description: "IP or NAME.local",

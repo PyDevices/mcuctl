@@ -491,6 +491,38 @@ export async function pickBleBoard(bridge: SidecarBridge): Promise<string | unde
   return trimmed ? `ble://${trimmed}` : undefined;
 }
 
+/** The boards on this network that answer over SSDP; their ws:// device, or undefined. */
+export async function pickWifiBoard(bridge: SidecarBridge): Promise<string | undefined> {
+  type Item = vscode.QuickPickItem & { device?: string };
+  let items: Item[] = [];
+  try {
+    const found = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: "mcuctl: looking for Wi-Fi boards (2 s)…" },
+      () => bridge.scanSsdp(2)
+    );
+    items = found.map((b) => ({
+      label: `$(radio-tower) ${b.name}`,
+      description: b.device,
+      device: b.device,
+    }));
+  } catch (e: any) {
+    void vscode.window.showWarningMessage(`mcuctl: Wi-Fi scan failed: ${e?.message || e}`);
+    return undefined;
+  }
+  if (!items.length) {
+    void vscode.window.showInformationMessage(
+      "mcuctl: no board answered. A board in Home lists itself when its Settings' Network folder " +
+        "switch is on and WebREPL runs. Type its address instead."
+    );
+    return undefined;
+  }
+  const pick = await vscode.window.showQuickPick(items, {
+    title: "Connect over Wi-Fi",
+    placeHolder: "Board",
+  });
+  return pick?.device;
+}
+
 /** The typed-address box, with an mDNS look-up for NAME.local names. */
 export async function askWifiAddress(bridge: SidecarBridge): Promise<string | undefined> {
   const value = await vscode.window.showInputBox({

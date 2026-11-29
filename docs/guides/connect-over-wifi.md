@@ -73,6 +73,7 @@ from its own `secrets.py` as above.
 ```bash
 mcuctl wifi boards                          # boards mcuctl has seen with Wi-Fi up
 mcuctl wifi find mpy-board                # NAME.local by mDNS, best effort
+mcuctl wifi scan                          # boards on this network that answer over SSDP
 mcuctl exec -d ws://BOARD-IP "print('hello')"
 mcuctl put -r -d ws://BOARD-IP lib /lib
 mcuctl get -r -d ws://BOARD-IP /lib ./lib-copy
@@ -81,6 +82,14 @@ mcuctl get -r -d ws://BOARD-IP /lib ./lib-copy
 A serial connect to a board with Wi-Fi up records it under `wifiBoards` in
 `~/.mcuctl/config.json`, and that is where the Connect lists get their names.
 You can also type an address, or a `NAME.local` that mcuctl looks up by mDNS.
+
+**Look for Wi-Fi boards…** in the Connect list (or `mcuctl wifi scan`) asks the
+network instead, over SSDP, and lists every board that answers with WebREPL on,
+by name, including ones mcuctl has never seen. An OmniPython board in Home, on
+firmware with OmniPython's `ssdp` module, answers while its Settings app's
+Network folder switch is on, which it is by default. The same board shows in the Network folder of Windows' File Explorer.
+From WSL the answers reach only a Windows Python, which is what the editor's
+sidecar runs on there.
 A board keeps every address you reach it at, and its password works at each of
 them, including a new name that resolves to an address it already has.
 
