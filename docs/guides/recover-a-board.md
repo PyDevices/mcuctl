@@ -150,7 +150,10 @@ driver, the same as Disable and Enable in Device Manager. Find the id with
 port number. A CH343 has no download mode to re-enumerate into, so a node that
 is gone afterwards is a failure (exit 6) for it, not a success. A restart
 reloads the driver, the usual cause; if the port still refuses opens, the
-bridge itself needs unplugging.
+bridge itself needs unplugging. On a bridge behind a hub the restart has also
+taken the node off Windows altogether (a failed enumeration on the hub, no COM
+port), which only a replug cleared. A native-USB board and an RP2040 came back
+at once on the same task.
 
 `--instance` exits non-zero when the restart didn't leave a reachable board,
 and `taskResult` says which wall it hit:
