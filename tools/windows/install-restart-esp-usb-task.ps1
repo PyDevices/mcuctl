@@ -1,4 +1,8 @@
-# Install (or repair) the no-UAC ESP32 / CH343 USB recovery: run this ONCE, elevated.
+# Install (or repair) the no-UAC USB board recovery: run this ONCE, elevated.
+#
+# It covers every USB board, current and future: whatever presents a serial
+# port, a failed enumeration, or a known board maker's bootloader (see
+# usb-board-rule.ps1). Hubs, disks, cameras and the like are refused.
 #
 # Restarting a USB device node needs elevation, and an unattended session has
 # nobody to click a UAC prompt. The way round that is a scheduled task running
@@ -23,13 +27,17 @@ param(
     # Administrator-writable only. This is where the code goes.
     [string]$InstallDir = (Join-Path $env:ProgramFiles 'mcuctl'),
     # User-writable. This is where the data goes.
-    [string]$RequestDir = (Join-Path $env:ProgramData 'mcuctl')
+    [string]$RequestDir = (Join-Path $env:ProgramData 'mcuctl'),
+    # The task this one replaced, from before the rename. Removed if present.
+    [string]$OldTaskName = 'mpftp-restart-esp-usb'
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $source = Join-Path $PSScriptRoot 'restart-esp-usb.ps1'
+$ruleSource = Join-Path $PSScriptRoot 'usb-board-rule.ps1'
+$ruleTarget = Join-Path $InstallDir 'usb-board-rule.ps1'
 $target = Join-Path $InstallDir 'restart-esp-usb.ps1'
 $logPath = Join-Path $InstallDir 'restart-esp-usb.log'
 $requestPath = Join-Path $RequestDir 'restart-esp-usb.target'
@@ -42,9 +50,11 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
         "Right-click PowerShell, Run as administrator, then run this file again.")
     exit 1
 }
-if (-not (Test-Path -LiteralPath $source)) {
-    Write-Error "cannot find the recovery script next to this installer: $source"
-    exit 1
+foreach ($f in $source, $ruleSource) {
+    if (-not (Test-Path -LiteralPath $f)) {
+        Write-Error "cannot find $f next to this installer"
+        exit 1
+    }
 }
 
 $RIGHTS = [System.Security.AccessControl.FileSystemRights]
@@ -124,6 +134,8 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Set-AdminOnlyAcl -Path $InstallDir
 Copy-Item -LiteralPath $source -Destination $target -Force
 Write-Output "installed  $target  (Administrators/SYSTEM write, Users read+execute)"
+Copy-Item -LiteralPath $ruleSource -Destination $ruleTarget -Force
+Write-Output "installed  $ruleTarget  (the one rule for what counts as a board; other elevated USB tasks read it too)"
 
 if (-not (Test-Path -LiteralPath $logPath)) {
     New-Item -ItemType File -Force -Path $logPath | Out-Null
@@ -172,8 +184,8 @@ $settings.AllowDemandStart = $true
 
 Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $taskPrincipal `
     -Settings $settings -Description (
-    'mcuctl#31: restart one Espressif or WCH CH343 USB device node named by ' + $requestPath +
-    '. Recovers an ESP32-S3 wedged by machine.bootloader(), or a CH343 port answering Incorrect function, without a UAC prompt.') -Force | Out-Null
+    'mcuctl#31: restart one USB board (a device presenting a serial port, a failed enumeration, or a board maker bootloader) named by ' + $requestPath +
+    '. Recovers an ESP32-S3 wedged by machine.bootloader(), or a serial port answering Incorrect function, without a UAC prompt.') -Force | Out-Null
 Write-Output "registered task '$TaskName' -> $target"
 
 # Let ordinary accounts start it, which is the entire point. This is the
@@ -188,6 +200,27 @@ try {
     Write-Output "task security  Administrators/SYSTEM full, Authenticated Users read+run"
 } catch {
     Write-Output "task security  left at the default (could not set it: $($_.Exception.Message))"
+}
+
+# ----------------------------------------------- remove what this one replaced
+
+if (Get-ScheduledTask -TaskName $OldTaskName -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskName $OldTaskName -Confirm:$false
+    Write-Output "removed    old task '$OldTaskName'"
+} else {
+    Write-Output "old task   '$OldTaskName' is not registered"
+}
+foreach ($old in (Join-Path $env:ProgramFiles 'mpftp'), (Join-Path $env:ProgramData 'mpftp')) {
+    if (Test-Path -LiteralPath $old) {
+        try {
+            & takeown.exe /f $old /r /d y 2>&1 | Out-Null
+            & icacls.exe $old /grant 'BUILTIN\Administrators:(OI)(CI)F' /t 2>&1 | Out-Null
+            Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction Stop
+            Write-Output "removed    old folder $old"
+        } catch {
+            Write-Output "note: could not remove old folder $old ($($_.Exception.Message)); harmless, nothing runs from it"
+        }
+    }
 }
 
 # ------------------------------------------------------------- prove the wiring
@@ -234,6 +267,28 @@ if ($LASTEXITCODE -ne 4) {
     exit 1
 }
 Write-Output "self-check  a ROM download mode instance id (MAC with colons) passes the allow-list (exit 4, no such device)"
+
+# A device that is not a board must never be restartable. The rule reads what
+# is attached right now, so check it against the real thing: no hub may be
+# allowed, and at least one board must be (a bench with none attached is the
+# only way this fails honestly -- then plug one in and run this again).
+$listing = @(& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $target -List)
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "self-check failed: -List exited $LASTEXITCODE"
+    exit 1
+}
+$boards = @($listing | Where-Object { $_ -match '\|True\|' })
+$refused = @($listing | Where-Object { $_ -match '\|False\|' })
+$hubsAllowed = @($listing | Where-Object { $_ -match '\|True\|a hub\|' })
+if ($hubsAllowed.Count -gt 0) {
+    Write-Error "self-check failed: the rule allows a hub: $($hubsAllowed -join '; ')"
+    exit 1
+}
+if ($boards.Count -eq 0) {
+    Write-Error "self-check failed: the rule found no board among the attached USB devices ($($listing.Count) nodes listed)"
+    exit 1
+}
+Write-Output ("self-check  the rule calls {0} attached USB nodes boards and refuses {1} (hubs, disks, cameras, phones and so on)" -f $boards.Count, $refused.Count)
 
 if (-not (Test-Path -LiteralPath $keep)) {
     Write-Error "self-check failed: $keep is missing, so the request directory could be emptied and converted into a junction"

@@ -21,10 +21,18 @@ param(
     [Parameter(Mandatory = $true)][string]$Calls,
     [Parameter(Mandatory = $true)][string]$Log,
     # Which device the script is asked to restart; an Espressif board by default.
-    [string]$InstanceId = 'USB\VID_303A&PID_4003\D0UB1E0000000000'
+    [string]$InstanceId = 'USB\VID_303A&PID_4003\D0UB1E0000000000',
+    # What the pretend node is: its own class and service, and the class of its
+    # one interface child ('' for none). The rule judges a device by these.
+    [string]$DeviceClass = 'USB',
+    [string]$DeviceService = 'usbccgp',
+    [string]$ChildClass = ''
 )
 
 $script:DoubleCalls = $Calls
+$script:DoubleClass = $DeviceClass
+$script:DoubleService = $DeviceService
+$script:DoubleChildClass = $ChildClass
 $script:DoubleScenario = $Scenario
 $script:DoubleProblem = if ($Scenario -eq 'disabled') { 'CM_PROB_DISABLED' } else { 'CM_PROB_NONE' }
 # Set by the `gone-after` scenario once the restart has been done: the node is
@@ -39,9 +47,19 @@ function Note-Call {
 function Get-PnpDevice {
     if ($script:DoubleAbsent) { return }
     [pscustomobject]@{
+        Class        = $script:DoubleClass
+        Service      = $script:DoubleService
         FriendlyName = 'a test double'
         Status       = if ($script:DoubleProblem -eq 'CM_PROB_NONE') { 'OK' } else { 'Error' }
         Problem      = $script:DoubleProblem
+    }
+}
+
+# The interface children the rule looks for, in the one snapshot it takes.
+function Get-CimInstance {
+    if ($script:DoubleChildClass) {
+        $v, $p = [regex]::Match($InstanceId, 'VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})').Groups[1..2] | ForEach-Object { $_.Value }
+        [pscustomobject]@{ DeviceID = ('USB\VID_{0}&PID_{1}&MI_00\6&DOUBLE&0&0000' -f $v, $p); PNPClass = $script:DoubleChildClass; Status = 'OK'; Name = 'a test double child' }
     }
 }
 

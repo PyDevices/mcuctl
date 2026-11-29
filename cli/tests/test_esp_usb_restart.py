@@ -41,6 +41,7 @@ from unittest import mock
 from mcuctl import espusb
 
 REPO_SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "windows" / "restart-esp-usb.ps1"
+REPO_RULE = REPO_SCRIPT.with_name("usb-board-rule.ps1")
 
 TEMBED = r"USB\VID_303A&PID_4003\3485186BFCAC0000"
 ABSENT = r"USB\VID_303A&PID_4003\DEADBEEFDEADBEEF"
@@ -52,6 +53,10 @@ ROM_MODE_MI_CHILD = r"USB\VID_303A&PID_0009&MI_00\48:27:E2:E9:B0:10"
 CH343_MI_CHILD = r"USB\VID_1A86&PID_55D2&MI_00\6&1B2C3D4&0&0000"
 FTDI = r"USB\VID_0403&PID_6001\A50285BI"
 CP210X = r"USB\VID_10C4&PID_EA60\0001"
+CAMERA = r"USB\VID_046D&PID_08B6\6F56735F"
+HUB = r"USB\VID_05E3&PID_0610\7&1A4B7DB1&0&1"
+SOMEONES_BOARD = r"USB\VID_9999&PID_0001\NEWBOARD01"
+FAILED_ENUMERATION = r"USB\VID_0000&PID_0002\A&133C3FF6&0&3"
 MI_CHILD = r"USB\VID_303A&PID_4003&MI_00\6&BFF214A&0&0000"
 
 
@@ -67,12 +72,12 @@ class ValidateInstanceIdTests(unittest.TestCase):
     def test_a_ch343_parent_is_accepted(self):
         self.assertEqual(espusb.validate_instance_id(CH343), CH343)
 
-    def test_another_vendor_is_refused(self):
-        # A VID check is what keeps every other bridge out. Only Espressif and
-        # WCH are on the list; FTDI and Silicon Labs are not.
-        for other in (FTDI, CP210X):
-            with self.assertRaises(ValueError):
-                espusb.validate_instance_id(other)
+    def test_any_vendors_parent_node_has_the_right_shape(self):
+        # Shape only: whether the device is a board is decided on Windows, from
+        # what it presents, so a board from a vendor nobody listed is not turned
+        # away here.
+        for other in (FTDI, CP210X, SOMEONES_BOARD, FAILED_ENUMERATION):
+            self.assertEqual(espusb.validate_instance_id(other), other)
 
     def test_a_ch343_mi_child_is_refused(self):
         with self.assertRaises(ValueError):
@@ -227,6 +232,7 @@ class _StagedScript:
         local = espusb._win_to_local(cls.work)
         local.mkdir(parents=True, exist_ok=True)
         shutil.copy(REPO_SCRIPT, local / "restart-esp-usb.ps1")
+        shutil.copy(REPO_RULE, local / "usb-board-rule.ps1")
         cls.script = cls.work + r"\restart-esp-usb.ps1"
 
     def _run_path(self, win_request: str) -> int:
@@ -281,9 +287,11 @@ class DryRunRefusalTests(_StagedScript, unittest.TestCase):
         self.assertEqual(self._run(""), 2)
         self.assertEqual(self._run("   \n\n"), 2)
 
-    def test_another_vendors_device_is_refused(self):
-        self.assertEqual(self._run(FTDI + "\n"), 3)
-        self.assertEqual(self._run(CP210X + "\n"), 3)
+    def test_any_vendors_absent_device_gets_past_the_shape_check(self):
+        # What the device presents decides whether it is a board, so an id that
+        # is not attached stops at the presence check (4), not the rule (3).
+        self.assertEqual(self._run(FTDI + "\n"), 4)
+        self.assertEqual(self._run(CP210X + "\n"), 4)
 
     def test_a_ch343_id_passes_the_allow_list(self):
         # Well-formed, absent: past the allow-list (not 3) and stopped at the
@@ -460,7 +468,8 @@ class _PlaysScenarios(_StagedScript):
         super().setUpClass()
         shutil.copy(cls.DOUBLES, espusb._win_to_local(cls.work) / "esp_usb_doubles.ps1")
 
-    def _play(self, scenario: str, instance_id: str | None = None) -> tuple[int, list[str]]:
+    def _play(self, scenario: str, instance_id: str | None = None, *, device_class: str | None = None,
+              service: str | None = None, child_class: str | None = None) -> tuple[int, list[str]]:
         calls = espusb._win_to_local(self.work) / "doubles.calls"
         log = espusb._win_to_local(self.work) / "doubles.log"
         # Delete before the run, both of them: a transcript left by the last
@@ -476,7 +485,10 @@ class _PlaysScenarios(_StagedScript):
              "-Scenario", scenario,
              "-Calls", self.work + r"\doubles.calls",
              "-Log", self.work + r"\doubles.log",
-             *(["-InstanceId", instance_id] if instance_id else [])],
+             *(["-InstanceId", instance_id] if instance_id else []),
+             *(["-DeviceClass", device_class] if device_class else []),
+             *(["-DeviceService", service] if service else []),
+             *(["-ChildClass", child_class] if child_class else [])],
             capture_output=True, text=True,
         )
         seen = calls.read_text(encoding="utf-8-sig").split("\n") if calls.exists() else []
@@ -555,6 +567,59 @@ class ACh343Restart(_PlaysScenarios, unittest.TestCase):
         code, calls = self._play("disabled", CH343)
         self.assertEqual(code, 0)
         self.assertEqual(calls, ["pnputil /enable-device", "pnputil /restart-device"])
+
+
+@unittest.skipIf(_powershell() is None, "needs Windows PowerShell (interop from WSL)")
+class ABoardIsWhatItPresents(_PlaysScenarios, unittest.TestCase):
+    """The rule judges the live device, not a list of vendors.
+
+    Any device that presents a serial port is restarted, from a vendor nobody
+    listed too. Hubs, disks, sound cards, cameras and input devices are refused
+    and never touched (no pnputil call at all). A board maker's bootloader with
+    no serial port, and a failed enumeration, are restarted.
+    """
+
+    RESTARTED = ["pnputil /restart-device"]
+
+    def test_a_serial_bridge_from_an_unlisted_vendor_is_restarted(self):
+        code, calls = self._play("healthy", SOMEONES_BOARD, device_class="Ports", service="newbridge")
+        self.assertEqual((code, calls), (0, self.RESTARTED))
+
+    def test_a_composite_with_a_serial_interface_is_restarted(self):
+        code, calls = self._play("healthy", SOMEONES_BOARD, child_class="Ports")
+        self.assertEqual((code, calls), (0, self.RESTARTED))
+
+    def test_a_cp210x_and_an_ftdi_are_restarted(self):
+        for dev in (CP210X, FTDI):
+            code, calls = self._play("healthy", dev, device_class="Ports")
+            self.assertEqual((code, calls), (0, self.RESTARTED), dev)
+
+    def test_a_board_makers_bootloader_with_no_serial_port_is_restarted(self):
+        # A UF2 drive: Adafruit's vendor id and a disk, no COM port.
+        code, calls = self._play("healthy", r"USB\VID_239A&PID_0015\UF2BOOT", child_class="DiskDrive")
+        self.assertEqual((code, calls), (0, self.RESTARTED))
+
+    def test_a_failed_enumeration_is_restarted_and_may_come_back_as_something_else(self):
+        code, calls = self._play("healthy", FAILED_ENUMERATION)
+        self.assertEqual((code, calls), (0, self.RESTARTED))
+        code, _ = self._play("gone-after", FAILED_ENUMERATION)
+        self.assertEqual(code, 0)
+
+    def test_a_camera_is_refused_and_not_touched(self):
+        code, calls = self._play("healthy", CAMERA, child_class="Camera")
+        self.assertEqual((code, calls), (3, []))
+        self.assertIn("not a board", self._doubles_log())
+
+    def test_a_sound_card_a_keyboard_and_a_disk_are_refused(self):
+        for child in ("MEDIA", "HIDClass", "Keyboard", "DiskDrive", "Net", "Bluetooth"):
+            code, calls = self._play("healthy", SOMEONES_BOARD, child_class=child)
+            self.assertEqual((code, calls), (3, []), child)
+
+    def test_a_hub_is_refused_even_from_a_board_makers_vendor_id(self):
+        for hub in (HUB, r"USB\VID_303A&PID_9999\HUBOFBOARDS"):
+            code, calls = self._play("healthy", hub, service="USBHUB3", child_class="Ports")
+            self.assertEqual((code, calls), (3, []), hub)
+        self.assertIn("a hub", self._doubles_log())
 
 
 @unittest.skipIf(_powershell() is None, "needs Windows PowerShell (interop from WSL)")

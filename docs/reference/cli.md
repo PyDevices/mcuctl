@@ -45,7 +45,7 @@ and exits non-zero.
 | `rtc [--set]` | Read the board clock, or set it to the host's UTC |
 | `monitor PORT` | Read-only console capture (`--seconds`, `--log-path`) |
 | `debug-tee` | Read-only tee of a second port that dies with the command; prefer `monitor` |
-| `usb-restart` | Windows: restart a wedged ESP32 or CH343 USB node (`--status`, `--list`, `--instance`) |
+| `usb-restart` | Windows: restart a board's wedged USB node, without elevation (`--status`, `--list` with `--all`, `--instance`) |
 
 ## Packages
 

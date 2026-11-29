@@ -1722,8 +1722,10 @@ def cmd_bootloader(ns: argparse.Namespace) -> None:
 
 
 def cmd_usb_restart(ns: argparse.Namespace) -> None:
-    """Re-enumerate an ESP32's USB node after `bootloader` wedges it, or restart a
-    CH343 USB-serial bridge whose COM port answers "Incorrect function" (mcuctl#31).
+    """Re-enumerate a board's USB node: an ESP32 wedged by `bootloader`, or any
+    USB-serial port that answers "Incorrect function" (mcuctl#31). Any device that
+    presents a serial port, a failed enumeration or a known board maker's
+    bootloader counts as a board; hubs, disks, cameras and the rest are refused.
 
     No board connection and no elevation: this drives the SYSTEM scheduled task
     that does the privileged part. --status first, always -- the task on a given
@@ -1732,10 +1734,16 @@ def cmd_usb_restart(ns: argparse.Namespace) -> None:
     from . import espusb
 
     if ns.list:
-        out({"devices": espusb.restartable_devices()})
+        out({"devices": espusb.usb_devices(include_refused=ns.all)})
         return
     if ns.status or not ns.instance:
         state = espusb.task_state()
+        if state["usable"] and not espusb.rule_installed():
+            state["usable"] = False
+            state["reason"] = (
+                "the task is installed but the board rule beside it is not, so every request exits 1. "
+                "Run tools/windows/install-restart-esp-usb-task.ps1 again from an administrator PowerShell."
+            )
         out(state)
         if not state["usable"]:
             raise SystemExit(1)
@@ -2902,18 +2910,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     ur = sub.add_parser(
         "usb-restart",
-        help="Windows: restart an ESP32 USB node wedged by `bootloader`, or a CH343 serial port that "
-        "answers 'Incorrect function' (no elevation)",
+        help="Windows: restart a board's USB node (an ESP32 wedged by `bootloader`, a serial port that "
+        "answers 'Incorrect function', a failed enumeration) without elevation",
     )
     ur.add_argument(
         "--instance",
-        help="Device instance id, e.g. 'USB\\VID_303A&PID_4003\\<serial>' (Espressif) or "
-        "'USB\\VID_1A86&PID_55D3\\<serial>' (CH343)",
+        help="Device instance id from --list, e.g. 'USB\\VID_303A&PID_4003\\<serial>'",
     )
     ur.add_argument(
         "--list",
         action="store_true",
-        help="List attached VID_303A (Espressif) and VID_1A86 (CH343) devices and their instance ids",
+        help="List the attached USB devices the recovery accepts, with their instance ids",
+    )
+    ur.add_argument(
+        "--all",
+        action="store_true",
+        help="With --list: include the devices it refuses (hubs, cameras, ...) and why",
     )
     ur.add_argument(
         "--status",
