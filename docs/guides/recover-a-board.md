@@ -95,13 +95,30 @@ plan around it:
 
 ```bash
 mcuctl usb-restart --status     # exits 1, and says why, if it would not work
-mcuctl usb-restart --list       # attached VID_303A (Espressif) and VID_1A86 (CH343) devices, with instance ids
+mcuctl usb-restart --list       # the attached USB devices it accepts, with instance ids
+mcuctl usb-restart --list --all # and the ones it refuses, with the reason
 mcuctl usb-restart --instance 'USB\VID_303A&PID_4003\<serial>'
 mcuctl usb-restart --instance 'USB\VID_1A86&PID_55D3\<serial>'   # a CH343 serial bridge
 ```
 
-It covers an Espressif board on its native USB (`VID_303A`) and a WCH CH343
-USB-serial bridge (`VID_1A86`), one per run and always by explicit instance id.
+It covers any USB board, one per run and always by explicit instance id. What
+counts as a board is decided from what the device presents, not from a list of
+vendors, so a board you buy next year is covered as it is:
+
+- a device that presents a serial port: a native-USB board (CDC), or a CH340,
+  CH343, CP210x, FTDI or Prolific bridge;
+- a failed enumeration (`Unknown USB Device`), so a board that came back broken
+  can be restarted;
+- a bootloader from a known board maker (Espressif, Adafruit, Raspberry Pi,
+  Arduino, Seeed, SparkFun and a few others), which covers a UF2 drive that has no
+  serial port, and the STM32, Teensy, NXP and SAM-BA bootloaders.
+
+Hubs, disks, sound cards, cameras, keyboards, phones and network adapters are
+refused and never touched. The rule is one file,
+[`tools/windows/usb-board-rule.ps1`](https://github.com/PyDevices/mcuctl/blob/main/tools/windows/usb-board-rule.ps1),
+and another elevated task on the same machine can read it instead of keeping a
+list of its own.
+
 An Espressif board in ROM download mode has no USB serial number, so Windows
 names the node after the chip's MAC address, colons included
 (`USB\VID_303A&PID_0009\48:27:E2:E9:B0:10`); `--list` prints it that way and
@@ -117,7 +134,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\<where you put it>\in
 ```
 
 It is idempotent, prints what it did, and checks its own registration before it
-returns. Until it has run, flashing an S3 over native USB may need a person
+returns, including a check against the devices attached at that moment that no
+hub is accepted and at least one board is. It also removes the task of an older
+name (`mpftp-restart-esp-usb`) if the machine has it. Until it has run, flashing an S3 over native USB may need a person
 nearby. `--status` reads the action the task is registered with, not just
 whether a task by that name exists, since `schtasks /run` reports success for
 starting a task, never for what it did.
@@ -140,7 +159,7 @@ and `taskResult` says which wall it hit:
 |---|---|
 | 0 | Restarted |
 | 2 | No request |
-| 3 | Request refused (for example a colon id on an older install) |
+| 3 | Request refused: malformed, or a device that is not a board (the transcript says which). A real board refused on an older install needs the installer run again |
 | 4 | No such device attached |
 | 5 | The restart itself failed |
 | 6 | The restart was accepted and the node came back not OK |
@@ -159,8 +178,9 @@ under a different PID: the id you name is absent just then. Run by hand,
 The task runs as SYSTEM, so it never executes anything an ordinary account can
 write. The script lives in `C:\Program Files\mcuctl`, and the only thing you write
 unprivileged is one instance id into `C:\ProgramData\mcuctl\restart-esp-usb.target`,
-which the script matches whole against an allow-list for a `VID_303A` or
-`VID_1A86` parent node, never evaluates, and deletes on read. It refuses a
+which the script matches whole against the shape of a USB parent node, judges
+against the live device with the board rule, never evaluates, and deletes on
+read. It refuses a
 request that is a symlink, a hard link, or under a reparse point. Malware
 already running as an administrator's desktop account has other ways up, and
 this doesn't stop it; the aim is to not add one.

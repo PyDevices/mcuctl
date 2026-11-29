@@ -2,8 +2,14 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""No-UAC recovery for an ESP32 wedged on its own USB, or a CH343 port that
-answers "Incorrect function" (mcuctl#31).
+"""No-UAC recovery for a board wedged on its own USB: an ESP32 on its native
+USB, or a USB-serial port that answers "Incorrect function" (mcuctl#31).
+
+Which devices count as boards is decided on Windows, from what the device
+presents, by ``tools/windows/usb-board-rule.ps1``: a serial port (CDC, CH340/
+CH343, CP210x, FTDI, Prolific), a failed enumeration, or a bootloader from a
+known board maker. Hubs, disks, sound cards, cameras, input devices and phones
+are refused. A board bought next year needs no change here.
 
 An ESP32-S3 whose only serial line is its native USB -- the LilyGO T-Embed --
 cannot be reset by the host: DTR and RTS go nowhere, so `mcuctl bootloader` asks
@@ -39,17 +45,17 @@ from typing import Any
 
 TASK_NAME = "mcuctl-restart-esp-usb"
 
-#: The one shape a request may take: the parent node of an Espressif (VID_303A)
-#: or WCH CH343 USB-serial bridge (VID_1A86) device. Anchored at both ends, so a
-#: trailing ``; calc`` or a second path component cannot ride along, and the
-#: ``\\`` after the product id
-#: rejects ``&MI_00`` children -- restarting the parent brings its interfaces
-#: with it. The serial may contain colons because a chip in ROM download mode
-#: has no USB serial number, so Windows uses its MAC address
-#: (``USB\VID_303A&PID_0009\48:27:E2:E9:B0:10``). The task's PowerShell side
-#: enforces this same rule independently; this copy is here so a bad id is
-#: refused before it is ever written down.
-INSTANCE_ID_RE = re.compile(r"^USB\\VID_(303A|1A86)&PID_[0-9A-Fa-f]{4}\\[0-9A-Za-z&_.:\-]+$")
+#: The one shape a request may take: the parent node of a USB device, nothing
+#: more. Anchored at both ends, so a trailing ``; calc`` or a second path
+#: component cannot ride along, and the ``\\`` after the product id rejects
+#: ``&MI_00`` children -- restarting the parent brings its interfaces with it.
+#: The serial may contain colons because a chip in ROM download mode has no USB
+#: serial number, so Windows uses its MAC address
+#: (``USB\VID_303A&PID_0009\48:27:E2:E9:B0:10``). This is only the shape: the
+#: task's PowerShell side applies the same shape independently and then judges
+#: whether the device is a board, which needs the live device and so happens
+#: only there. This copy is here so a bad id is refused before it is written down.
+INSTANCE_ID_RE = re.compile(r"^USB\\VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4}\\[0-9A-Za-z&_.:\-]+$")
 
 MAX_REQUEST_CHARS = 200
 _TASK_WAIT_SECS = 45.0
@@ -117,24 +123,52 @@ def log_path() -> Path:
 
 # ------------------------------------------------------------------ devices
 
-def restartable_devices() -> list[dict[str, str]]:
-    """Every attached VID_303A (Espressif) or VID_1A86 (CH343) parent node, so ids
-    are found and not guessed.
+def _rule_text() -> str:
+    """The board rule, as installed if it is, else the checkout's copy.
 
-    ``&MI_`` children are left out: they are what you must *not* restart.
+    Read here and handed to PowerShell as text, so listing needs neither
+    elevation nor an execution policy, and works before the task is installed.
     """
-    out = _ps(
-        "Get-PnpDevice -PresentOnly "
-        "| Where-Object { ($_.InstanceId -like 'USB\\VID_303A*' -or $_.InstanceId -like 'USB\\VID_1A86*') "
-        "-and $_.InstanceId -notmatch '&MI_' } "
-        "| ForEach-Object { $_.InstanceId + '|' + $_.Status + '|' + $_.FriendlyName }"
+    installed = _win_to_local(_known_folder("ProgramFiles")) / "mcuctl" / "usb-board-rule.ps1"
+    for candidate in (installed, Path(__file__).resolve().parents[3] / "tools" / "windows" / "usb-board-rule.ps1"):
+        try:
+            if candidate.is_file():
+                return candidate.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+    raise RecoveryError(
+        "usb-board-rule.ps1 is neither installed nor beside this checkout. "
+        "Run tools/windows/install-restart-esp-usb-task.ps1 from an administrator PowerShell."
     )
+
+
+def rule_installed() -> bool:
+    """Is the board rule beside the installed script? Without it the script exits 1."""
+    return (_win_to_local(_known_folder("ProgramFiles")) / "mcuctl" / "usb-board-rule.ps1").is_file()
+
+
+def usb_devices(include_refused: bool = False) -> list[dict[str, Any]]:
+    """Every attached USB parent node with the rule's verdict.
+
+    By default only the ones the rule calls boards, which are the ids the
+    recovery will accept. ``include_refused`` adds hubs, cameras and the rest,
+    each with the reason, so a refusal can be read rather than guessed at.
+    """
+    out = _ps(_rule_text() + "\nGet-UsbBoardList", timeout=120.0)
     devices = []
     for line in out.splitlines():
-        parts = line.strip().split("|", 2)
-        if len(parts) == 3 and parts[0]:
-            devices.append({"instanceId": parts[0], "status": parts[1], "name": parts[2]})
+        parts = line.strip().split("|", 4)
+        if len(parts) != 5 or not parts[0].startswith("USB\\"):
+            continue
+        allowed = parts[1] == "True"
+        if allowed or include_refused:
+            devices.append(
+                {"instanceId": parts[0], "board": allowed, "why": parts[2], "status": parts[3], "name": parts[4]}
+            )
     return devices
+
+
+restartable_devices = usb_devices
 
 
 def validate_instance_id(instance_id: str) -> str:
@@ -146,10 +180,9 @@ def validate_instance_id(instance_id: str) -> str:
         raise ValueError(f"instance id is {len(candidate)} chars, limit is {MAX_REQUEST_CHARS}")
     if not INSTANCE_ID_RE.match(candidate):
         raise ValueError(
-            f"{instance_id!r} is not an Espressif or CH343 USB instance id. Expected the parent "
-            f"node of a VID_303A (Espressif) or VID_1A86 (WCH CH343) device, e.g. "
+            f"{instance_id!r} is not a USB instance id. Expected the parent node of a device, e.g. "
             f"'USB\\VID_303A&PID_4003\\3485186BFCAC0000' or 'USB\\VID_1A86&PID_55D3\\5ABA052144' -- "
-            f"not an &MI_ child, not another vendor, nothing appended. "
+            f"not an &MI_ child, nothing appended. "
             f"`mcuctl usb-restart --list` prints the attached ones."
         )
     return candidate
@@ -242,7 +275,7 @@ def _task_is_running() -> bool:
 
 
 def restart_device(instance_id: str, wait: float = _TASK_WAIT_SECS) -> dict[str, Any]:
-    """Restart one Espressif or CH343 USB node through the task. No elevation here.
+    """Restart one board's USB node through the task. No elevation here.
 
     Returns the task's exit code and the tail of its transcript. The exit codes
     are the script's: 0 restarted, 2 no request, 3 request refused, 4 no such
@@ -297,12 +330,14 @@ def restart_device(instance_id: str, wait: float = _TASK_WAIT_SECS) -> dict[str,
 _EXIT_HINTS = {
     1: "PowerShell itself failed before the script ran -- check the task's action.",
     2: "the task found no request file. Something consumed it first, or the write did not land.",
-    3: "the request was refused as malformed. mcuctl validates the same rule before writing, "
-       "so this means the file was changed between the two -- or, for a CH343 (VID_1A86) id, "
-       "that the installed script predates CH343 support and an administrator needs to run "
-       "tools/windows/install-restart-esp-usb-task.ps1 again.",
-    4: "no device with that instance id is attached. An Espressif board may already have "
-       "re-enumerated -- look for 303A:1001 on a new COM number.",
+    3: "the request was refused: malformed, or a device that is not a board (a hub, disk, camera, "
+       "sound card, input device -- the transcript says which and why). mcuctl checks the shape "
+       "before writing, so a malformed one means the file was changed between the two. If a real "
+       "board is refused, the installed script may predate the current rule: an administrator "
+       "needs to run tools/windows/install-restart-esp-usb-task.ps1 again.",
+    4: "no device with that instance id is attached. A board may already have re-enumerated "
+       "(an Espressif one shows as 303A:1001 on a new COM number) -- `mcuctl usb-restart --list` "
+       "shows what is attached.",
     5: "the restart itself failed. The transcript has pnputil's own words.",
     6: "the restart was accepted and the node came back not OK -- same instance id, still "
        "there, still broken, and no COM port behind it. The transcript names the Problem "

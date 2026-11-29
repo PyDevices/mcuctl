@@ -1,4 +1,10 @@
-# Restart one Espressif or WCH CH343 USB device node, named by instance id.
+# Restart one USB board's device node, named by instance id.
+#
+# "A board" is whatever usb-board-rule.ps1 (beside this file) says: any device
+# that presents a serial port (CDC, CH340/CH343, CP210x, FTDI, Prolific), a
+# failed enumeration, or a bootloader from a known board maker. Hubs, disks,
+# sound cards, cameras, input devices and phones are refused. The rule is
+# judged on the live device, so a board bought next year needs no change here.
 #
 # This is the repair for the ESP32-S3 native-USB wedge described in
 # docs/guides/recover-a-board.md: after `mcuctl bootloader` or a direct
@@ -34,7 +40,7 @@
 #
 # What an ordinary user may write is the *request file*, and it is data, never
 # code. One line, matched whole against a strict allow-list for an Espressif
-# (VID_303A) or CH343 (VID_1A86) instance id, never evaluated, never concatenated into a command string --
+# board instance id, never evaluated, never concatenated into a command string --
 # pnputil is called with an argument array. Anything else is refused with a
 # non-zero exit and a logged sentence. The request is consumed (deleted) on
 # read, so a rejected or stale one is never replayed.
@@ -42,6 +48,10 @@
 # One device per run, by explicit id. The predecessor matched `USB\VID_303A*`
 # and would have bounced every attached Espressif board together -- on this
 # bench that is a second board mid-demo.
+#
+# Exit 3 covers both a malformed id and a well-formed one for a device that is
+# not a board; the log line says which. -List prints every attached USB parent
+# node with the rule's verdict and changes nothing.
 #
 # ## There is no Restart-PnpDevice
 #
@@ -87,7 +97,11 @@ param(
     # Validate, resolve and report, but do not touch the device. Everything up
     # to the restart is read-only, so this is the part that can be tested by an
     # ordinary user with a board in use nearby.
-    [switch]$DryRun
+    [switch]$DryRun,
+
+    # Print every attached USB parent node and whether the rule calls it a
+    # board (id|allowed|reason|status|name), then stop. Read-only.
+    [switch]$List
 )
 
 Set-StrictMode -Version Latest
@@ -102,21 +116,22 @@ if (-not $LogPath) {
     $LogPath = Join-Path $here 'restart-esp-usb.log'
 }
 
-# Espressif's vendor ID (303A) or WCH's (1A86), a 4-hex-digit product id, and a serial of the
-# characters Windows actually puts there. Anchored both ends, so a trailing
-# `; calc` or a second path component cannot ride along. The `\\` after the
-# product id is deliberate: it admits the composite *parent* and rejects its
-# `&MI_00` children -- re-enumerating the parent brings the interfaces with it,
-# and a child whose parent is about to vanish reports a confusing failure of
-# its own. The vendor alternation is the only thing WCH added, and the colon in
-# the serial is the only thing ROM download mode added: a chip in that mode has no
-# USB serial number, so Windows uses the chip's MAC address, with colons
-# (USB\VID_303A&PID_0009\48:27:E2:E9:B0:10). Neither widens the rule beyond one
-# device: no `*`, `?`, space, quote or backslash is admitted.
-$ALLOWED_INSTANCE_ID = '^USB\\VID_(303A|1A86)&PID_[0-9A-Fa-f]{4}\\[0-9A-Za-z&_.:\-]+$'
-# Espressif boards change identity on a restart (ROM download mode); nothing else
-# here does.
-$ESPRESSIF_INSTANCE_ID = '^USB\\VID_303A&'
+# What counts as a board lives in usb-board-rule.ps1, installed beside this
+# script (administrator-writable only). It also defines $BOARD_ID_SHAPE: the
+# parent node of a USB device, `USB\VID_xxxx&PID_xxxx\serial`, anchored at both
+# ends so a trailing `; calc` or a second path component cannot ride along, and
+# the `\` after the product id rejects `&MI_00` children -- re-enumerating the
+# parent brings the interfaces with it. The colon in the serial is for a chip in
+# ROM download mode, which has no USB serial number, so Windows uses its MAC
+# address (USB\VID_303A&PID_0009\48:27:E2:E9:B0:10). No `*`, `?`, space, quote
+# or backslash is admitted.
+$ruleDir = $PSScriptRoot
+if (-not $ruleDir -and $PSCommandPath) { $ruleDir = Split-Path -Parent $PSCommandPath }
+if (-not $ruleDir) { $ruleDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
+$ruleFile = Join-Path $ruleDir 'usb-board-rule.ps1'
+# Boards that change identity on a restart (an Espressif chip into ROM download
+# mode, a failed enumeration into whatever it really is); nothing else does.
+$IDENTITY_MAY_CHANGE = '^USB\\VID_(303A|0000)&'
 $MAX_REQUEST_CHARS = 200
 
 function Write-Log {
@@ -194,6 +209,17 @@ function Show-Refused {
     return "'" + $flat + "'"
 }
 
+if (-not (Test-Path -LiteralPath $ruleFile)) {
+    Write-Log ('the board rule {0} is missing, so nothing can be judged. Run tools/windows/install-restart-esp-usb-task.ps1 again.' -f $ruleFile)
+    exit 1
+}
+. $ruleFile
+
+if ($List) {
+    Get-UsbBoardList
+    exit 0
+}
+
 Write-Log ('--- restart-esp-usb starting (dryRun={0}, user={1}) ---' -f `
     [bool]$DryRun, [Security.Principal.WindowsIdentity]::GetCurrent().Name)
 
@@ -252,9 +278,9 @@ if (-not $InstanceId) {
     $InstanceId = $lines[0].Trim()
 }
 
-if ($InstanceId -notmatch $ALLOWED_INSTANCE_ID) {
-    Write-Log ('request refused: {0} is not an Espressif or CH343 USB instance id. It must match {1} -- the parent node of a VID_303A (Espressif) or VID_1A86 (WCH CH343) device, not an &MI_ child and not anything else.' -f `
-        (Show-Refused $InstanceId), $ALLOWED_INSTANCE_ID)
+if ($InstanceId -notmatch $BOARD_ID_SHAPE) {
+    Write-Log ('request refused: {0} is not a USB instance id. It must match {1} -- the parent node of a USB device, not an &MI_ child and not anything else.' -f `
+        (Show-Refused $InstanceId), $BOARD_ID_SHAPE)
     exit 3
 }
 Write-Log ('target {0}' -f $InstanceId)
@@ -272,6 +298,15 @@ if (-not $device) {
     exit 4
 }
 Write-Log ('found "{0}" status={1}' -f $device.FriendlyName, $device.Status)
+
+# What the device presents decides whether it is a board, so this comes after
+# the lookup: an id that is not attached cannot be judged (exit 4 above).
+$verdict = Get-BoardVerdict -InstanceId $InstanceId -Device $device
+if (-not $verdict.Allowed) {
+    Write-Log ('request refused: {0} is not a board ({1}). Only devices that present a serial port, a failed enumeration or a known board maker are restarted.' -f $InstanceId, $verdict.Reason)
+    exit 3
+}
+Write-Log ('board: {0}' -f $verdict.Reason)
 
 if ($DryRun) {
     Write-Log 'dry run: would restart it now. Stopping here without touching the device.'
@@ -370,10 +405,10 @@ if ($after) {
         exit 6
     }
 } else {
-    if ($InstanceId -match $ESPRESSIF_INSTANCE_ID) {
+    if ($InstanceId -match $IDENTITY_MAY_CHANGE) {
         # Expected, and not a failure: a board that entered ROM download mode
         # re-enumerates as a different device (303A:1001 on a new COM number).
-        Write-Log 'that instance id is gone -- the board has re-enumerated as a different device. Look for 303A:1001 on a new COM number.'
+        Write-Log 'that instance id is gone -- the board has re-enumerated as a different device (an Espressif board shows as 303A:1001 on a new COM number).'
     } else {
         # A USB-serial bridge has no download mode to re-enumerate into. Same
         # id, same COM number, or it did not recover.
