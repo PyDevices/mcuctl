@@ -4,7 +4,7 @@
  * to connect to, or null.
  */
 import type { Rpc } from "./rpc";
-import { WifiBoard, askAddress, button, buttons, h, openDialog, pickBleBoard } from "./wifi";
+import { WifiBoard, askAddress, button, buttons, h, openDialog, pickBleBoard, pickWifiBoard } from "./wifi";
 
 interface Port {
   device: string;
@@ -33,7 +33,7 @@ export function rememberDevice(device: string): void {
   }
 }
 
-type Choice = { device: string } | { typeAddress: true } | { scanBle: true };
+type Choice = { device: string } | { typeAddress: true } | { scanWifi: true } | { scanBle: true };
 
 export async function pickDevice(rpc: Rpc): Promise<string | null> {
   const choice = await openDialog<Choice>("Connect to a board", (body, finish) => {
@@ -89,6 +89,7 @@ export async function pickDevice(rpc: Rpc): Promise<string | null> {
           row(b.name, `${b.ip}${b.hasPassword ? "" : " · no password saved"}`, () => finish({ device: b.device }), b.device === last)
         );
       }
+      list.append(row("Look for Wi-Fi boards…", "boards in Home on this network", () => finish({ scanWifi: true })));
       list.append(row("Type an address…", "IP address or NAME.local", () => finish({ typeAddress: true })));
       list.append(h("div", { class: "mp-device-group" }, "Bluetooth (bledev)"));
       list.append(row("Look for Bluetooth boards…", "", () => finish({ scanBle: true })));
@@ -105,6 +106,9 @@ export async function pickDevice(rpc: Rpc): Promise<string | null> {
   }
   if ("typeAddress" in choice) {
     return askAddress(rpc);
+  }
+  if ("scanWifi" in choice) {
+    return pickWifiBoard(rpc);
   }
   if ("scanBle" in choice) {
     return pickBleBoard(rpc);

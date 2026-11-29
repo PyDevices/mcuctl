@@ -60,6 +60,14 @@ export function isRemoteDevice(device: string | undefined): boolean {
   return isWifiDevice(device) || isBleDevice(device);
 }
 
+/** One board an SSDP scan found on this network (sidecar ssdp_scan). */
+export type SsdpBoard = {
+  name: string;
+  ip: string;
+  device: string;
+  location: string;
+};
+
 /** One board a Bluetooth scan found (sidecar ble_scan). */
 export type BleBoard = {
   name: string;
@@ -424,6 +432,12 @@ export class SidecarBridge extends EventEmitter {
   /** Boards advertising bledev's REPL nearby, strongest signal first. */
   async scanBle(timeout = 5): Promise<BleBoard[]> {
     const res = await this.request<{ boards?: BleBoard[] }>("ble_scan", { timeout });
+    return res.boards || [];
+  }
+
+  /** Boards on this network listing themselves over SSDP with WebREPL on, by name. */
+  async scanSsdp(timeout = 2): Promise<SsdpBoard[]> {
+    const res = await this.request<{ boards?: SsdpBoard[] }>("ssdp_scan", { timeout });
     return res.boards || [];
   }
 

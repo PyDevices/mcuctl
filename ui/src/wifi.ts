@@ -255,6 +255,56 @@ export function pickBleBoard(rpc: Rpc): Promise<string | null> {
   });
 }
 
+/** One board an SSDP scan found on this network (the sidecar's ssdp_scan). */
+export interface SsdpBoard {
+  name: string;
+  ip: string;
+  device: string;
+}
+
+/**
+ * Look for boards on this network that answer over SSDP with WebREPL on, and
+ * pick one. Resolves to its ws:// device, or null when cancelled.
+ */
+export function pickWifiBoard(rpc: Rpc): Promise<string | null> {
+  return openDialog("Connect over Wi-Fi", (body, finish) => {
+    const list = h("div", { class: "mp-ble-list" });
+    const note = h("p", { class: "mp-dialog-hint" }, "Looking for Wi-Fi boards (2 s)…");
+    const again = button("Look again");
+    const cancel = button("Cancel");
+    const scan = () => {
+      again.disabled = true;
+      list.replaceChildren();
+      note.textContent = "Looking for Wi-Fi boards (2 s)…";
+      rpc
+        .call("ssdp_scan", { timeout: 2 })
+        .then((res: { boards?: SsdpBoard[] }) => {
+          const found = res.boards || [];
+          note.textContent = found.length
+            ? "Pick a board."
+            : "No board answered. A board in Home lists itself when its Settings' Network " +
+              "folder switch is on and WebREPL runs. Type its address instead.";
+          for (const b of found) {
+            const pick = button(`${b.name} · ${b.ip}`);
+            pick.title = b.device;
+            pick.addEventListener("click", () => finish(b.device));
+            list.append(pick);
+          }
+        })
+        .catch((e: Error) => {
+          note.textContent = `The scan failed: ${e.message}`;
+        })
+        .finally(() => {
+          again.disabled = false;
+        });
+    };
+    again.addEventListener("click", scan);
+    cancel.addEventListener("click", () => finish(null));
+    body.append(note, list, buttons(again, cancel));
+    scan();
+  });
+}
+
 /** Ask for an address, with an mDNS look-up for NAME.local. Resolves to ws://… */
 export function askAddress(rpc: Rpc): Promise<string | null> {
   return openDialog("Connect over Wi-Fi", (body, finish) => {

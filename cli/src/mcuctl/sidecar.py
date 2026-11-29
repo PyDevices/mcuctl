@@ -31,7 +31,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import ble, config, emu, mdns, package_search, rawpaste, webrepl, wifiboard
+from . import ble, config, emu, mdns, package_search, rawpaste, ssdp, webrepl, wifiboard
 from .parentwatch import exit_with_parent
 
 
@@ -5498,6 +5498,7 @@ METHODS = {
     ),
     "mdns_resolve": lambda p: SESSION.mdns_resolve(p["name"], p.get("timeout", 1.5)),
     "ble_scan": lambda p: {"boards": ble.scan(float(p.get("timeout", 5.0)))},
+    "ssdp_scan": lambda p: {"boards": ssdp.scan(float(p.get("timeout", 2.0)))},
     "repl_start": lambda _p: SESSION.repl_start(),
     "repl_stop": lambda _p: SESSION.repl_stop(),
     "repl_write": lambda p: SESSION.repl_write(p["data_b64"]),

@@ -1967,6 +1967,27 @@ def cmd_wifi_find(ns: argparse.Namespace) -> None:
         )
 
 
+def cmd_wifi_scan(ns: argparse.Namespace) -> None:
+    client, mode = get_client()
+    try:
+        res = client.call("ssdp_scan", {"timeout": ns.timeout})
+    finally:
+        if mode.startswith("sidecar"):
+            client.close()
+    if ns.json:
+        out(res)
+        return
+    found = res.get("boards") or []
+    if not found:
+        raise SystemExit(
+            "mcuctl: no board answered. A board in Home lists itself when Settings' "
+            "Network folder switch is on and its WebREPL runs. From WSL it works only "
+            "through the Windows sidecar, and some networks block multicast."
+        )
+    for b in found:
+        print(f"{b['name']:<24} {b['device']}")
+
+
 def cmd_wifi_password(ns: argparse.Namespace) -> None:
     import getpass
 
@@ -3060,7 +3081,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     wifi = sub.add_parser(
         "wifi",
-        help="Reach boards over Wi-Fi: remembered boards, passwords, board setup, mDNS",
+        help="Reach boards over Wi-Fi: remembered boards, passwords, board setup, mDNS, SSDP",
     )
     wsub = wifi.add_subparsers(dest="wifi_cmd", required=True)
     wb = wsub.add_parser("boards", help="Boards remembered from serial connections")
@@ -3071,6 +3092,10 @@ def build_parser() -> argparse.ArgumentParser:
     wf.add_argument("--timeout", type=float, default=1.5)
     wf.add_argument("--json", action="store_true")
     wf.set_defaults(func=cmd_wifi_find)
+    ws = wsub.add_parser("scan", help="List the boards on this network that answer over SSDP")
+    ws.add_argument("--timeout", type=float, default=2.0)
+    ws.add_argument("--json", action="store_true")
+    ws.set_defaults(func=cmd_wifi_scan)
     wp = wsub.add_parser(
         "password",
         help="Save a board's WebREPL password in ~/.mcuctl/webrepl-passwords.json (plaintext, 0600)",
