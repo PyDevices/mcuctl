@@ -599,6 +599,10 @@ class ABoardIsWhatItPresents(_PlaysScenarios, unittest.TestCase):
         code, calls = self._play("healthy", r"USB\VID_239A&PID_0015\UF2BOOT", child_class="DiskDrive")
         self.assertEqual((code, calls), (0, self.RESTARTED))
 
+    def test_micropythons_own_vendor_id_is_a_board_with_or_without_a_serial_port(self):
+        code, calls = self._play("healthy", r"USB\VID_F055&PID_9802\PYBOARD", child_class="DiskDrive")
+        self.assertEqual((code, calls), (0, self.RESTARTED))
+
     def test_a_failed_enumeration_is_restarted_and_may_come_back_as_something_else(self):
         code, calls = self._play("healthy", FAILED_ENUMERATION)
         self.assertEqual((code, calls), (0, self.RESTARTED))

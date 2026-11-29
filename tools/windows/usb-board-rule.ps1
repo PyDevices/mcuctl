@@ -36,8 +36,9 @@
 $BOARD_ID_SHAPE = '^USB\\VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})\\[0-9A-Za-z&_.:\-]+$'
 
 # Vendors that make boards: Espressif, Adafruit, Raspberry Pi (and Pimoroni),
-# Arduino (both ids), Seeed, SparkFun, Nordic, Arm (DAPLink, micro:bit), SEGGER.
-$BOARD_VENDORS = @('303A', '239A', '2E8A', '2341', '2A03', '2886', '1B4F', '1915', '0D28', '1366')
+# Arduino (both ids), Seeed, SparkFun, Nordic, Arm (DAPLink, micro:bit), SEGGER,
+# and MicroPython's own id.
+$BOARD_VENDORS = @('303A', '239A', '2E8A', '2341', '2A03', '2886', '1B4F', '1915', '0D28', '1366', 'F055')
 # USB-serial bridge makers: WCH, Silicon Labs, FTDI, Prolific. Normally caught by
 # the Ports test; this is for a bridge whose driver failed to load.
 $BRIDGE_VENDORS = @('1A86', '10C4', '0403', '067B')
