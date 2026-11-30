@@ -1,3 +1,7 @@
+## v0.2.2.dev1 (2026-11-30)
+
+- Wi-Fi access: the boot block waits 30 s for wifi_manager, then lets it keep joining (#282)
+
 ## v0.2.2.dev0 (2026-11-30)
 
 - Boards that loop in boot.py, WebREPL transfers, the frozen probe, a GIGA download and DFU flash (#279)
