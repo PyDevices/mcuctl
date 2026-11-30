@@ -682,6 +682,8 @@ _FILE_HDR = struct.Struct("<2sBBQLH64s")
 _PUT_FILE = 1
 #: ``fname`` is 64 bytes and must end in a NUL.
 MAX_PUT_NAME = 63
+#: A PUT that lands this many bytes short or fewer is sent again once.
+LOST_BYTES_MAX = 16
 #: Board-side read size when streaming a file back.
 GET_CHUNK = 4096
 #: ``MP_STREAM_SET_DATA_OPTS`` and ``FRAME_BIN`` from py/stream.h, modwebsocket.h.
@@ -739,7 +741,9 @@ def _transport_class() -> Any:
 
         # --- files ---------------------------------------------------------
 
-        def fs_writefile(self, dest, data, chunk_size=256, progress_callback=None):
+        def fs_writefile(
+            self, dest, data, chunk_size=256, progress_callback=None, _retried=False
+        ):
             name = dest.encode("utf-8")
             if not self.in_raw_repl:
                 return super().fs_writefile(dest, data, chunk_size, progress_callback)
@@ -767,6 +771,13 @@ def _transport_class() -> Any:
             # modwebrepl ignores a failed flash write (assert(0) is compiled
             # out), so check what landed.
             size = int(self.eval("__import__('os').stat(%r)[6]" % dest))
+            if size != len(data) and 0 < len(data) - size <= LOST_BYTES_MAX and not _retried:
+                # A few bytes short is a lost byte, not a full filesystem:
+                # the board drops one when its socket has only the start of
+                # a chunk ready (mcuctl#269). Send the file once more.
+                return self.fs_writefile(
+                    dest, data, chunk_size, progress_callback, _retried=True
+                )
             if size != len(data):
                 raise TransportError(
                     f"{dest}: board holds {size} of {len(data)} bytes after upload "

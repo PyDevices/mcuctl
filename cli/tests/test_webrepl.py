@@ -456,6 +456,38 @@ class TransportTests(SessionCase):
         board.join(2)
         self.assertIsNone(board.error)
 
+    def test_a_put_that_lands_one_byte_short_is_sent_again(self):
+        data = bytes(range(256)) * 4
+        rounds = []
+
+        def exec_ok(board, expect: bytes, output: bytes = b""):
+            board.send(OP_TEXT, b">")
+            got = b""
+            while not got.endswith(b"\x04"):
+                got += board.next_data_frame()[1]
+            assert expect in got, got
+            board.send(OP_TEXT, b"OK" + output + b"\x04\x04")
+
+        def script(board):
+            board.login()
+            for held in (len(data) - 1, len(data)):
+                exec_ok(board, b"open('/x.bin','wb').close()")
+                board.next_data_frame()
+                board.send(OP_BINARY, b"WB\x00\x00")
+                got = b""
+                while len(got) < len(data):
+                    got += board.next_data_frame()[1]
+                board.send(OP_BINARY, b"WB\x00\x00")
+                exec_ok(board, b"stat('/x.bin')", b"%d\r\n" % held)
+                rounds.append(held)
+
+        t, board = self._transport(script)
+        t.in_raw_repl = True
+        t.fs_writefile("/x.bin", data)
+        board.join(2)
+        self.assertIsNone(board.error)
+        self.assertEqual(rounds, [len(data) - 1, len(data)])
+
     def test_a_long_path_goes_through_the_file_channel_and_a_rename(self):
         data = b"long path"
         dest = "/sd/" + "d" * 70 + "/x.wav"
