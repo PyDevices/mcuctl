@@ -2419,10 +2419,11 @@ class Session:
         new = dict(old)
         order: list[str] = []
         if action == "enable":
-            try:
-                wifiboard.check_new_password(password)
-            except ValueError as e:
-                raise RuntimeError(str(e)) from e
+            if password:
+                try:
+                    wifiboard.check_new_password(password)
+                except ValueError as e:
+                    raise RuntimeError(str(e)) from e
             prereqs = wifiboard.parse_identity(t.exec(wifiboard.PREREQ_CODE)) or {}
             problems.extend(wifiboard.prereq_problems(prereqs))
             if boot is not None and wifiboard.find_block(boot):
@@ -2430,7 +2431,7 @@ class Session:
                     "boot.py already has mcuctl's Wi-Fi block. Disable Wi-Fi access first "
                     "to change the password."
                 )
-            if cfg is not None and not wifiboard.cfg_is_ours(cfg) and backup is not None:
+            if password and cfg is not None and not wifiboard.cfg_is_ours(cfg) and backup is not None:
                 problems.append(
                     f"{wifiboard.WEBREPL_CFG_BACKUP_PATH} is already on the board, so "
                     f"mcuctl can't keep a copy of the {wifiboard.WEBREPL_CFG_PATH} that is there. "
@@ -2438,10 +2439,13 @@ class Session:
                 )
             if not problems:
                 new[wifiboard.BOOT_PATH] = wifiboard.add_block(boot)
-                new[wifiboard.WEBREPL_CFG_PATH] = wifiboard.webrepl_cfg_text(password or "")
-                if cfg is not None and not wifiboard.cfg_is_ours(cfg):
-                    new[wifiboard.WEBREPL_CFG_BACKUP_PATH] = cfg
-                order = [wifiboard.WEBREPL_CFG_BACKUP_PATH, wifiboard.WEBREPL_CFG_PATH, wifiboard.BOOT_PATH]
+                if password:
+                    new[wifiboard.WEBREPL_CFG_PATH] = wifiboard.webrepl_cfg_text(password)
+                    if cfg is not None and not wifiboard.cfg_is_ours(cfg):
+                        new[wifiboard.WEBREPL_CFG_BACKUP_PATH] = cfg
+                    order = [wifiboard.WEBREPL_CFG_BACKUP_PATH, wifiboard.WEBREPL_CFG_PATH, wifiboard.BOOT_PATH]
+                else:
+                    order = [wifiboard.BOOT_PATH]
         else:
             if boot is None or not wifiboard.find_block(boot):
                 problems.append("boot.py has no mcuctl Wi-Fi block, so there is nothing to remove.")
@@ -2567,6 +2571,17 @@ class Session:
             )
         problems: list[str] = []
         circuitpython = (self.interpreter or "micropython") == "circuitpython"
+        if action == "enable" and not password:
+            # No password given: a MicroPython board that already has its
+            # /webrepl_cfg.py keeps it (mcuctl#274). Otherwise the caller has
+            # to ask for one.
+            if circuitpython or self._read_text(t, wifiboard.WEBREPL_CFG_PATH) is None:
+                return {
+                    "action": action,
+                    "needs_password": True,
+                    "problems": [],
+                    "_changes": [],
+                }
         if circuitpython:
             changes = self._cp_changes(t, action, password, problems)
         else:
@@ -2636,6 +2651,8 @@ class Session:
 
         def op(t):
             plan = self._wifi_access_change(t, action, password)
+            if plan.get("needs_password"):
+                raise RuntimeError("give a WebREPL password: the board has none to keep")
             if plan["problems"]:
                 raise RuntimeError(" ".join(plan["problems"]))
             if plan["sha256"] != (expect_sha256 or {}):

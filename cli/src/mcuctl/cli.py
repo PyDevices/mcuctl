@@ -2041,8 +2041,14 @@ def cmd_wifi_access(ns: argparse.Namespace) -> None:
             res = connect_device(client, ns.device, ns.baud)
         password = None
         if action == "enable":
-            password = _wifi_password(ns, "Password for the board's remote access (4-9 characters): ")
+            password = getattr(ns, "password", None) or None
+            if password:
+                password = _wifi_password(ns, "")
         plan = client.call("wifi_access_plan", {"action": action, "password": password})
+        if plan.get("needs_password"):
+            # The board has no WebREPL password file to keep, so one is needed.
+            password = _wifi_password(ns, "Password for the board's remote access (4-9 characters): ")
+            plan = client.call("wifi_access_plan", {"action": action, "password": password})
         if plan.get("problems"):
             raise SystemExit("mcuctl: " + " ".join(plan["problems"]))
         print(plan["diff"], end="")
