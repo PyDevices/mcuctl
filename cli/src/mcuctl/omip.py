@@ -171,6 +171,23 @@ def frozen_part(plan: Plan, spec: str, paths: list[str]) -> tuple[list[str], boo
     return [n for n, f in zip(names, found) if f == "frozen" or (f is None and n not in missing)], False
 
 
+def skip_stand_in(plan: Plan, spec: str, module: Optional[str]) -> bool:
+    """Whether ``spec`` is the Python stand-in for ``module``, and the firmware has ``module`` already.
+
+    A package names the module it stands in for when it exists for boards that
+    lack that module: pygraphics' pure-Python package beside the firmware's C
+    one. A built-in module always wins the import, so the copy would only take
+    up flash. The board's own `omip` does the same.
+    """
+    if not module or plan.firmware is None:
+        return False
+    answer = plan.firmware([module], plan.libs)
+    if answer is None or not answer[0] or answer[0][0] is None:
+        return False
+    plan.logs.append(f"Skipping {spec}: it stands in for {module}, which this firmware has {answer[0][0]}.")
+    return True
+
+
 def _is_url(spec: str) -> bool:
     return spec.startswith(_URL_PREFIXES)
 
@@ -241,7 +258,9 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
             plan.libs = libs_for_app(plan.target)
     hashes = list(body.get("hashes", ()))
     urls = list(body.get("urls", ()))
-    if not folder:
+    if not folder and skip_stand_in(plan, spec, body.get("stands_in_for")):
+        hashes = urls = []
+    elif not folder:
         drop, whole = frozen_part(plan, spec, [path for path, _ in hashes] + [path for path, _ in urls])
         if whole:
             hashes = urls = []

@@ -3816,7 +3816,11 @@ print(repr(_out))
             t.exec(self._OMIP_FIRMWARE_PROBE)
 
             def firmware(names, libs):
-                answer = t.eval("_mcuctl_firmware(%r, %r)" % (names, libs))
+                # A module that prints when imported (upysh does) would put its
+                # text ahead of the answer, so the answer is read separately
+                # from what the import printed (mcuctl#270).
+                t.exec("_mcuctl_found = _mcuctl_firmware(%r, %r)" % (names, libs))
+                answer = t.eval("_mcuctl_found")
                 if answer is None:
                     return None
                 found, left = answer

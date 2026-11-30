@@ -72,14 +72,20 @@ class FolderBoard:
         return self.root / path.lstrip("/")
 
     def exec(self, code, **kwargs):
+        # The probe stores its answer in a global, so what a module prints on
+        # import (upysh does) never shares a reply with it.
+        prefix = "_mcuctl_found = _mcuctl_firmware"
+        if code.startswith(prefix):
+            names = ast.literal_eval(code[len(prefix):])[0]
+            self.found = None if not self.frozen_wins else (
+                [self.firmware.get(n) for n in names], self.left_out
+            )
+            return b"\r\nupysh is intended to be imported using:\r\n"
         return b""
 
     def eval(self, expr, **kwargs):
-        if expr.startswith("_mcuctl_firmware("):
-            names = ast.literal_eval(expr[len("_mcuctl_firmware"):])[0]
-            if not self.frozen_wins:
-                return None
-            return ([self.firmware.get(n) for n in names], self.left_out)
+        if expr == "_mcuctl_found":
+            return self.found
         return self.mpy
 
     def fs_exists(self, path):
@@ -267,6 +273,18 @@ class FrozenOnTheBoard(Base):
         self.board.frozen_wins = False
         self.session.omip_install(["config"])
         self.assertEqual(len(self.on_board()), 5)
+
+    def test_a_stand_in_for_a_module_the_firmware_has_is_not_copied(self):
+        add_package(self.ours_root, "6", "pyg", {"pyg/__init__.mpy": b"py"}, stands_in_for="pygmod")
+        self.board.firmware = {"pygmod": "built-in"}
+        result = self.session.omip_install(["pyg"])
+        self.assertEqual(self.on_board(), {})
+        self.assertIn("Skipping pyg: it stands in for pygmod", result["output"])
+
+    def test_a_stand_in_is_copied_when_the_firmware_lacks_the_module(self):
+        add_package(self.ours_root, "6", "pyg", {"pyg/__init__.mpy": b"py"}, stands_in_for="pygmod")
+        self.session.omip_install(["pyg"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/pyg/__init__.mpy"])
 
     def test_built_in_alone_still_installs(self):
         self.board.firmware = {"core": "built-in", "extra": "built-in", "gone": "built-in"}
