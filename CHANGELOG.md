@@ -1,3 +1,10 @@
+## v0.2.2.dev0 (2026-11-30)
+
+- Boards that loop in boot.py, WebREPL transfers, the frozen probe, a GIGA download and DFU flash (#279)
+- usb-restart: a CH343 behind a hub can drop off Windows after a restart (#277)
+- usb-restart: restart any USB board, judged by what it presents (#276)
+- Connect: look for Wi-Fi boards on this network over SSDP (#275)
+
 ## v0.2.1 (2026-11-26)
 
 
