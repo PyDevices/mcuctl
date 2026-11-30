@@ -27,7 +27,7 @@ and the `webrepl` module. **Enable** then writes two files:
   writes. WebREPL reads its password from there, so it isn't in `boot.py`.
 - `/boot.py` gets a block between `# >>> mcuctl wifi-access >>>` and
   `# <<< mcuctl wifi-access <<<` at the top. It joins your network with the
-  built-in `network.WLAN` and `secrets.py`, waits up to 20 seconds, then calls
+  built-in `network.WLAN` and `secrets.py`, waits up to 20 seconds (with `wifi_manager`, see below), then calls
   `webrepl.start()`. If it can't join it prints a line and boot carries on.
 
 A `webrepl_cfg.py` that is already there is kept as it is, and `mcuctl wifi enable`
@@ -39,8 +39,11 @@ wrote. `mcuctl wifi disable` also forgets the password mcuctl saved for the boar
 since it no longer matches.
 
 If the board has a `wifi_manager` module, the block tries
-`wifi_manager.connect(setup=False)` first. It reads the same `secrets.py`,
-remembers networks and joins faster; the plain join is the fallback.
+`wifi_manager.connect(setup=False, deadline_s=30)`. It reads the same
+`secrets.py`, remembers networks and joins faster. If it hasn't joined after 30
+seconds the block stops waiting, and the manager keeps trying in the
+background; the block doesn't start a second join. A board without
+`wifi_manager` gets the plain join described above.
 
 ### CircuitPython
 

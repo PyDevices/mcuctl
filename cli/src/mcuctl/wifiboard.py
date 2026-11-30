@@ -129,7 +129,8 @@ def check_new_password(password: Optional[str]) -> str:
 #: stay behind in boot.py. It needs only what stock MicroPython has (`network`,
 #: `webrepl` and a `secrets.py` that holds WIFI_SSID and WIFI_PASSWORD).
 #: `wifi_manager`, when the board has it, joins from the same file and
-#: remembers networks; the plain join below is the fallback.
+#: remembers networks, and the block waits for it at most 30 s; a board
+#: without it gets the plain join below, which waits 20 s.
 _BLOCK_BODY = """\
 def _mcuctl_wifi():
     import network, time, webrepl
@@ -138,19 +139,27 @@ def _mcuctl_wifi():
     if not w.isconnected():
         try:
             import wifi_manager
-            wifi_manager.connect(setup=False)
-        except Exception:
-            pass
-    if not w.isconnected():
-        from secrets import WIFI_SSID, WIFI_PASSWORD
-        w.connect(WIFI_SSID, WIFI_PASSWORD)
-        t = time.ticks_ms()
-        while not w.isconnected() and time.ticks_diff(time.ticks_ms(), t) < 20000:
-            time.sleep_ms(100)
+        except ImportError:
+            wifi_manager = None
+        if wifi_manager:
+            # It keeps joining in the background after the deadline, so a
+            # second join of our own would restart it.
+            try:
+                wifi_manager.connect(setup=False, deadline_s=30)
+            except TypeError:
+                wifi_manager.connect(setup=False)
+            except Exception as e:
+                print("mcuctl wifi-access:", e)
+        else:
+            from secrets import WIFI_SSID, WIFI_PASSWORD
+            w.connect(WIFI_SSID, WIFI_PASSWORD)
+            t = time.ticks_ms()
+            while not w.isconnected() and time.ticks_diff(time.ticks_ms(), t) < 20000:
+                time.sleep_ms(100)
     if w.isconnected():
         webrepl.start()
     else:
-        print("mcuctl wifi-access: no Wi-Fi after 20 s; reset to try again")
+        print("mcuctl wifi-access: no Wi-Fi yet; reset to try again")
 try:
     _mcuctl_wifi()
 except Exception as e:

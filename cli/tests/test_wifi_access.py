@@ -39,8 +39,9 @@ class BootBlockTests(unittest.TestCase):
         self.assertIn("webrepl.start()", block)
         self.assertNotIn("password=", block)
         # The PyDevices helper is an optional first try, never an import that can fail the block.
+        self.assertIn("wifi_manager.connect(setup=False, deadline_s=30)", block)
         self.assertIn("wifi_manager.connect(setup=False)", block)
-        self.assertEqual(block.count("import wifi"), 1)
+        self.assertEqual(block.count("import wifi_manager"), 1)
         compile(block, "boot.py", "exec")
 
     def test_a_block_that_cannot_join_says_so_and_finishes(self):
@@ -81,7 +82,7 @@ class BootBlockTests(unittest.TestCase):
                 wlan.up = True
 
         tm.sleep_ms = sleep_ms
-        mods = {"network": net, "webrepl": web, "secrets": secrets, "time": tm}
+        mods = {"network": net, "webrepl": web, "secrets": secrets, "time": tm, "wifi_manager": None}  # None: not importable
         block = wifiboard.render_block()
         for up_at, joined in ((500, True), (10**9, False)):
             limit["up_at"] = up_at
@@ -93,7 +94,80 @@ class BootBlockTests(unittest.TestCase):
                 exec(compile(block, "boot.py", "exec"), {})
             self.assertEqual(wlan.joined, ("net", "pw"))
             self.assertEqual(started, [((), {})] if joined else [])
-            self.assertEqual("no Wi-Fi after 20 s" in out.getvalue(), not joined)
+            self.assertEqual("no Wi-Fi yet" in out.getvalue(), not joined)
+
+    def _run_block_with_manager(self, connect):
+        """Run the block with a stand-in wifi_manager; return (own join called, started, calls)."""
+        import types
+
+        class Wlan:
+            up = False
+            own_join = False
+
+            def active(self, on):
+                pass
+
+            def isconnected(self):
+                return self.up
+
+            def connect(self, ssid, password):
+                self.own_join = True
+
+        wlan = Wlan()
+        net = types.ModuleType("network")
+        net.STA_IF = 0
+        net.WLAN = lambda _i: wlan
+        started = []
+        web = types.ModuleType("webrepl")
+        web.start = lambda *a, **k: started.append(1)
+        secrets = types.ModuleType("secrets")
+        secrets.WIFI_SSID, secrets.WIFI_PASSWORD = "net", "pw"
+        tm = types.ModuleType("time")
+        tm.ticks_ms = lambda: 0
+        tm.ticks_diff = lambda a, b: 10**9
+        tm.sleep_ms = lambda ms: None
+        calls = []
+        wm = types.ModuleType("wifi_manager")
+
+        def manager_connect(*a, **k):
+            calls.append(k)
+            return connect(wlan, calls, **k)
+
+        wm.connect = manager_connect
+        mods = {"network": net, "webrepl": web, "secrets": secrets, "time": tm, "wifi_manager": wm}
+        out = io.StringIO()
+        with mock.patch.dict(sys.modules, mods), contextlib.redirect_stdout(out):
+            exec(compile(wifiboard.render_block(), "boot.py", "exec"), {})
+        return wlan.own_join, started, calls, out.getvalue()
+
+    def test_a_manager_with_a_deadline_is_the_only_join(self):
+        def connect(wlan, calls, setup, deadline_s):
+            return None  # the deadline passed; it keeps joining in the background
+
+        own, started, calls, out = self._run_block_with_manager(connect)
+        self.assertEqual(calls, [{"setup": False, "deadline_s": 30}])
+        self.assertFalse(own)
+        self.assertEqual(started, [])
+        self.assertIn("no Wi-Fi yet", out)
+
+    def test_a_manager_that_joins_in_time_starts_webrepl(self):
+        def connect(wlan, calls, setup, deadline_s):
+            wlan.up = True
+
+        own, started, _calls, _out = self._run_block_with_manager(connect)
+        self.assertFalse(own)
+        self.assertEqual(started, [1])
+
+    def test_an_older_manager_without_deadline_is_called_without_it(self):
+        def connect(wlan, calls, **k):
+            if "deadline_s" in k:
+                raise TypeError("unexpected keyword argument 'deadline_s'")
+            wlan.up = True
+
+        own, started, calls, _out = self._run_block_with_manager(connect)
+        self.assertEqual(calls, [{"setup": False, "deadline_s": 30}, {"setup": False}])
+        self.assertFalse(own)
+        self.assertEqual(started, [1])
 
     def test_crlf_and_no_final_newline_survive_the_round_trip(self):
         original = "import gc\r\ngc.collect()"

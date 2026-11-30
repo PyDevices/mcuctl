@@ -77,7 +77,7 @@ password and a short `boot.py` block that uses only `network` and `webrepl`.
 The password lives in `webrepl_cfg.py` because that is where `webrepl.start()`
 looks for it, which keeps it out of a file people paste into issues. The block
 runs inside a function so its names don't linger in `boot.py`'s namespace, and
-gives up after 20 seconds so a missing network never holds a boot forever.
+gives up after 20 seconds (30 with `wifi_manager`) so a missing network never holds a boot forever.
 
 On CircuitPython the same job is three settings in `settings.toml`, which the
 firmware reads itself. They go at the top of the file, as the `boot.py` block
