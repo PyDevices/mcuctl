@@ -58,7 +58,7 @@ build shows up, yours and upstream's alike.
 
 Leave `--modules` out and you get the target with none of ours compiled in. A
 module never brings in another, so name what it needs too: the instruments in
-`audiocomponents` import `ulab`, for example.
+`audioinstruments` import `ulab`, for example.
 
 ## Build CircuitPython-compatible firmware
 
