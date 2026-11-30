@@ -173,6 +173,16 @@ def _circuitpy_write_error(exc: OSError) -> Exception:
     return exc
 
 
+def is_read_only_error(exc: BaseException) -> bool:
+    """True when ``exc`` is the board saying its filesystem is read-only (errno 30)."""
+    import errno
+
+    if getattr(exc, "errno", None) == errno.EROFS:
+        return True
+    text = str(exc).lower()
+    return "errno 30" in text or "read-only" in text or "erofs" in text
+
+
 def is_dead_serial_error(exc: BaseException) -> bool:
     """True when the Windows/pyserial handle is unusable (Access denied, etc.)."""
     msg = str(exc).lower()
@@ -3907,9 +3917,48 @@ print(repr(_out))
             "via": written.get("via", "serial"),
         }
 
+    def _host_path_for_drive(self, letter: str) -> str:
+        """How this interpreter reaches Windows drive ``letter``.
+
+        Windows Python uses ``D:\\``. On WSL, ``/mnt/d`` only counts when it holds
+        the drive: WSL leaves an empty folder there for a drive it hasn't
+        mounted, as it does for one plugged in after WSL started. Such a
+        letter is remembered in ``_unmounted_drives`` for the error message
+        and is not offered as a root.
+        """
+        letter = letter.upper()
+        if os.name == "nt":
+            return letter + ":\\"
+        wsl = f"/mnt/{letter.lower()}"
+        try:
+            if Path(wsl, "boot_out.txt").is_file():
+                return wsl
+        except OSError:
+            pass
+        self._unmounted_drives = sorted(set(getattr(self, "_unmounted_drives", [])) | {letter})
+        return ""
+
+    def _circuitpy_drive_hint(self) -> str:
+        """What to do when this board's CIRCUITPY drive can't be used."""
+        letters = getattr(self, "_unmounted_drives", [])
+        if letters:
+            l = letters[0]
+            return (
+                f"Windows has a CIRCUITPY drive at {l}:, but WSL hasn't mounted it, so it can't "
+                f"be written from here. Mount it with `sudo mount -t drvfs {l}: /mnt/{l.lower()}` "
+                "and run the command again."
+            )
+        return (
+            "mcuctl found no CIRCUITPY drive for this board on the computer. Check that the "
+            "drive is listed there (replug the board's USB cable if not) and run the command "
+            "again, or give the board its own filesystem with storage.disable_usb_drive() in "
+            "boot.py."
+        )
+
     def _find_circuitpy_host_roots(self) -> list[str]:
         """Host paths for a mounted CIRCUITPY drive (Windows letters or /media)."""
         roots: list[str] = []
+        self._unmounted_drives = []
         # Windows: query volume label via PowerShell (works from WSL too).
         try:
             ps = (
@@ -3927,12 +3976,9 @@ print(repr(_out))
             for line in out.splitlines():
                 letter = line.strip().rstrip("\\/")
                 if len(letter) >= 2 and letter[1] == ":":
-                    # Prefer WSL mount if present, else Windows path for Windows python.
-                    wsl = f"/mnt/{letter[0].lower()}"
-                    if Path(wsl).is_dir():
-                        roots.append(wsl)
-                    else:
-                        roots.append(letter + "\\")
+                    root = self._host_path_for_drive(letter[0])
+                    if root:
+                        roots.append(root)
         except Exception:
             pass
         # Linux / macOS common mounts
@@ -4476,12 +4522,7 @@ Write-Output $n
                         self._sync_remote_fs(t)
                     except Exception as e:
                         serial_err = e
-                        err_s = str(e).lower()
-                        if (
-                            "read-only" not in err_s
-                            and "errno 30" not in err_s
-                            and "erofs" not in err_s
-                        ):
+                        if not is_read_only_error(e):
                             raise
                         roots = self._circuitpy_roots_for_device()
                         if not roots:
@@ -4489,10 +4530,7 @@ Write-Output $n
                             if web_fallback_err is not None:
                                 hint = f" ({web_fallback_err})"
                             raise RuntimeError(
-                                "circup staged libraries, but the CircuitPython filesystem "
-                                "is read-only over serial and no CIRCUITPY drive is mounted."
-                                + hint
-                                + f" Serial error: {e}"
+                                f"circup fetched the libraries but could not copy them: {e}" + hint
                             ) from e
                         host_lib = Path(roots[0]) / "lib"
                         host_root = roots[0]
@@ -4921,11 +4959,17 @@ print(repr(rows))
             root = (dest.rstrip("/") + "/" + src_p.name) if dest_exists and not contents_only else dest
             try:
                 t.fs_mkdir(root)
-            except Exception:
+            except Exception as err:
                 # Already there is fine; a missing parent isn't, and would
                 # otherwise surface as a file inside it not being found.
                 if not self._remote_isdir(t, root):
                     parent = root.rstrip("/").rsplit("/", 1)[0] or "/"
+                    if is_read_only_error(err):
+                        raise RuntimeError(
+                            f"can't create {root}: the board's filesystem is read-only to the "
+                            "board while its CIRCUITPY drive is mounted on the computer. "
+                            + self._circuitpy_drive_hint()
+                        ) from None
                     raise RuntimeError(
                         f"can't create {root}: the folder {parent} isn't on the board "
                         f"(make it first: mcuctl mkdir {parent})"
