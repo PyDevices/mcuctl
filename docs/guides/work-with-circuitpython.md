@@ -48,6 +48,20 @@ import supervisor
 supervisor.get_previous_traceback()   # from the previous code.py run
 ```
 
+That is why `mcuctl put` and `mcuctl circup` copy to the drive when the computer has it
+mounted. If they can't find the drive, the write over serial fails with
+`[Errno 30] Read-only filesystem`, and mcuctl says the board's filesystem is read-only
+instead of reporting a missing folder.
+
+On WSL, a `COMn` port is driven from Windows Python, which reaches the drive by its letter
+(`D:\`), so nothing needs mounting. A Linux port (usbipd) needs WSL to have mounted the
+drive. One plugged in after WSL started shows as an empty `/mnt/d`; mcuctl names the
+letter, and this mounts it:
+
+```sh
+sudo mount -t drvfs D: /mnt/d
+```
+
 `supervisor.set_next_code_file()` chooses what runs next.
 
 ## Don't assume auto-reload
