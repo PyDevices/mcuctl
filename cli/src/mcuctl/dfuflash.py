@@ -133,8 +133,20 @@ def flash(
         if r.returncode != 0:
             raise DfuError(f"dfu-util failed writing {path.name} (exit {r.returncode}): {(r.stdout + r.stderr).strip()[-400:]}")
         written.append({"file": path.name, "offset": hex(offset), "skipped": False})
-    if all(w["skipped"] for w in written):
-        # Nothing was written, so nothing made the board leave DFU.
+    if written[-1]["skipped"]:
+        # The write that would have left DFU didn't happen: an upload can leave too.
         offset, path = parts[-1]
-        go(["-d", dev_id, "-a", str(alt_for(starts, offset)), "-s", f"0x{offset:08X}:{path.stat().st_size}:leave", "-U", str(Path(tempfile.gettempdir()) / "mcuctl-dfu-leave.bin")])
+        with tempfile.TemporaryDirectory() as tmp:
+            left = go(
+                [
+                    "-d", dev_id, "-a", str(alt_for(starts, offset)),
+                    "-s", f"0x{offset:08X}:{path.stat().st_size}:leave",
+                    "-U", str(Path(tmp) / "leave.bin"),
+                ]
+            )
+        if left.returncode != 0:
+            raise DfuError(
+                f"the files are written, but the board didn't leave DFU (exit {left.returncode}): "
+                f"{(left.stdout + left.stderr).strip()[-300:]}"
+            )
     return {"method": "dfu", "device": dev_id, "files": written}

@@ -181,6 +181,12 @@ class FlashTests(Isolated):
         self.assertEqual(skipped[FILES["flash"][0]], False)
         self.assertEqual(board.memory[0x90F00000], FILES["wifi"][1])
 
+    def test_the_board_leaves_dfu_even_when_its_last_file_is_skipped(self):
+        board = Board()
+        board.memory = {0x08040000: FILES["flash"][1]}
+        dfuflash.flash(self.app, log=lambda _m: None, run=board)
+        self.assertTrue(any("-s" in c and ":leave" in c[c.index("-s") + 1] for c in board.calls))
+
     def test_a_board_that_isnt_in_dfu_says_how_to_get_it_there(self):
         with self.assertRaisesRegex(dfuflash.DfuError, "no board in DFU mode"):
             dfuflash.flash(self.app, log=lambda _m: None, run=Board(listing=""))
