@@ -1013,6 +1013,7 @@ class Session:
         # Set when connect had to skip raw soft-reset because boot loops on a
         # corrupt filesystem (soft-reset would never re-enter raw REPL).
         self.filesystem_warning: Optional[str] = None
+        self.boot_warning: Optional[str] = None
         # Optional read-only second COM for debug prints (UART stays control).
         self._tee_stop = threading.Event()
         self._tee_thread: Optional[threading.Thread] = None
@@ -1170,6 +1171,7 @@ class Session:
             trace("previous session closed")
             self.baud = baud
             self.filesystem_warning = None
+            self.boot_warning = None
             last_probe_err: Optional[Exception] = None
             for attempt in range(1, max(1, attempts) + 1):
                 last = attempt >= max(1, attempts)
@@ -1276,6 +1278,8 @@ class Session:
             result["resumed"] = True
         if self.filesystem_warning:
             result["filesystem_warning"] = self.filesystem_warning
+        if self.boot_warning:
+            result["boot_warning"] = self.boot_warning
         if self.board_identity:
             result["board"] = dict(self.board_identity)
         return result
@@ -1832,7 +1836,44 @@ class Session:
             t.in_raw_repl = False
         except Exception:
             pass
-        t.enter_raw_repl(soft_reset=True, timeout_overall=10.0)
+        try:
+            t.enter_raw_repl(soft_reset=True, timeout_overall=10.0)
+        except Exception as e:
+            if is_dead_serial_error(e):
+                raise
+            self._interrupt_rerun_boot(t)
+
+    def _interrupt_rerun_boot(self, t: Any) -> None:
+        """Take the raw REPL from a ``boot.py`` the soft reset ran and that doesn't end.
+
+        A ``boot.py`` that waits for Wi-Fi, or loops, holds the board in the
+        reset it just started, so the raw REPL never answers (mcuctl#262).
+        Ctrl-C stops that run, and the session carries on without the reset:
+        the board keeps whatever ``boot.py`` had set up, and says so in
+        ``boot_warning``.
+        """
+        import time
+
+        serial = t.serial
+        trace("soft reset gave no raw REPL; interrupting boot.py")
+        try:
+            t.in_raw_repl = False
+        except Exception:
+            pass
+        for _ in range(6):
+            try:
+                serial.write(b"\x03")
+            except Exception as e:
+                if is_dead_serial_error(e):
+                    raise RuntimeError(f"serial handle dead during interrupt: {e}") from e
+            time.sleep(0.15)
+        self._drain_until_quiet(serial, 0.3, 3.0)
+        t.enter_raw_repl(soft_reset=False, timeout_overall=8.0)
+        self.boot_warning = (
+            "The soft reset ran boot.py again and it didn't finish, so mcuctl "
+            "interrupted it and went on without a clean restart. What boot.py "
+            "had set up so far is still in place."
+        )
     @staticmethod
     def _friendly_port_open_error(device: str, exc: BaseException) -> str:
         if isinstance(exc, webrepl.WebReplError):

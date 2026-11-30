@@ -1095,6 +1095,8 @@ def connect_device(client: RpcClient, device: str, baud: int) -> Any:
     params = connect_params(device, baud)
     res = client.call("connect", params)
     boards.record_connect(device, res, params.get("password"))
+    if isinstance(res, dict) and res.get("boot_warning"):
+        print(f"mcuctl: {res['boot_warning']}", file=sys.stderr)
     return res
 
 
