@@ -523,6 +523,7 @@ FLASHERS = {
     "esp32": "esptool",
     "rp2": "uf2/picotool",
     "samd": "uf2",
+    "stm32": "dfu",
 }
 
 
@@ -1743,6 +1744,15 @@ def do_flash(ns: argparse.Namespace) -> None:
         flash_esp32(ns, mp, artifact)
     elif port in ("rp2", "samd"):
         flash_uf2(ns, artifact)
+    elif port == "stm32":
+        from . import dfuflash
+
+        try:
+            result = dfuflash.flash(artifact, log=emit_log)
+        except (dfuflash.DfuError, OSError, subprocess.SubprocessError) as e:
+            emit_result(False, method="dfu", artifact=str(artifact), error=str(e))
+        else:
+            emit_result(True, artifact=str(artifact), **result)
     else:
         emit_result(False, error=f"No flasher for '{port}'.")
     save_state({"lastDevice": ns.device or ""})

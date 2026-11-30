@@ -76,8 +76,12 @@ FLASHERS = {
     "samd": "uf2",
     "nrf": "uf2",
     "mimxrt": "uf2",
+    "stm32": "dfu",
 }
-PORT_ORDER = ("esp32", "rp2", "samd", "nrf", "mimxrt")
+PORT_ORDER = ("esp32", "rp2", "samd", "nrf", "mimxrt", "stm32")
+#: Ports whose boards are flashable only from OmniPython's own releases, which
+#: name each file's address (a board's ``.dfu`` from micropython.org isn't written).
+OMNIPYTHON_ONLY_PORTS = ("stm32",)
 
 Fetcher = Callable[[str, float], str]
 
@@ -430,7 +434,8 @@ class OmnipythonBuilds(FirmwareSource):
             date = re.sub(r"\D", "", str(manifest.get("built") or ""))[:12]
             for f in build.get("files") or []:
                 role, name = f.get("role"), str(f.get("name") or "")
-                if role not in ("flash", "app", "uf2"):
+                dfu = board["port"] == "stm32"
+                if role not in (("flash", "wifi", "romfs") if dfu else ("flash", "app", "uf2")):
                     continue
                 asset = by_name.get(name)
                 if asset is None:
@@ -438,6 +443,10 @@ class OmnipythonBuilds(FirmwareSource):
                         f"release {tag} lists {name} for {board['board']} but has no such file"
                     )
                 offset = ""
+                if dfu:
+                    # The file's name carries where it goes: ``...firmware0-at-0x08040000.bin``.
+                    at = re.search(r"-at-(0x[0-9a-fA-F]+)\.\w+$", name)
+                    offset = normalize_flash_offset(at.group(1)) if at else ""
                 if board["port"] == "esp32":
                     if role == "flash":
                         offset = board["flash_offset"]
@@ -449,7 +458,8 @@ class OmnipythonBuilds(FirmwareSource):
                         "version": tag,
                         "date": date,
                         "url": self._asset_url(rel, asset),
-                        "kind": "app-bin" if role == "app" else artifact_kind(name),
+                        "kind": "dfu" if dfu else ("app-bin" if role == "app" else artifact_kind(name)),
+                        "role": role,
                         "variant": "",
                         "channel": channel,
                         "offset": offset,
@@ -556,6 +566,8 @@ def load_catalog(
         for b in source.boards(fetch=fetch, force=force):
             if b["port"] not in FLASHERS or b["board"].upper() in seen:
                 continue
+            if b["port"] in OMNIPYTHON_ONLY_PORTS and b["source"] != OmnipythonBuilds.name:
+                continue
             seen.add(b["board"].upper())
             merged.append(b)
     order = {p: i for i, p in enumerate(PORT_ORDER)}
@@ -646,13 +658,17 @@ def preferred_artifact_kind(entry: dict[str, Any], *, uf2: bool = False) -> str:
     """
     if uf2:
         return "uf2"
-    return "bin" if FLASHERS.get(entry.get("port") or "") == "esptool" else "uf2"
+    flasher = FLASHERS.get(entry.get("port") or "")
+    return "bin" if flasher == "esptool" else "dfu" if flasher == "dfu" else "uf2"
 
 
 def flashable_files(entry: dict[str, Any], files: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The files mcuctl can write to this board: ESP ``.bin`` or any ``.uf2``."""
     esp = entry.get("port") == "esp32"
-    return [f for f in files if f["kind"] == "uf2" or (esp and f["kind"] == "bin")]
+    dfu = entry.get("port") == "stm32"
+    return [
+        f for f in files if f["kind"] == "uf2" or (esp and f["kind"] == "bin") or (dfu and f["kind"] == "dfu")
+    ]
 
 
 def downloads_by_variant(
@@ -671,6 +687,7 @@ def downloads_by_variant(
                 "channel": f["channel"],
                 "mp_variant": f["variant"],
                 "offset": f["offset"],
+                "role": f.get("role", ""),
                 "sha256": f.get("sha256", ""),
             }
         )
@@ -922,9 +939,17 @@ def download_board(
     entry = find_variant(board, catalog=catalog)
     if not entry:
         raise _not_in_catalog(board, source, catalog)
+    by_variant = downloads_by_variant(entry, fetch=fetch, force=force)
     chosen = pick_download(
-        entry, version=version, preview=preview, mp_variant=mp_variant, fetch=fetch, uf2=uf2
+        entry, version=version, preview=preview, mp_variant=mp_variant, fetch=fetch, uf2=uf2,
+        by_variant=by_variant,
     )
+    if entry["port"] == "stm32":
+        parts = [
+            d for d in by_variant[mp_variant or ""]
+            if d["kind"] == "dfu" and d["version"] == chosen["version"]
+        ]
+        return download_parts(entry, chosen, parts, mp_variant, progress=progress, on_url=on_url, force=force)
     cached = not force and cached_file(chosen["url"], name=chosen["name"]).is_file()
     if on_url and not cached:
         on_url(chosen["url"])
@@ -964,3 +989,78 @@ def download_board(
     if expected:
         out["sha256"] = expected
     return out
+
+
+#: The order a DFU board's files are written in. The application goes last: it
+#: ends with the board leaving DFU, and the files it reads (the ROMFS, the radio
+#: firmware) have to be in place by then.
+_DFU_ROLE_ORDER = ("wifi", "romfs", "flash")
+
+
+def download_parts(
+    entry: dict[str, Any],
+    chosen: dict[str, Any],
+    parts: list[dict[str, Any]],
+    mp_variant: str,
+    *,
+    progress: Optional[Callable[[int, int], None]] = None,
+    on_url: Optional[Callable[[str], None]] = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Download every file of a board that is flashed as several (a Giga's two firmwares and its ROMFS).
+
+    Each file is checked against the release's sha256, and the files are kept
+    together in the cache so `firmware flash --artifact` on the application finds the rest.
+    The result is `download_board`'s, with ``parts`` listing each file with the address it is written to.
+    """
+    if not parts:
+        raise RuntimeError(f"{entry['board']} has no files in {chosen['version']}")
+    done: list[dict[str, Any]] = []
+    cached_all = True
+    for part in sorted(parts, key=lambda d: _DFU_ROLE_ORDER.index(d["role"]) if d["role"] in _DFU_ROLE_ORDER else 9):
+        cached = not force and cached_file(part["url"], name=part["name"]).is_file()
+        cached_all = cached_all and cached
+        if on_url and not cached:
+            on_url(part["url"])
+        path = download_file(part["url"], progress=progress, force=force, name=part["name"])
+        actual = _sha256(path)
+        if part.get("sha256") and actual != part["sha256"]:
+            if not cached:
+                path.unlink()
+            raise RuntimeError(
+                f"{path.name} has sha256 {actual}, but the release lists {part['sha256']}"
+                + (f"; the copy in {path.parent} is not the published file, run again with --force" if cached else "")
+            )
+        done.append(
+            {
+                "role": part["role"],
+                "name": part["name"],
+                "path": str(path),
+                "size": path.stat().st_size,
+                "offset": part["offset"],
+                "sha256": actual,
+            }
+        )
+    app = next((p for p in done if p["role"] == "flash"), done[-1])
+    return {
+        "ready": True,
+        "artifact": app["path"],
+        "size": app["size"],
+        "mtime": Path(app["path"]).stat().st_mtime,
+        "source": "download",
+        "cached": cached_all,
+        "catalogSource": entry["source"],
+        "board": entry["board"],
+        "variant": mp_variant or "",
+        "version": chosen["version"],
+        "kind": "dfu",
+        "family": entry["family"],
+        "port": entry["port"],
+        "url": chosen["url"],
+        "info_url": entry["info_url"],
+        "vendor": entry["vendor"],
+        "model": entry["model"],
+        "flashOffset": app["offset"],
+        "sha256": app["sha256"],
+        "parts": done,
+    }
