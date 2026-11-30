@@ -1233,6 +1233,20 @@ def start(
         "log": str(d / TRANSCRIPT),
         "stream": str(d / STREAM),
     }
+    if device:
+        # A board running an app from main.py has no prompt to give. Press
+        # Enter, and when none comes, Ctrl-C the app, as `eval` does on
+        # connect (mcuctl#268).
+        since = stream_size(key)
+        write(key, b"\r")
+        got, _, _ = wait_for(key, since, lambda t: _line_start_prompt(t, 0) >= 0 or ">>> " in t, 2.5)
+        if not got:
+            r = interrupt(key, timeout=10.0)
+            result["interrupted"] = True
+            result["prompt"] = bool(r.get("prompt"))
+        else:
+            result["prompt"] = True
+            set_cursor(key, stream_size(key))
     if spawn:
         # A fresh interpreter prints its banner and a prompt; wait for it.
         got, text, end = wait_for(key, 0, lambda t: _line_start_prompt(t, 0) >= 0, 15.0)

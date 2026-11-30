@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import re
 import select
 import socket
 import struct
@@ -309,6 +310,8 @@ class WebSocketSerial:
         self._parser = FrameParser()
         self._rx = bytearray()  # text frames: the REPL stream
         self._brx = bytearray()  # binary frames: file-transfer replies
+        self._held = b""  # a tail that may be the board turning another client away
+        self._held_at = 0.0
         self._last_data_op = OP_TEXT
         self._closed_reason: Optional[str] = None
         #: REPL bytes received so far, counted before any reader takes them, so
@@ -621,6 +624,7 @@ class WebSocketSerial:
 
     def _pump(self, wait: float) -> None:
         """Receive whatever has arrived (waiting up to ``wait`` s for the first byte)."""
+        self._release_held()
         sock = self._sock
         if sock is None or self._closed_reason:
             return
@@ -644,12 +648,40 @@ class WebSocketSerial:
                 return
             self._absorb(chunk)
 
+    def _without_rejections(self, payload: bytes) -> bytes:
+        """``payload`` without the line a board prints when it turns another client away.
+
+        The board has one session. A second ``mcuctl`` call is refused, but the
+        refusal is printed on the first session, in the middle of a raw-REPL
+        reply, and a long install or upload read it as garbage and gave up.
+        A tail that may be the start of that line waits for the rest.
+        """
+        data = self._held + payload
+        self._held = b""
+        data = _REJECTED.sub(b"", data)
+        at = data.rfind(b"\n")
+        if at >= 0:
+            start = at - 1 if at > 0 and data[at - 1 : at] == b"\r" else at
+            if _could_start_rejection(data[start:]):
+                self._held = data[start:]
+                self._held_at = time.monotonic()
+                data = data[:start]
+        return data
+
+    def _release_held(self) -> None:
+        """Hand on a held tail that turned out not to be the line, after a moment."""
+        if self._held and time.monotonic() - self._held_at >= _REJECTED_HOLD:
+            self._rx += self._held
+            self.rx_total += len(self._held)
+            self._held = b""
+
     def _absorb(self, data: bytes) -> None:
         for opcode, payload in self._parser.feed(data):
             if opcode == OP_CONT:
                 opcode = self._last_data_op
             if opcode == OP_TEXT:
                 self._last_data_op = opcode
+                payload = self._without_rejections(payload)
                 self._rx += payload
                 self.rx_total += len(payload)
             elif opcode == OP_BINARY:
@@ -677,11 +709,40 @@ class WebSocketSerial:
         return f"{self.port}: port is closed ({reason})"
 
 
+#: What a board prints to the session it already serves when a second client
+#: connects, before it hangs up on that one. It lands in the middle of whatever
+#: the first client is reading, so it is cut out of the stream.
+_REJECTED = re.compile(rb"\r?\nConcurrent WebREPL connection from \([^)]*\) rejected\r?\n")
+_REJECTED_HEAD = b"\nConcurrent WebREPL connection from ("
+#: A held-back tail that may be the start of that message is let go after this long.
+_REJECTED_HOLD = 0.25
+
+
+def _could_start_rejection(tail: bytes) -> bool:
+    """Whether ``tail`` is the beginning of the board's rejection line, cut short."""
+    if tail.startswith(b"\r\n"):
+        tail = tail[1:]
+    if not tail.startswith(b"\n"):
+        return False
+    if len(tail) <= len(_REJECTED_HEAD):
+        return _REJECTED_HEAD.startswith(tail)
+    if not tail.startswith(_REJECTED_HEAD):
+        return False
+    rest = tail[len(_REJECTED_HEAD) :]
+    close = rest.find(b")")
+    if close < 0:
+        return len(rest) < 64
+    after = rest[close + 1 :]
+    return b" rejected\r\n".startswith(after) or b" rejected\n".startswith(after)
+
+
 #: WebREPL's file-transfer header (``struct webrepl_file`` in modwebrepl.c).
 _FILE_HDR = struct.Struct("<2sBBQLH64s")
 _PUT_FILE = 1
 #: ``fname`` is 64 bytes and must end in a NUL.
 MAX_PUT_NAME = 63
+#: A PUT that lands this many bytes short or fewer is sent again once.
+LOST_BYTES_MAX = 16
 #: Board-side read size when streaming a file back.
 GET_CHUNK = 4096
 #: ``MP_STREAM_SET_DATA_OPTS`` and ``FRAME_BIN`` from py/stream.h, modwebsocket.h.
@@ -739,7 +800,9 @@ def _transport_class() -> Any:
 
         # --- files ---------------------------------------------------------
 
-        def fs_writefile(self, dest, data, chunk_size=256, progress_callback=None):
+        def fs_writefile(
+            self, dest, data, chunk_size=256, progress_callback=None, _retried=False
+        ):
             name = dest.encode("utf-8")
             if not self.in_raw_repl:
                 return super().fs_writefile(dest, data, chunk_size, progress_callback)
@@ -767,6 +830,13 @@ def _transport_class() -> Any:
             # modwebrepl ignores a failed flash write (assert(0) is compiled
             # out), so check what landed.
             size = int(self.eval("__import__('os').stat(%r)[6]" % dest))
+            if size != len(data) and 0 < len(data) - size <= LOST_BYTES_MAX and not _retried:
+                # A few bytes short is a lost byte, not a full filesystem:
+                # the board drops one when its socket has only the start of
+                # a chunk ready (mcuctl#269). Send the file once more.
+                return self.fs_writefile(
+                    dest, data, chunk_size, progress_callback, _retried=True
+                )
             if size != len(data):
                 raise TransportError(
                     f"{dest}: board holds {size} of {len(data)} bytes after upload "

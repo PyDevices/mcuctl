@@ -81,7 +81,7 @@ class CatalogTests(Isolated):
     def test_builds_become_boards_by_their_id(self):
         cat = self.catalog(Network([release("v0.8.0")]))
         by_id = {b["board"]: b for b in cat}
-        self.assertEqual(set(by_id), {"mp-p4-devkit", "mp-s3-octal", "cp-feather-rp2040"})
+        self.assertEqual(set(by_id), {"mp-p4-devkit", "mp-s3-octal", "cp-feather-rp2040", "mp-giga-shield"})
         self.assertEqual(by_id["mp-p4-devkit"]["port"], "esp32")
         self.assertEqual(by_id["mp-p4-devkit"]["flash_offset"], "0x2000")
         self.assertEqual(by_id["cp-feather-rp2040"]["port"], "rp2")
@@ -98,7 +98,7 @@ class CatalogTests(Isolated):
 
     def test_releases_without_a_manifest_are_not_firmware(self):
         net = Network([release("v0.9.0", manifest=False), release("v0.8.0")])
-        self.assertEqual(len(self.catalog(net)), 3)
+        self.assertEqual(len(self.catalog(net)), 4)
 
     def test_no_release_is_an_error_that_mentions_drafts(self):
         with self.assertRaisesRegex(RuntimeError, "GH_TOKEN"):
@@ -116,7 +116,7 @@ class CatalogTests(Isolated):
         with self.assertRaisesRegex(RuntimeError, "GH_TOKEN"):
             self.catalog(net)
         with mock.patch.dict("os.environ", {"GH_TOKEN": "t"}):
-            self.assertEqual(len(self.catalog(net)), 3)
+            self.assertEqual(len(self.catalog(net)), 4)
 
     def test_an_unknown_board_lists_what_the_source_has(self):
         net = Network([release("v0.8.0")])

@@ -50,12 +50,30 @@ The board is a build's name from the release (`mp-s3-octal`, `mp-p4-devkit`,
 for ESP builds and the `.uf2` for RP2, checks it against the sha256 the release
 lists, and prints the offset to flash it at. A release marked as a preview is
 fetched with `--preview`. A name the source doesn't have is an error that lists
-the names it does, and mcuctl doesn't try micropython.org in its place. The
-Arduino GIGA's firmware comes as several files and isn't offered. Without
+the names it does, and mcuctl doesn't try micropython.org in its place. Without
 `--source`, the catalog is micropython.org's, as before.
 
 A draft release is visible only with a GitHub token: set `GH_TOKEN` or
 `GITHUB_TOKEN` and mcuctl sends it to api.github.com and nowhere else.
+
+### Flash an Arduino GIGA
+
+The GIGA's firmware is three files: the application, the Wi-Fi firmware and the
+ROMFS. `download` fetches all three and checks each against the release's hash:
+
+```bash
+mcuctl firmware download --board mp-giga-shield --source omnipython --version TAG
+mcuctl bootloader -d PORT          # puts the board in DFU
+mcuctl firmware flash --port stm32 --artifact PATH_PRINTED_BY_DOWNLOAD
+```
+
+The names of the files carry the addresses they are written to
+(`...firmware0-at-0x08040000.bin`), so `--artifact` takes the application and
+finds the other two beside it. mcuctl writes with `dfu-util`, which has to be
+installed. Before each write it reads that part back, and a part the board
+already holds isn't written again. The application goes last, and the board
+leaves DFU when it's done. On WSL, attach the board to the Linux side first
+(`usbipd attach --wsl --busid ID`).
 
 ## Flash an ESP board
 
@@ -115,7 +133,9 @@ not mounted under `/mnt`, so discovery also asks Windows for drive letters, and
 ## Partition layout
 
 If the layout on the board differs from the image's, mcuctl stops and warns
-instead of erasing. Tick **Erase flash before writing** and flash again, knowing
+instead of erasing, unless the filesystem partition is where it was and the same
+size. Then the files stay, and mcuctl flashes and says which other partitions
+changed. Otherwise, tick **Erase flash before writing** and flash again, knowing
 a full erase wipes the filesystem partition and every file on the board.
 [Build firmware](build-firmware.md#when-the-image-doesnt-fit) covers the build
 side.

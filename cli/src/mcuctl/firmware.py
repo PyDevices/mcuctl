@@ -523,6 +523,7 @@ FLASHERS = {
     "esp32": "esptool",
     "rp2": "uf2/picotool",
     "samd": "uf2",
+    "stm32": "dfu",
 }
 
 
@@ -1295,8 +1296,28 @@ def _esp32_layout_check(
         "determined": True,
         "changed": bool(differences) or got_blob[: len(want_blob)] != want_blob,
         "differences": differences,
+        "filesystem_in_place": _filesystem_in_place(want, got),
         "source": source,
     }
+
+
+def _filesystem_in_place(want: list[dict[str, Any]], got: list[dict[str, Any]]) -> bool:
+    """Whether the filesystem partitions of two tables are the same, offset and size.
+
+    MicroPython finds its filesystem where the table puts it, so a table that
+    leaves it alone keeps the user's files. A table with no filesystem
+    partition on either side says nothing about them, so that is False.
+    """
+
+    def keyed(rows: list[dict[str, Any]]) -> set[tuple[Any, ...]]:
+        return {
+            (r["name"], r["type"], r["subtype"], r["offset"], r["size"])
+            for r in rows
+            if _is_storage_row(r)
+        }
+
+    mine, theirs = keyed(want), keyed(got)
+    return bool(mine) and mine == theirs
 
 
 # An ESP-IDF image starts with 0xE9. An application image carries its
@@ -1423,7 +1444,17 @@ def flash_esp32(ns: argparse.Namespace, mp: Optional[Path], artifact: Path) -> N
         # A moved vfs/storage offset leaves a stale filesystem that boots corrupt.
         # Never auto-erase: warn and require an explicit erase + second Flash.
         check = _esp32_layout_check(base, artifact, offset, s2_rom_usb)
-        if check.get("determined") and check.get("changed"):
+        if (
+            check.get("determined")
+            and check.get("changed")
+            and check.get("filesystem_in_place")
+        ):
+            emit_log(
+                "[mcuctl] partition layout changed, and the filesystem partition "
+                "is where it was, so its files stay: "
+                + "; ".join(check.get("differences") or ["the tables differ byte for byte"])
+            )
+        elif check.get("determined") and check.get("changed"):
             differences = check.get("differences") or []
             detail = "; ".join(differences) if differences else (
                 "the tables differ byte for byte but name the same partitions"
@@ -1713,6 +1744,15 @@ def do_flash(ns: argparse.Namespace) -> None:
         flash_esp32(ns, mp, artifact)
     elif port in ("rp2", "samd"):
         flash_uf2(ns, artifact)
+    elif port == "stm32":
+        from . import dfuflash
+
+        try:
+            result = dfuflash.flash(artifact, log=emit_log)
+        except (dfuflash.DfuError, OSError, subprocess.SubprocessError) as e:
+            emit_result(False, method="dfu", artifact=str(artifact), error=str(e))
+        else:
+            emit_result(True, artifact=str(artifact), **result)
     else:
         emit_result(False, error=f"No flasher for '{port}'.")
     save_state({"lastDevice": ns.device or ""})

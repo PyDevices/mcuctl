@@ -1013,6 +1013,7 @@ class Session:
         # Set when connect had to skip raw soft-reset because boot loops on a
         # corrupt filesystem (soft-reset would never re-enter raw REPL).
         self.filesystem_warning: Optional[str] = None
+        self.boot_warning: Optional[str] = None
         # Optional read-only second COM for debug prints (UART stays control).
         self._tee_stop = threading.Event()
         self._tee_thread: Optional[threading.Thread] = None
@@ -1170,6 +1171,7 @@ class Session:
             trace("previous session closed")
             self.baud = baud
             self.filesystem_warning = None
+            self.boot_warning = None
             last_probe_err: Optional[Exception] = None
             for attempt in range(1, max(1, attempts) + 1):
                 last = attempt >= max(1, attempts)
@@ -1276,6 +1278,8 @@ class Session:
             result["resumed"] = True
         if self.filesystem_warning:
             result["filesystem_warning"] = self.filesystem_warning
+        if self.boot_warning:
+            result["boot_warning"] = self.boot_warning
         if self.board_identity:
             result["board"] = dict(self.board_identity)
         return result
@@ -1832,7 +1836,44 @@ class Session:
             t.in_raw_repl = False
         except Exception:
             pass
-        t.enter_raw_repl(soft_reset=True, timeout_overall=10.0)
+        try:
+            t.enter_raw_repl(soft_reset=True, timeout_overall=10.0)
+        except Exception as e:
+            if is_dead_serial_error(e):
+                raise
+            self._interrupt_rerun_boot(t)
+
+    def _interrupt_rerun_boot(self, t: Any) -> None:
+        """Take the raw REPL from a ``boot.py`` the soft reset ran and that doesn't end.
+
+        A ``boot.py`` that waits for Wi-Fi, or loops, holds the board in the
+        reset it just started, so the raw REPL never answers (mcuctl#262).
+        Ctrl-C stops that run, and the session carries on without the reset:
+        the board keeps whatever ``boot.py`` had set up, and says so in
+        ``boot_warning``.
+        """
+        import time
+
+        serial = t.serial
+        trace("soft reset gave no raw REPL; interrupting boot.py")
+        try:
+            t.in_raw_repl = False
+        except Exception:
+            pass
+        for _ in range(6):
+            try:
+                serial.write(b"\x03")
+            except Exception as e:
+                if is_dead_serial_error(e):
+                    raise RuntimeError(f"serial handle dead during interrupt: {e}") from e
+            time.sleep(0.15)
+        self._drain_until_quiet(serial, 0.3, 3.0)
+        t.enter_raw_repl(soft_reset=False, timeout_overall=8.0)
+        self.boot_warning = (
+            "The soft reset ran boot.py again and it didn't finish, so mcuctl "
+            "interrupted it and went on without a clean restart. What boot.py "
+            "had set up so far is still in place."
+        )
     @staticmethod
     def _friendly_port_open_error(device: str, exc: BaseException) -> str:
         if isinstance(exc, webrepl.WebReplError):
@@ -2378,10 +2419,11 @@ class Session:
         new = dict(old)
         order: list[str] = []
         if action == "enable":
-            try:
-                wifiboard.check_new_password(password)
-            except ValueError as e:
-                raise RuntimeError(str(e)) from e
+            if password:
+                try:
+                    wifiboard.check_new_password(password)
+                except ValueError as e:
+                    raise RuntimeError(str(e)) from e
             prereqs = wifiboard.parse_identity(t.exec(wifiboard.PREREQ_CODE)) or {}
             problems.extend(wifiboard.prereq_problems(prereqs))
             if boot is not None and wifiboard.find_block(boot):
@@ -2389,7 +2431,7 @@ class Session:
                     "boot.py already has mcuctl's Wi-Fi block. Disable Wi-Fi access first "
                     "to change the password."
                 )
-            if cfg is not None and not wifiboard.cfg_is_ours(cfg) and backup is not None:
+            if password and cfg is not None and not wifiboard.cfg_is_ours(cfg) and backup is not None:
                 problems.append(
                     f"{wifiboard.WEBREPL_CFG_BACKUP_PATH} is already on the board, so "
                     f"mcuctl can't keep a copy of the {wifiboard.WEBREPL_CFG_PATH} that is there. "
@@ -2397,10 +2439,13 @@ class Session:
                 )
             if not problems:
                 new[wifiboard.BOOT_PATH] = wifiboard.add_block(boot)
-                new[wifiboard.WEBREPL_CFG_PATH] = wifiboard.webrepl_cfg_text(password or "")
-                if cfg is not None and not wifiboard.cfg_is_ours(cfg):
-                    new[wifiboard.WEBREPL_CFG_BACKUP_PATH] = cfg
-                order = [wifiboard.WEBREPL_CFG_BACKUP_PATH, wifiboard.WEBREPL_CFG_PATH, wifiboard.BOOT_PATH]
+                if password:
+                    new[wifiboard.WEBREPL_CFG_PATH] = wifiboard.webrepl_cfg_text(password)
+                    if cfg is not None and not wifiboard.cfg_is_ours(cfg):
+                        new[wifiboard.WEBREPL_CFG_BACKUP_PATH] = cfg
+                    order = [wifiboard.WEBREPL_CFG_BACKUP_PATH, wifiboard.WEBREPL_CFG_PATH, wifiboard.BOOT_PATH]
+                else:
+                    order = [wifiboard.BOOT_PATH]
         else:
             if boot is None or not wifiboard.find_block(boot):
                 problems.append("boot.py has no mcuctl Wi-Fi block, so there is nothing to remove.")
@@ -2526,6 +2571,19 @@ class Session:
             )
         problems: list[str] = []
         circuitpython = (self.interpreter or "micropython") == "circuitpython"
+        # No password given: a MicroPython board that already has its
+        # /webrepl_cfg.py keeps it (mcuctl#274). Otherwise the caller has to ask for one.
+        if (
+            action == "enable"
+            and not password
+            and (circuitpython or self._read_text(t, wifiboard.WEBREPL_CFG_PATH) is None)
+        ):
+            return {
+                "action": action,
+                "needs_password": True,
+                "problems": [],
+                "_changes": [],
+            }
         if circuitpython:
             changes = self._cp_changes(t, action, password, problems)
         else:
@@ -2595,6 +2653,8 @@ class Session:
 
         def op(t):
             plan = self._wifi_access_change(t, action, password)
+            if plan.get("needs_password"):
+                raise RuntimeError("give a WebREPL password: the board has none to keep")
             if plan["problems"]:
                 raise RuntimeError(" ".join(plan["problems"]))
             if plan["sha256"] != (expect_sha256 or {}):
@@ -3775,7 +3835,11 @@ print(repr(_out))
             t.exec(self._OMIP_FIRMWARE_PROBE)
 
             def firmware(names, libs):
-                answer = t.eval("_mcuctl_firmware(%r, %r)" % (names, libs))
+                # A module that prints when imported (upysh does) would put its
+                # text ahead of the answer, so the answer is read separately
+                # from what the import printed (mcuctl#270).
+                t.exec("_mcuctl_found = _mcuctl_firmware(%r, %r)" % (names, libs))
+                answer = t.eval("_mcuctl_found")
                 if answer is None:
                     return None
                 found, left = answer

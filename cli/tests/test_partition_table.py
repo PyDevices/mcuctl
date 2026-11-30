@@ -25,6 +25,7 @@ from unittest import mock
 
 from mcuctl.firmware import (
     _PARTITION_TABLE_OFFSET,
+    _filesystem_in_place,
     diff_partition_tables,
     esp32_flash_offset,
     image_flash_offset,
@@ -116,6 +117,43 @@ class DiffTests(unittest.TestCase):
             parse_partition_table(GOOD), parse_partition_table(resized)
         )
         self.assertTrue(any("vfs" in d and "size" in d for d in got), got)
+
+
+# The Audio Kit's change from staged-rc6 to staged-final: the app slot grew and
+# the ROMFS behind it shrank, with vfs at 0x3da000 in both.
+KIT_OLD = (
+    entry("factory", 0, 0x00, 0x10000, 0x3C4000)
+    + entry("romfs", 1, 0x0A, 0x3D4000, 0x6000)
+    + entry("vfs", 1, 0x81, 0x3DA000, 0x26000)
+)
+KIT_NEW = (
+    entry("factory", 0, 0x00, 0x10000, 0x3C6000)
+    + entry("romfs", 1, 0x0A, 0x3D6000, 0x4000)
+    + entry("vfs", 1, 0x81, 0x3DA000, 0x26000)
+)
+
+
+class FilesystemInPlaceTests(unittest.TestCase):
+    def test_a_table_that_moves_only_other_partitions_keeps_the_filesystem(self):
+        want, got = parse_partition_table(KIT_NEW), parse_partition_table(KIT_OLD)
+        self.assertTrue(diff_partition_tables(want, got))
+        self.assertTrue(_filesystem_in_place(want, got))
+
+    def test_a_moved_vfs_is_not_in_place(self):
+        # The planted fault: the same check must refuse the T-Embed's case.
+        self.assertFalse(
+            _filesystem_in_place(parse_partition_table(GOOD), parse_partition_table(MOVED_VFS))
+        )
+
+    def test_a_resized_vfs_is_not_in_place(self):
+        resized = GOOD[: 4 * 32] + entry("vfs", 1, 0x81, 0x3A0000, 0x50000)
+        self.assertFalse(
+            _filesystem_in_place(parse_partition_table(GOOD), parse_partition_table(resized))
+        )
+
+    def test_tables_with_no_filesystem_partition_say_nothing(self):
+        rows = parse_partition_table(GOOD[: 4 * 32])
+        self.assertFalse(_filesystem_in_place(rows, rows))
 
 
 class FromImageTests(unittest.TestCase):

@@ -603,6 +603,24 @@ class WifiAccessTests(unittest.TestCase):
         self.assertNotIn("/webrepl_cfg.py.mcuctl-orig", board.files)
         self.assertEqual(board.files["/boot.py"], ORIGINAL_BOOT.encode())
 
+    def test_an_existing_webrepl_cfg_is_kept_when_no_password_is_given(self):
+        board = FakeBoard()
+        theirs = b'PASS = "theirs1"\n'
+        board.files["/webrepl_cfg.py"] = theirs
+        s = self.serial_session(board)
+        plan = s.wifi_access_plan("enable", None)
+        self.assertFalse(plan.get("needs_password"))
+        self.assertEqual(plan["paths"], ["/boot.py"])
+        s.wifi_access_apply("enable", None, plan["sha256"])
+        self.assertEqual(board.files["/webrepl_cfg.py"], theirs)
+        self.assertNotIn("/webrepl_cfg.py.mcuctl-orig", board.files)
+        self.assertIn(b"mcuctl wifi-access", board.files["/boot.py"])
+
+    def test_no_webrepl_cfg_and_no_password_asks_for_one(self):
+        s = self.serial_session(FakeBoard())
+        plan = s.wifi_access_plan("enable", None)
+        self.assertTrue(plan["needs_password"])
+
     def test_a_cfg_that_mcuctl_did_not_write_survives_disable_of_an_old_block(self):
         board = FakeBoard(boot=wifiboard.render_block() + ORIGINAL_BOOT)
         board.files["/webrepl_cfg.py"] = b'PASS = "theirs1"\n'

@@ -30,8 +30,9 @@ and the `webrepl` module. **Enable** then writes two files:
   built-in `network.WLAN` and `secrets.py`, waits up to 20 seconds, then calls
   `webrepl.start()`. If it can't join it prints a line and boot carries on.
 
-A `webrepl_cfg.py` that is already there is shown in the change and kept as
-`/webrepl_cfg.py.mcuctl-orig`. **Disable Wi-Fi access** (`mcuctl wifi disable`)
+A `webrepl_cfg.py` that is already there is kept as it is, and `mcuctl wifi enable`
+asks for no password unless the board has none. Give `--password` to replace it:
+the old file is shown in the change and kept as `/webrepl_cfg.py.mcuctl-orig`. **Disable Wi-Fi access** (`mcuctl wifi disable`)
 removes the block, gives back `boot.py` byte for byte (or deletes it if mcuctl
 created it), and puts the old `webrepl_cfg.py` back or deletes the one mcuctl
 wrote. `mcuctl wifi disable` also forgets the password mcuctl saved for the board,

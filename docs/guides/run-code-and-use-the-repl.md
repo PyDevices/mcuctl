@@ -42,6 +42,11 @@ After a deploy, a board that looks dead after `soft-reset` is expected: it
 skipped `main.py`. Use `soft-reboot` or `hard-reset` to run startup. Debug
 with `exec`, `eval` or `run` before rewriting `main.py`.
 
+A serial connect soft-resets the board to start from a clean interpreter, and
+that runs `boot.py` again. A `boot.py` that waits for Wi-Fi or loops would hold
+the board there, so after 10 seconds mcuctl interrupts it, carries on without
+the clean restart, and prints a warning. What `boot.py` had set up stays.
+
 ## Watch a program without stopping it
 
 `get`, `put` and `exec` all enter the raw REPL, which interrupts whatever is
