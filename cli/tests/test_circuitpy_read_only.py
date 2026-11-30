@@ -47,9 +47,8 @@ class ReadOnlyBoardTests(unittest.TestCase):
         t.fs_stat.side_effect = OSError(2, "ENOENT")
         s = self.mod.Session.__new__(self.mod.Session)
         s._circuitpy_msc_root = lambda: None
-        with tempfile.TemporaryDirectory() as d:
-            with self.assertRaises(RuntimeError) as cm:
-                s._cp_local_to_remote(t, d, "/lib/pkg", True, [], [])
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(RuntimeError) as cm:
+            s._cp_local_to_remote(t, d, "/lib/pkg", True, [], [])
         self.assertIn("/lib isn't on the board", str(cm.exception))
 
 

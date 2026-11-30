@@ -3942,10 +3942,10 @@ print(repr(_out))
         """What to do when this board's CIRCUITPY drive can't be used."""
         letters = getattr(self, "_unmounted_drives", [])
         if letters:
-            l = letters[0]
+            letter = letters[0]
             return (
-                f"Windows has a CIRCUITPY drive at {l}:, but WSL hasn't mounted it, so it can't "
-                f"be written from here. Mount it with `sudo mount -t drvfs {l}: /mnt/{l.lower()}` "
+                f"Windows has a CIRCUITPY drive at {letter}:, but WSL hasn't mounted it, so it can't "
+                f"be written from here. Mount it with `sudo mount -t drvfs {letter}: /mnt/{letter.lower()}` "
                 "and run the command again."
             )
         return (
