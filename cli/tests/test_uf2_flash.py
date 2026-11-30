@@ -189,7 +189,7 @@ class DoFlashUf2RoutingTests(unittest.TestCase):
     def test_unflashable_port_still_rejected_without_the_flag(self) -> None:
         art = self.dir / "firmware.uf2"
         art.write_bytes(_uf2_bytes())
-        fe.do_flash(self._ns(art, port="stm32", uf2=False))
+        fe.do_flash(self._ns(art, port="zephyr", uf2=False))
         self.assertFalse(self.results[0]["ok"])
         self.assertIn("not supported", self.results[0]["error"])
 
