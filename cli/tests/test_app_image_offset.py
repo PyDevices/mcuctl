@@ -187,7 +187,7 @@ class FlashCommandTests(unittest.TestCase):
                 port="esp32", board="", family="", offset="", device="COM31",
                 baud=460800, erase=False, before="", after="", board_dir="",
             )
-            with mock.patch.object(firmware, "emit_result") as result, \
+            with mock.patch.object(firmware, "emit_result"), \
                     mock.patch.object(firmware, "emit_log") as log, \
                     mock.patch.object(firmware, "HOST", "linux"), \
                     mock.patch.object(firmware, "_esptool_cmd", return_value=["esptool"]), \

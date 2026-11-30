@@ -18,7 +18,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcuctl import dfuflash, firmware_download as fd
+from mcuctl import dfuflash
+from mcuctl import firmware_download as fd
 
 TAG = "staged-final-20261126"
 STEM = f"omnipython-mp-arduino_giga-display_shield-{TAG}"

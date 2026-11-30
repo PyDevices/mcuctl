@@ -24,8 +24,8 @@ from pathlib import Path
 from unittest import mock
 
 from mcuctl.firmware import (
-    _filesystem_in_place,
     _PARTITION_TABLE_OFFSET,
+    _filesystem_in_place,
     diff_partition_tables,
     esp32_flash_offset,
     image_flash_offset,

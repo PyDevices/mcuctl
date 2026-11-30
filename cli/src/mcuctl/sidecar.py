@@ -2571,17 +2571,19 @@ class Session:
             )
         problems: list[str] = []
         circuitpython = (self.interpreter or "micropython") == "circuitpython"
-        if action == "enable" and not password:
-            # No password given: a MicroPython board that already has its
-            # /webrepl_cfg.py keeps it (mcuctl#274). Otherwise the caller has
-            # to ask for one.
-            if circuitpython or self._read_text(t, wifiboard.WEBREPL_CFG_PATH) is None:
-                return {
-                    "action": action,
-                    "needs_password": True,
-                    "problems": [],
-                    "_changes": [],
-                }
+        # No password given: a MicroPython board that already has its
+        # /webrepl_cfg.py keeps it (mcuctl#274). Otherwise the caller has to ask for one.
+        if (
+            action == "enable"
+            and not password
+            and (circuitpython or self._read_text(t, wifiboard.WEBREPL_CFG_PATH) is None)
+        ):
+            return {
+                "action": action,
+                "needs_password": True,
+                "problems": [],
+                "_changes": [],
+            }
         if circuitpython:
             changes = self._cp_changes(t, action, password, problems)
         else:
