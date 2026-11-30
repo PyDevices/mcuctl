@@ -179,6 +179,46 @@ class FlashCommandTests(unittest.TestCase):
         tail = cmd[cmd.index("write-flash"):]
         self.assertEqual(tail[1:3], ["--erase-all", "0x2000"])  # the C5 keeps 0x0-0x2000 too
 
+    def flash_with_layout(self, check: dict) -> tuple[list, list]:
+        with tempfile.TemporaryDirectory() as tmp:
+            fw = Path(tmp) / "firmware.bin"
+            fw.write_bytes(combined(0x09))
+            ns = argparse.Namespace(
+                port="esp32", board="", family="", offset="", device="COM31",
+                baud=460800, erase=False, before="", after="", board_dir="",
+            )
+            with mock.patch.object(firmware, "emit_result") as result, \
+                    mock.patch.object(firmware, "emit_log") as log, \
+                    mock.patch.object(firmware, "HOST", "linux"), \
+                    mock.patch.object(firmware, "_esptool_cmd", return_value=["esptool"]), \
+                    mock.patch.object(firmware, "_esp32_layout_check", return_value=check), \
+                    mock.patch.object(firmware, "stream_process", return_value=0) as run:
+                firmware.flash_esp32(ns, None, fw)
+            return run.call_args_list, [c[0][0] for c in log.call_args_list]
+
+    def test_a_changed_table_that_leaves_the_filesystem_alone_is_flashed_without_erase(self):
+        runs, logs = self.flash_with_layout(
+            {
+                "determined": True,
+                "changed": True,
+                "filesystem_in_place": True,
+                "differences": ["romfs: size 0x6000 on the device, 0x4000 in the image"],
+            }
+        )
+        self.assertEqual(len(runs), 1)
+        self.assertTrue(any("its files stay" in m and "romfs" in m for m in logs), logs)
+
+    def test_a_changed_table_that_moves_the_filesystem_still_asks_for_erase(self):
+        runs, _ = self.flash_with_layout(
+            {
+                "determined": True,
+                "changed": True,
+                "filesystem_in_place": False,
+                "differences": ["vfs: offset 0x390000 on the device, 0x3a0000 in the image"],
+            }
+        )
+        self.assertEqual(len(runs), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
