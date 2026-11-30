@@ -322,6 +322,32 @@ class SessionTests(SessionCase):
         board.join(2)
         self.assertIsNone(board.error)
 
+    def test_the_line_a_board_prints_when_it_turns_another_client_away_is_cut_out(self):
+        pieces = [b"before\r\n", b"\r\nConcurrent WebREPL connection from ", b"('192.168.1.9', 50123)", b" rejected\r\n", b"after"]
+
+        def script(board):
+            board.login()
+            for piece in pieces:
+                board.send(OP_TEXT, piece)
+                time.sleep(0.02)
+
+        ws, board = self.connect(script)
+        ws.open()
+        self.assertEqual(ws.read(len(b"before\r\nafter")), b"before\r\nafter")
+        board.join(2)
+        self.assertIsNone(board.error)
+
+    def test_a_trailing_newline_is_not_held_back_for_good(self):
+        def script(board):
+            board.login()
+            board.send(OP_TEXT, b"x\r\n")
+            time.sleep(1)
+
+        ws, board = self.connect(script)
+        ws.open()
+        ws.timeout = 2
+        self.assertEqual(ws.read(3), b"x\r\n")
+
     def test_ping_is_answered(self):
         def script(board):
             board.login()
