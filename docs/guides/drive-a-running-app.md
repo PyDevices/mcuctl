@@ -6,6 +6,9 @@ state back the moment it changes, or play a game by reading its variables
 instead of looking at the screen. The same commands work on a board and on a
 desktop interpreter.
 
+`hold start` on a board presses Enter, and when no prompt comes (an app from
+`main.py` is running) it sends Ctrl-C, as `eval` does, and says `"interrupted": true`.
+
 The app has to give the prompt back. An app whose script sets up its UI and
 returns keeps running on its timers while the REPL sits at `>>>`. Start it from
 the REPL with `import`, so its objects stay reachable as `module.thing`.
