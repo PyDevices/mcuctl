@@ -26,6 +26,7 @@ from unittest import mock
 
 from mcuctl import omip
 from mcuctl.cli import build_parser, cmd_omip
+from mpremote.transport import TransportExecError
 from test_helpers import _load_sidecar
 
 
@@ -58,6 +59,7 @@ class FolderBoard:
     """The parts of an mpremote transport an install uses, on a folder."""
 
     in_raw_repl = True
+    circuitpython_errors = False
 
     def __init__(self, root: Path, mpy=6):
         self.root = root
@@ -111,6 +113,9 @@ class FolderBoard:
 
     def fs_hashfile(self, path, algo):
         if not self._at(path).exists():
+            if self.circuitpython_errors:
+                # How mpremote passes on CircuitPython's missing file: not as FileNotFoundError.
+                raise TransportExecError(1, f"Traceback (most recent call last):\r\nOSError: [Errno 2] No such file/directory: {path}\r\n")
             raise FileNotFoundError(path)
         return hashlib.sha256(self._at(path).read_bytes()).digest()
 
@@ -503,6 +508,7 @@ class CircuitPython(Base):
         # The board has its filesystem, so the files go over serial, unless a
         # test hands it to the computer and gives a drive.
         self.board.readonly = False
+        self.board.circuitpython_errors = True
         self.session._circuitpy_msc_root = lambda: None
         adafruit = self.ours_root / "adafruit"
         for channel in ("py", "10.x", "11.x"):
@@ -512,9 +518,11 @@ class CircuitPython(Base):
                 micropython=[["ourhelper", "latest"]],
             )
             add_package(self.ours_root, channel, "core", {"core.py": b"core"})
-            add_package(self.ours_root, channel, "twin-board", {"board_config.py": b"import machine"}, deps=[["core", "latest"]])
+            # A MicroPython config is compiled on the .mpy channels, as the index has it.
+            config = "board_config.py" if channel == "py" else "board_config.mpy"
+            add_package(self.ours_root, channel, "twin-board", {config: b"import machine"}, deps=[["core", "latest"]])
             add_package(self.ours_root, channel, "cp-twin-board", {"board_config.py": b"cp"}, deps=[["core", "latest"]])
-            add_package(self.ours_root, channel, "mp-only-board", {"board_config.py": b"import machine"})
+            add_package(self.ours_root, channel, "mp-only-board", {config: b"import machine"})
             add_package(self.ours_root / "untested", channel, "cp-mp-only-board", {"board_config.py": b"cp"})
         for major in ("10.x", "11.x"):
             add_package(adafruit, major, "asyncio", {"asyncio/__init__.mpy": f"bundle {major}".encode()}, deps=[["adafruit_ticks", "latest"]])

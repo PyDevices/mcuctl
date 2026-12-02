@@ -3840,6 +3840,7 @@ print(repr(_out))
         circuitpython = interpreter == "circuitpython"
         indexes = [index.rstrip("/")] if index else omip.indexes_for(interpreter)
         from mpremote import mip as mp_mip
+        from mpremote.transport import TransportExecError
 
         def op(t):
             t.exec("import sys")
@@ -3897,7 +3898,14 @@ print(repr(_out))
                 if drive is not None:
                     host = map_circuitpy_remote_path(drive, path)
                     return host.is_file() and host_sha256(host.read_bytes()).startswith(short)
-                return mp_mip._check_exists(t, path, short)
+                try:
+                    return mp_mip._check_exists(t, path, short)
+                except TransportExecError as e:
+                    # CircuitPython says "[Errno 2] No such file/directory", which
+                    # mpremote doesn't turn into FileNotFoundError as it does ENOENT.
+                    if "[Errno 2]" in e.error_output:
+                        return False
+                    raise
 
             # Each package is laid out as its own `omip.install` would, so one
             # that names its own folder doesn't move where the others go.
