@@ -1,12 +1,12 @@
 # Install packages
 
 mcuctl installs with `mip` on MicroPython and `circup` on CircuitPython, chosen
-by the interpreter it detected.
+by the interpreter it detected, and OmniPython packages with `omip` on either.
 
 ```bash
 mcuctl mip github:org/repo                  # MicroPython; installs to /lib by default
 mcuctl mip NAME --index https://lib.omnipython.org
-mcuctl omip NAME                            # MicroPython; an OmniPython package and what it needs
+mcuctl omip NAME                            # an OmniPython package and what it needs, on either
 mcuctl circup adafruit_display_text         # CircuitPython; installs to /lib
 ```
 
@@ -20,6 +20,9 @@ CircuitPython it runs `circup`.
 brings what the package names from micropython-lib as well. `mip` can't do that:
 it takes every file from the one index it was given, so `mcuctl mip` keeps doing
 what `mip` does. The computer does the fetching, so the board needs no network.
+It follows the same rules `omip.install` follows on the board, and keeps the
+same record of each package in the library folder's `.omip-installed`, so
+`omip.versions()` on the board sees what the computer installed.
 
 ```bash
 mcuctl omip palettes
@@ -49,9 +52,35 @@ import omip
 omip.install("palettes")
 ```
 
-`mcuctl omip --self` works on CircuitPython too, through the drive when it is
-mounted. Naming a package there is refused: on CircuitPython, install from the
-computer with `mcuctl circup`.
+## Install an OmniPython package on CircuitPython
+
+The same lines work on a CircuitPython board:
+
+```bash
+mcuctl omip qualia_tl040hds20 apps
+mcuctl omip github:PyDevices/apps/apps/home/main.py --target /
+```
+
+The board's rules for CircuitPython apply. A board config's plain name installs
+its CircuitPython config, `cp-qualia_tl040hds20` here, and a board with only a
+MicroPython config stops before anything is written. OmniPython packages come
+as `.mpy` files compiled for the board's major version on CircuitPython 10 and
+11, and as `.py` on any other. What a package needs from Adafruit's bundle
+comes from the copy of it on the OmniPython index, for that major, and what it
+needs from micropython-lib is left out:
+`Skipping aioble: it's for MicroPython`.
+
+The files go through the CIRCUITPY drive when the computer can write it, and
+over the serial REPL when the board's `boot.py` has taken the filesystem for
+itself (`storage.remount("/", False)`). mcuctl picks; it never edits `boot.py`.
+
+CircuitPython runs `code.py` ahead of `main.py`, so an app's `main.py`
+installed to `/` would never start. When the `code.py` there is the untouched
+one CircuitPython wrote, mcuctl removes it. Any other `code.py` stops the
+install before a write, naming it, so you can decide what to do with it.
+
+`mcuctl circup` still installs an Adafruit library by name the way circup
+does.
 
 ## Find a package
 

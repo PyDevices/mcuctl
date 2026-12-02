@@ -9,7 +9,7 @@ will cost you time. The sections below are the differences that matter.
 |---|---|---|
 | `soft-reset` | Raw soft reset, skips `main.py` | Toggles friendly and raw REPL, does **not** run `code.py` |
 | `soft-reboot` | Ctrl-D, runs `main.py` | Ctrl-D, runs `code.py` |
-| Packages | `mip`, `omip` | `circup` |
+| Packages | `mip`, `omip` | `omip`, `circup` |
 | `omip.py` on the board | `mcuctl omip --self` | `mcuctl omip --self` |
 
 CircuitPython may show "Press any key to enter the REPL…"; mcuctl sends a key

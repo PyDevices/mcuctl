@@ -3022,7 +3022,7 @@ def build_parser() -> argparse.ArgumentParser:
     omip = sub.add_parser(
         "omip",
         parents=[device_opts],
-        help="Install OmniPython packages with what they need from micropython-lib, or omip.py itself",
+        help="Install OmniPython packages and what they need, as omip does on the board (MicroPython and CircuitPython), or omip.py itself",
     )
     omip.add_argument("packages", nargs="*")
     omip.add_argument(
@@ -3036,11 +3036,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="/lib",
         help="Board install directory (default: /lib)",
     )
-    omip.add_argument("--no-mpy", action="store_true")
+    omip.add_argument("--no-mpy", action="store_true", help="Take .py source rather than the board's compiled .mpy files")
     omip.add_argument(
         "--index",
         default=None,
-        help="Look for the packages on this index alone (default: the OmniPython index, then micropython-lib)",
+        help="Look for the packages on this index alone (default: the OmniPython index, then on CircuitPython "
+        "Adafruit's bundle, then micropython-lib)",
     )
     omip.set_defaults(func=cmd_omip)
 

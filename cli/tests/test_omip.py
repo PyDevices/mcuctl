@@ -62,6 +62,10 @@ class FolderBoard:
     def __init__(self, root: Path, mpy=6):
         self.root = root
         self.mpy = mpy
+        # On CircuitPython: its major version, and whether the board has its
+        # drive read-only, which leaves it to the computer.
+        self.major = 11
+        self.readonly = True
         self.writes: list[str] = []
         # What the firmware has, by module name, and what it left out on purpose.
         self.firmware: dict[str, str] = {}
@@ -86,10 +90,21 @@ class FolderBoard:
     def eval(self, expr, **kwargs):
         if expr == "_mcuctl_found":
             return self.found
+        if expr == "sys.implementation.version[0]":
+            return self.major
+        if expr == "storage.getmount('/').readonly":
+            return self.readonly
         return self.mpy
 
     def fs_exists(self, path):
         return self._at(path).exists()
+
+    def fs_readfile(self, path, chunk_size=256, progress_callback=None):
+        return self._at(path).read_bytes()
+
+    def fs_rmfile(self, path):
+        self.writes.append("rm " + path)
+        self._at(path).unlink()
 
     def fs_mkdir(self, path):
         self._at(path).mkdir()
@@ -148,6 +163,7 @@ class Base(unittest.TestCase):
             self.addCleanup(server.shutdown)
         for name, value in (
             ("INDEX", self.urls["ours"]),
+            ("ADAFRUIT", self.urls["ours"] + "/adafruit"),
             ("UPSTREAM", self.urls["up"]),
             ("OMIP_FILE", self.urls["web"] + "/omip.py"),
         ):
@@ -161,11 +177,17 @@ class Base(unittest.TestCase):
         self.session.transport = self.board
 
     def on_board(self) -> dict[str, bytes]:
+        """The files on the board, leaving out the records of what was installed."""
         return {
             "/" + p.relative_to(self.board_root).as_posix(): p.read_bytes()
             for p in self.board_root.rglob("*")
-            if p.is_file()
+            if p.is_file() and omip.RECORDS not in p.parts
         }
+
+    def records(self, libs: str = "/lib") -> dict[str, list[str]]:
+        """``{name: [version, file, ...]}`` for each record in a library folder."""
+        folder = self.board_root / libs.lstrip("/") / omip.RECORDS
+        return {p.name: p.read_text().splitlines() for p in sorted(folder.glob("*"))}
 
 
 class HostWalk(Base):
@@ -392,11 +414,198 @@ class OmipItself(Base):
         self.session.omip_install([], omip_file=True)
         self.assertEqual(self.on_board(), {"/lib/omip.py": b"# omip\n"})
 
-    def test_named_packages_on_circuitpython_point_at_circup(self):
-        self.session.interpreter = "circuitpython"
-        with self.assertRaisesRegex(RuntimeError, "circup"):
-            self.session.omip_install(["bledev"])
+class Records(Base):
+    """Each package gets a record in ``.omip-installed``, as ``omip`` writes on the board."""
+
+    def test_each_package_gets_a_record_of_its_version_and_files(self):
+        self.session.omip_install(["ourble"])
+        self.assertEqual(
+            self.records(),
+            {
+                "aioble": ["1.0", "/lib/aioble/core.mpy"],
+                "aioble-core": ["1.0", "/lib/aioble/device.mpy"],
+                "ourble": ["1.0", "/lib/ourble/__init__.mpy"],
+                "ourhelper": ["1.0", "/lib/ourhelper.mpy"],
+            },
+        )
+
+    def test_a_url_install_is_recorded_under_its_last_part(self):
+        self.session.omip_install([], omip_file=True)
+        self.assertEqual(self.records(), {"omip": ["", "/lib/omip.py"]})
+
+    def test_a_new_version_with_fewer_files_takes_the_old_ones_away(self):
+        add_package(self.ours_root, "6", "shrinks", {"a.mpy": b"a", "b.mpy": b"b"})
+        self.session.omip_install(["shrinks"])
+        add_package(self.ours_root, "6", "shrinks", {"a.mpy": b"a2"})
+        self.session.omip_install(["shrinks"])
+        self.assertEqual(self.on_board(), {"/lib/a.mpy": b"a2"})
+        self.assertEqual(self.records()["shrinks"], ["1.0", "/lib/a.mpy"])
+
+    def test_a_board_on_omnipython_stock_leaves_omnipython_out(self):
+        add_package(self.ours_root, "6", "omnipython", {"full.mpy": b"full"})
+        add_package(self.ours_root, "6", "omnipython-stock", {"stock.mpy": b"stock"})
+        add_package(self.ours_root, "6", "stock-board", {"board_config.mpy": b"b"}, deps=[["omnipython", "latest"]])
+        self.session.omip_install(["omnipython-stock"])
+        result = self.session.omip_install(["stock-board"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/board_config.mpy", "/lib/stock.mpy"])
+        self.assertIn("Skipping omnipython: omnipython-stock is installed in /lib", result["output"])
+        # Asked for by name, it installs over the stock one all the same.
+        self.session.omip_install(["omnipython"])
+        self.assertIn("/lib/full.mpy", self.on_board())
+
+    def test_a_board_without_omnipython_stock_brings_omnipython(self):
+        add_package(self.ours_root, "6", "omnipython", {"full.mpy": b"full"})
+        add_package(self.ours_root, "6", "stock-board", {"board_config.mpy": b"b"}, deps=[["omnipython", "latest"]])
+        self.session.omip_install(["stock-board"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/board_config.mpy", "/lib/full.mpy"])
+
+
+class MicroPythonRules(Base):
+    def setUp(self):
+        super().setUp()
+        add_package(self.ours_root, "6", "mp-only-need", {"mp_only.mpy": b"m"}, micropython=[["ourhelper", "latest"]])
+        add_package(self.ours_root, "6", "twin-board", {"board_config.mpy": b"mp"})
+        add_package(self.ours_root, "6", "cp-twin-board", {"board_config.py": b"cp"})
+
+    def test_what_only_micropython_takes_lands_on_micropython(self):
+        self.session.omip_install(["mp-only-need"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/mp_only.mpy", "/lib/ourhelper.mpy"])
+
+    def test_a_boards_plain_name_brings_its_micropython_config(self):
+        self.session.omip_install(["twin-board"])
+        self.assertEqual(self.on_board(), {"/lib/board_config.mpy": b"mp"})
+
+    def test_a_circuitpython_config_stops_before_a_file_is_written(self):
+        with self.assertRaisesRegex(omip.OmipError, "board config for CircuitPython. On MicroPython, install twin-board"):
+            self.session.omip_install(["fnmatch", "cp-twin-board"])
         self.assertEqual(self.on_board(), {})
+
+    def test_a_frozen_upstream_need_is_skipped_when_upstream_cant_be_reached(self):
+        self.board.firmware = {"aioble": "frozen"}
+        with mock.patch.object(omip, "UPSTREAM", "http://127.0.0.1:9"):
+            result = self.session.omip_install(["ourble"])
+        self.assertIn("Skipping aioble: it's frozen into this firmware, and http://127.0.0.1:9 didn't answer", result["output"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/ourble/__init__.mpy", "/lib/ourhelper.mpy"])
+
+    def test_an_upstream_need_that_isnt_frozen_still_fails_when_upstream_cant_be_reached(self):
+        with mock.patch.object(omip, "UPSTREAM", "http://127.0.0.1:9"), self.assertRaisesRegex(omip.OmipError, "Can't reach"):
+            self.session.omip_install(["ourble"])
+        self.assertEqual(self.on_board(), {})
+
+
+class CircuitPython(Base):
+    """The board's CircuitPython rules, through the drive or over serial."""
+
+    def setUp(self):
+        super().setUp()
+        self.session.interpreter = "circuitpython"
+        # No drive unless a test gives one: the files go over serial.
+        self.session._circuitpy_msc_root = lambda: None
+        adafruit = self.ours_root / "adafruit"
+        for channel in ("py", "10.x", "11.x"):
+            add_package(
+                self.ours_root, channel, "cpble", {"cpble.py": f"ours {channel}".encode()},
+                upstream=[["aioble", "latest"]], circuitpython=[["asyncio", "latest"]],
+                micropython=[["ourhelper", "latest"]],
+            )
+            add_package(self.ours_root, channel, "core", {"core.py": b"core"})
+            add_package(self.ours_root, channel, "twin-board", {"board_config.py": b"import machine"}, deps=[["core", "latest"]])
+            add_package(self.ours_root, channel, "cp-twin-board", {"board_config.py": b"cp"}, deps=[["core", "latest"]])
+            add_package(self.ours_root, channel, "mp-only-board", {"board_config.py": b"import machine"})
+            add_package(self.ours_root / "untested", channel, "cp-mp-only-board", {"board_config.py": b"cp"})
+        for major in ("10.x", "11.x"):
+            add_package(adafruit, major, "asyncio", {"asyncio/__init__.mpy": f"bundle {major}".encode()}, deps=[["adafruit_ticks", "latest"]])
+            add_package(adafruit, major, "adafruit_ticks", {"adafruit_ticks.mpy": f"ticks {major}".encode()})
+        home = self.web_root / "apps" / "home"
+        home.mkdir(parents=True)
+        (home / "main.py").write_bytes(b"import home")
+        self.main = self.urls["web"] + "/apps/home/main.py"
+
+    def test_takes_the_mpy_channel_for_its_major_and_adafruits_libraries_in_place_of_micropythons(self):
+        result = self.session.omip_install(["cpble"])
+        self.assertEqual(
+            self.on_board(),
+            {
+                "/lib/cpble.py": b"ours 11.x",
+                "/lib/asyncio/__init__.mpy": b"bundle 11.x",
+                "/lib/adafruit_ticks.mpy": b"ticks 11.x",
+            },
+        )
+        self.assertIn("Skipping aioble: it's for MicroPython", result["output"])
+        self.assertEqual(result["channel"], "11.x")
+        self.assertEqual(sorted(self.records()), ["adafruit_ticks", "asyncio", "cpble"])
+
+    def test_the_bundle_follows_the_major_too(self):
+        self.board.major = 10
+        self.session.omip_install(["cpble"])
+        self.assertEqual(self.on_board()["/lib/asyncio/__init__.mpy"], b"bundle 10.x")
+        self.assertEqual(self.on_board()["/lib/cpble.py"], b"ours 10.x")
+
+    def test_a_major_without_an_mpy_channel_takes_py(self):
+        self.board.major = 9
+        add_package(self.ours_root / "adafruit", "9.x", "asyncio", {"asyncio/__init__.mpy": b"bundle 9.x"})
+        self.session.omip_install(["cpble"])
+        self.assertEqual(self.on_board()["/lib/cpble.py"], b"ours py")
+
+    def test_no_mpy_takes_py(self):
+        self.session.omip_install(["cpble"], mpy=False)
+        self.assertEqual(self.on_board()["/lib/cpble.py"], b"ours py")
+
+    def test_a_bare_name_ours_lacks_comes_from_adafruits_bundle_for_this_major(self):
+        self.session.omip_install(["adafruit_ticks"])
+        self.assertEqual(self.on_board(), {"/lib/adafruit_ticks.mpy": b"ticks 11.x"})
+
+    def test_a_boards_plain_name_brings_its_circuitpython_config(self):
+        result = self.session.omip_install(["twin-board"])
+        self.assertIn("Installing cp-twin-board, the CircuitPython config for twin-board", result["output"])
+        self.assertEqual(self.on_board(), {"/lib/board_config.py": b"cp", "/lib/core.py": b"core"})
+        self.assertEqual(sorted(self.records()), ["core", "cp-twin-board"])
+
+    def test_a_board_with_only_a_micropython_config_stops_before_a_file_is_written(self):
+        with self.assertRaises(omip.OmipError) as ctx:
+            self.session.omip_install(["core", "mp-only-board"])
+        self.assertIn("mp-only-board is a board config for MicroPython, and there's no CircuitPython one, cp-mp-only-board", str(ctx.exception))
+        self.assertIn(f"mcuctl omip cp-mp-only-board --index {self.urls['ours']}/untested", str(ctx.exception))
+        self.assertEqual(self.on_board(), {})
+
+    def test_through_the_drive_while_the_board_has_it_read_only(self):
+        with tempfile.TemporaryDirectory() as drive:
+            self.session._circuitpy_msc_root = lambda: Path(drive)
+            result = self.session.omip_install(["twin-board"])
+            self.assertEqual((Path(drive) / "lib" / "board_config.py").read_bytes(), b"cp")
+            self.assertTrue((Path(drive) / "lib" / omip.RECORDS / "cp-twin-board").is_file())
+            again = self.session.omip_install(["twin-board"])
+        self.assertEqual(result["via"], "circuitpy_msc")
+        self.assertEqual(self.board.writes, [])
+        self.assertIn("Exists: /lib/board_config.py", again["output"])
+
+    def test_over_serial_when_the_board_took_its_drive(self):
+        self.board.readonly = False
+        with tempfile.TemporaryDirectory() as drive:
+            self.session._circuitpy_msc_root = lambda: Path(drive)
+            result = self.session.omip_install(["twin-board"])
+            self.assertEqual(list(Path(drive).iterdir()), [])
+        self.assertEqual(result["via"], "serial")
+        self.assertEqual(self.on_board(), {"/lib/board_config.py": b"cp", "/lib/core.py": b"core"})
+
+    def test_main_py_at_the_root_takes_the_place_of_the_default_code_py(self):
+        for default in (b'print("Hello World!")\n', b""):
+            with self.subTest(default=default):
+                (self.board_root / "code.py").write_bytes(default)
+                result = self.session.omip_install([self.main], target="/")
+                self.assertEqual(self.on_board(), {"/main.py": b"import home"})
+                self.assertIn("Removing /code.py: CircuitPython's default", result["output"])
+
+    def test_a_code_py_of_your_own_stops_it_before_a_write(self):
+        (self.board_root / "code.py").write_bytes(b"print('mine')\n")
+        with self.assertRaisesRegex(omip.OmipError, "/code.py runs ahead of /main.py"):
+            self.session.omip_install(["core", self.main], target="/")
+        self.assertEqual(self.on_board(), {"/code.py": b"print('mine')\n"})
+
+    def test_a_code_py_stays_when_no_main_py_goes_to_the_root(self):
+        (self.board_root / "code.py").write_bytes(b"print('mine')\n")
+        self.session.omip_install(["core"])
+        self.assertEqual(self.on_board(), {"/code.py": b"print('mine')\n", "/lib/core.py": b"core"})
 
 
 class PlainMip(Base):
