@@ -410,6 +410,7 @@ class OmipItself(Base):
 
     def test_self_copies_over_serial_on_circuitpython_with_no_drive(self):
         self.session.interpreter = "circuitpython"
+        self.board.readonly = False
         self.session._circuitpy_msc_root = lambda: None
         self.session.omip_install([], omip_file=True)
         self.assertEqual(self.on_board(), {"/lib/omip.py": b"# omip\n"})
@@ -499,7 +500,9 @@ class CircuitPython(Base):
     def setUp(self):
         super().setUp()
         self.session.interpreter = "circuitpython"
-        # No drive unless a test gives one: the files go over serial.
+        # The board has its filesystem, so the files go over serial, unless a
+        # test hands it to the computer and gives a drive.
+        self.board.readonly = False
         self.session._circuitpy_msc_root = lambda: None
         adafruit = self.ours_root / "adafruit"
         for channel in ("py", "10.x", "11.x"):
@@ -569,6 +572,7 @@ class CircuitPython(Base):
         self.assertEqual(self.on_board(), {})
 
     def test_through_the_drive_while_the_board_has_it_read_only(self):
+        self.board.readonly = True
         with tempfile.TemporaryDirectory() as drive:
             self.session._circuitpy_msc_root = lambda: Path(drive)
             result = self.session.omip_install(["twin-board"])
@@ -580,13 +584,19 @@ class CircuitPython(Base):
         self.assertIn("Exists: /lib/board_config.py", again["output"])
 
     def test_over_serial_when_the_board_took_its_drive(self):
-        self.board.readonly = False
         with tempfile.TemporaryDirectory() as drive:
             self.session._circuitpy_msc_root = lambda: Path(drive)
             result = self.session.omip_install(["twin-board"])
             self.assertEqual(list(Path(drive).iterdir()), [])
         self.assertEqual(result["via"], "serial")
         self.assertEqual(self.on_board(), {"/lib/board_config.py": b"cp", "/lib/core.py": b"core"})
+
+    def test_a_drive_left_to_the_computer_but_not_mounted_stops_before_a_download(self):
+        self.board.readonly = True
+        with mock.patch.object(omip, "fetch", side_effect=AssertionError("fetched")):
+            with self.assertRaisesRegex(RuntimeError, "isn't mounted here"):
+                self.session.omip_install(["twin-board"])
+        self.assertEqual(self.on_board(), {})
 
     def test_main_py_at_the_root_takes_the_place_of_the_default_code_py(self):
         for default in (b'print("Hello World!")\n', b""):

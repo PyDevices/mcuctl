@@ -3851,6 +3851,12 @@ print(repr(_out))
                 t.exec("import storage")
                 if t.eval("storage.getmount('/').readonly"):
                     drive = self._circuitpy_msc_root()
+                    if drive is None:
+                        raise RuntimeError(
+                            "The board's filesystem is read-only to the board, which leaves it to the computer, "
+                            "and the CIRCUITPY drive isn't mounted here. Mount the drive, or give the filesystem "
+                            'to the board with storage.remount("/", readonly=False) in boot.py and reset it'
+                        )
             else:
                 major = None
                 mpy_version = int(t.eval("getattr(sys.implementation, '_mpy', 0) & 0xFF") or 0) if mpy else None
