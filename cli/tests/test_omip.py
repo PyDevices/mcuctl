@@ -310,13 +310,13 @@ class AppPackage(Base):
         (home / "__init__.py").write_bytes(b"home init")
         (home / "app.json").write_bytes(b"home json")
         self.spec = self.urls["web"] + "/apps/home/package.json"
-        for name in ("appkit", "deskkit", "iconkit", "touchkit"):
+        for name in ("appkit", "deskkit", "icons", "touchkit"):
             add_package(self.ours_root, "6", name, {f"{name}/__init__.mpy": name.encode()})
         add_package(self.up_root, "6", "requests", {"requests/__init__.mpy": b"requests"})
         self.libs = {
             "appkit/__init__.mpy": b"appkit",
             "deskkit/__init__.mpy": b"deskkit",
-            "iconkit/__init__.mpy": b"iconkit",
+            "icons/__init__.mpy": b"icons",
             "touchkit/__init__.mpy": b"touchkit",
             "requests/__init__.mpy": b"requests",
         }
