@@ -593,9 +593,8 @@ class CircuitPython(Base):
 
     def test_a_drive_left_to_the_computer_but_not_mounted_stops_before_a_download(self):
         self.board.readonly = True
-        with mock.patch.object(omip, "fetch", side_effect=AssertionError("fetched")):
-            with self.assertRaisesRegex(RuntimeError, "isn't mounted here"):
-                self.session.omip_install(["twin-board"])
+        with mock.patch.object(omip, "fetch", side_effect=AssertionError("fetched")), self.assertRaisesRegex(RuntimeError, "isn't mounted here"):
+            self.session.omip_install(["twin-board"])
         self.assertEqual(self.on_board(), {})
 
     def test_main_py_at_the_root_takes_the_place_of_the_default_code_py(self):
