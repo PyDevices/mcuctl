@@ -1,3 +1,9 @@
+## v0.2.2 (2026-12-02)
+
+- omip tests: Home's sample package needs icons, not the retired iconkit (#287)
+- circup and put: name a read-only board filesystem, find the CIRCUITPY drive from WSL (#286)
+- docs: build-firmware names audioinstruments (#284)
+
 ## v0.2.2.dev1 (2026-11-30)
 
 - Wi-Fi access: the boot block waits 30 s for wifi_manager, then lets it keep joining (#282)
