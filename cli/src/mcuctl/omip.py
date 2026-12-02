@@ -5,14 +5,30 @@
 """Work out what an OmniPython package needs, from the computer.
 
 A board with no network can't run ``omip`` on itself, so the host does the same
-walk and copies the files. A package is looked for on the OmniPython index and
-then on micropython-lib, and whatever it names under ``upstream`` in its JSON
-comes from micropython-lib. ``mip`` and mpremote ignore that key.
+walk and copies the files. The rules are the board's own, in omnipython's
+``lib/omip.py``, for MicroPython and CircuitPython alike:
+
+- A package is looked for on the OmniPython index, then, on CircuitPython, on
+  the copy of Adafruit's bundle for the board's major version, then on
+  micropython-lib. ``upstream`` in its JSON comes from micropython-lib, and
+  on CircuitPython only a URL there counts. ``circuitpython`` comes from
+  Adafruit's bundle on CircuitPython only, ``micropython`` from the package's
+  own index on MicroPython only. ``mip`` and mpremote ignore all three keys.
+- A board config for CircuitPython is named for the MicroPython one with
+  ``cp-`` in front. On CircuitPython a board's plain name installs its ``cp-``
+  config, and one with only a MicroPython config stops the install; on
+  MicroPython a ``cp-`` config stops it the same way.
+- ``omnipython-stock``, once installed, stands in for ``omnipython`` when a
+  package needs it.
+- The index's ``.mpy`` channel is the board's bytecode version on MicroPython,
+  and its major version (``10.x``) on the CircuitPython majors in
+  `CP_MPY_MAJORS`, since CircuitPython's ``.mpy`` files are its own.
 
 Nothing here touches a board: `walk` returns the files, and the sidecar copies
-them. A package the board's firmware has frozen in is left out, as ``omip``
-leaves it out on the board, when the plan is given a way to ask the board
-(`Plan.firmware`).
+them and writes the record of each package in ``.omip-installed``, as
+``omip`` does. A package the board's firmware has frozen in is left out, as
+``omip`` leaves it out on the board, when the plan is given a way to ask the
+board (`Plan.firmware`).
 """
 
 from __future__ import annotations
@@ -24,7 +40,19 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 INDEX = "https://lib.omnipython.org"
+#: Adafruit's CircuitPython library bundle, with a channel for each major version.
+ADAFRUIT = "https://lib.omnipython.org/adafruit"
 UPSTREAM = "https://micropython.org/pi/v2"
+#: A CircuitPython board config is named for its MicroPython one with this in front.
+CP_PREFIX = "cp-"
+#: The CircuitPython majors the OmniPython index has compiled ``.mpy`` files for,
+#: the same list as ``omip.CP_MPY_MAJORS`` on the board. Any other major takes ``.py``.
+CP_MPY_MAJORS = (10, 11)
+#: The folder in each library folder that holds a record of each package installed there.
+RECORDS = ".omip-installed"
+#: {package: the package that stands in for it once installed}: a board config's
+#: dep on omnipython is met by omnipython-stock on stock firmware.
+STOCK = {"omnipython": "omnipython-stock"}
 #: The one file that gives a board ``omip.install``, the bootstrap ``mip`` uses too.
 OMIP_FILE = "github:PyDevices/omnipython/lib/omip.py"
 
@@ -49,11 +77,20 @@ class Root:
 
 
 @dataclass
+class Package:
+    """A package the walk installs files of, for its record: the name it goes by and its version."""
+
+    name: str
+    version: str = ""
+
+
+@dataclass
 class PlannedFile:
     path: str  # relative to the folder of its root
     url: str
     short_hash: Optional[str] = None  # set when the file comes from an index
     root: Root = field(default_factory=Root)
+    package: Optional[Package] = None
 
 
 @dataclass
@@ -67,7 +104,7 @@ class Plan:
     board's, in omnipython's ``lib/omip.py``.
     """
 
-    channel: str  # "py", or the board's .mpy version
+    channel: str  # "py", the board's .mpy version, or "<major>.x" on CircuitPython
     target: str = "/lib"
     files: list[PlannedFile] = field(default_factory=list)
     seen: set[str] = field(default_factory=set)
@@ -79,6 +116,17 @@ class Plan:
     #: a frozen one. Without it, nothing counts as frozen.
     firmware: Optional[Callable[[list[str], str], Optional[tuple[list[Optional[str]], tuple[str, ...]]]]] = None
     logs: list[str] = field(default_factory=list)
+    #: "micropython" or "circuitpython": which of the board's rules apply.
+    interpreter: str = "micropython"
+    #: The board's CircuitPython major version, for the Adafruit bundle's channel.
+    cp_major: Optional[int] = None
+    #: Reads a record on the board: ``read_record(path)`` gives (version, files),
+    #: or None when there's none. Without it, no record is there.
+    read_record: Optional[Callable[[str], Optional[tuple[str, list[str]]]]] = None
+
+    @property
+    def circuitpython(self) -> bool:
+        return self.interpreter == "circuitpython"
 
     def __post_init__(self):
         self.target = self.target.rstrip("/") or "/"
@@ -87,6 +135,61 @@ class Plan:
     def dest(self, file: PlannedFile) -> str:
         """Where ``file`` goes on the board."""
         return join(file.root.folder or self.libs, file.path)
+
+
+def channel_for(interpreter: str, mpy: bool, mpy_version: Optional[int] = None, cp_major: Optional[int] = None) -> str:
+    """The channel of the OmniPython index a board takes, by the board's own rule (``omip._channel``)."""
+    if not mpy:
+        return "py"
+    if interpreter == "circuitpython":
+        return f"{cp_major}.x" if cp_major in CP_MPY_MAJORS else "py"
+    return str(mpy_version) if mpy_version else "py"
+
+
+def indexes_for(interpreter: str) -> list[str]:
+    """Where a bare name is looked for, in order, as ``omip._indexes`` on the board."""
+    return [INDEX, ADAFRUIT, UPSTREAM] if interpreter == "circuitpython" else [INDEX, UPSTREAM]
+
+
+def record_name(spec: str) -> str:
+    """The name a package's record goes by: its name on an index, or the last part of its URL."""
+    if not _is_url(spec):
+        return spec
+    name = spec.rstrip("/")
+    if name.endswith("/package.json"):
+        name = name[: -len("/package.json")]
+    name = name.rpartition("/")[2].rpartition(":")[2]
+    for ext in (".json", ".py", ".mpy"):
+        if name.endswith(ext):
+            name = name[: -len(ext)]
+    return name
+
+
+def record_path(libs: str, name: str) -> str:
+    return f"{libs.rstrip('/')}/{RECORDS}/{name}"
+
+
+def parse_record(text: str) -> tuple[str, list[str]]:
+    """The (version, files) a record's text holds."""
+    lines = text.splitlines()
+    version = lines[0].strip() if lines else ""
+    return version, [line.strip() for line in lines[1:] if line.strip()]
+
+
+def records(plan: Plan) -> list[tuple[str, str, list[str]]]:
+    """Each package's record, as (path on the board, version, files), in the order its files come."""
+    packages: list[Package] = []
+    for file in plan.files:
+        if file.package is not None and all(file.package is not p for p in packages):
+            packages.append(file.package)
+    return [
+        (record_path(plan.libs, package.name), package.version, [plan.dest(f) for f in plan.files if f.package is package])
+        for package in packages
+    ]
+
+
+def record_text(version: str, files: list[str]) -> str:
+    return "".join(line + "\n" for line in [version, *files])
 
 
 def join(folder: str, path: str) -> str:
@@ -188,6 +291,80 @@ def skip_stand_in(plan: Plan, spec: str, module: Optional[str]) -> bool:
     return True
 
 
+def skip_for_stock(plan: Plan, spec: str) -> bool:
+    """Whether ``spec`` is met by the stock package for it, installed in the library folder."""
+    stock = STOCK.get(spec)
+    if not stock or plan.read_record is None or plan.read_record(record_path(plan.libs, stock)) is None:
+        return False
+    plan.logs.append(f"Skipping {spec}: {stock} is installed in {plan.libs} and stands in for it.")
+    return True
+
+
+def look_up(plan: Plan, spec: str, version: Optional[str], indexes: list[str]):
+    """``spec``'s package JSON and the index it's on, the first of ``indexes`` that has it.
+
+    Returns (None, None) when none has it, and (False, None) when it's frozen
+    into the firmware and micropython-lib, which lists its files, didn't answer.
+    """
+    for index in indexes:
+        channel = f"{plan.cp_major}.x" if index == ADAFRUIT and plan.circuitpython else plan.channel
+        try:
+            body = _read_json(f"{index}/package/{channel}/{spec}/{version or 'latest'}.json")
+        except OmipError:
+            if index != UPSTREAM or plan.firmware is None:
+                raise
+            answer = plan.firmware([spec], plan.libs)
+            if not answer or answer[0][0] != "frozen":
+                raise
+            plan.logs.append(f"Skipping {spec}: it's frozen into this firmware, and {index} didn't answer.")
+            return False, None
+        if body is not None:
+            return body, index
+    return None, None
+
+
+def is_board_config(body: dict) -> bool:
+    """Whether a package JSON is a board config's: every one installs ``board_config.py``."""
+    return any(path == "board_config.py" for path, _ in [*body.get("hashes", ()), *body.get("urls", ())])
+
+
+def board_config_for_here(plan: Plan, spec: str, version: Optional[str], indexes: list[str], body: Optional[dict]):
+    """The (name, JSON, index) of the CircuitPython board config to install for ``spec``, or None.
+
+    On CircuitPython a board's plain name brings its ``cp-`` config, and when
+    the plain name is only a MicroPython config, with no CircuitPython one to
+    take its place, the install stops before a write. On MicroPython a ``cp-``
+    config stops it the same way. ``body`` is spec's JSON, or None when no
+    index has spec.
+    """
+    if not plan.circuitpython:
+        if spec.startswith(CP_PREFIX) and body is not None and is_board_config(body):
+            raise OmipError(f"{spec} is a board config for CircuitPython. On MicroPython, install {spec[len(CP_PREFIX):]}")
+        return None
+    if spec.startswith(CP_PREFIX) or (body is not None and not is_board_config(body)):
+        return None
+    twin = CP_PREFIX + spec
+    found, where = look_up(plan, twin, version, indexes)
+    if found:
+        if body is not None:
+            plan.logs.append(f"Installing {twin}, the CircuitPython config for {spec}")
+        return twin, found, where
+    if body is None:
+        return None
+    named = f"{twin}@{version}" if version else twin
+    message = f"{spec} is a board config for MicroPython, and there's no CircuitPython one, {named}, on {', '.join(indexes)}"
+    if INDEX in indexes:
+        # Board configs nobody has run on a board yet, looked in only to say so.
+        untested_index = INDEX + "/untested"
+        try:
+            untested = _read_json(f"{untested_index}/package/{plan.channel}/{twin}/{version or 'latest'}.json")
+        except OmipError:
+            untested = None
+        if untested:
+            message += f". It's on the index of configs not yet tested on a board: mcuctl omip {named} --index {untested_index}"
+    raise OmipError(message)
+
+
 def _is_url(spec: str) -> bool:
     return spec.startswith(_URL_PREFIXES)
 
@@ -216,10 +393,11 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
     ``owner`` is the root whose folder ``spec``'s files land in; with none,
     ``spec`` is a root of its own.
     """
-    if spec in plan.seen:
+    if spec in plan.seen or (plan.roots and skip_for_stock(plan, spec)):
         return
     plan.seen.add(spec)
     entry = Root()
+    package = Package(record_name(spec), version or "")
     if owner is None:
         owner = entry
         plan.roots.append(entry)
@@ -230,7 +408,7 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
         if spec.endswith((".py", ".mpy")):
             name = spec.rsplit("/", 1)[-1]
             if not frozen_part(plan, spec, [name])[1]:
-                plan.files.append(PlannedFile(name, url, root=owner))
+                plan.files.append(PlannedFile(name, url, root=owner, package=package))
             return
         if not spec.endswith(".json"):
             url = url.rstrip("/") + "/package.json"
@@ -239,14 +417,19 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
             raise OmipError(f"Package not found: {url}")
         base = url.rpartition("/")[0]
     else:
-        for index in indexes:
-            body = _read_json(f"{index}/package/{plan.channel}/{spec}/{version or 'latest'}.json")
-            if body is not None:
-                source = index
-                break
-        else:
+        body, where = look_up(plan, spec, version, indexes)
+        if body is False:
+            return
+        found = board_config_for_here(plan, spec, version, indexes, body)
+        if found:
+            spec, body, where = found
+            package.name = spec
+            plan.seen.add(spec)
+        elif body is None:
             raise OmipError(f"Package not found: {spec} (looked on {', '.join(indexes)})")
+        source = where
         indexes = [source]
+    package.version = body.get("version") or package.version
     folder = body.get("target")
     if folder:
         # Its own folder: what it needs is a root of its own, bound for the library folder.
@@ -268,12 +451,25 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
             hashes = [h for h in hashes if not in_modules(h[0], drop)]
             urls = [u for u in urls if not in_modules(u[0], drop)]
     for path, short_hash in hashes:
-        plan.files.append(PlannedFile(path, f"{source}/file/{short_hash[:2]}/{short_hash}", short_hash, owner))
+        plan.files.append(PlannedFile(path, f"{source}/file/{short_hash[:2]}/{short_hash}", short_hash, owner, package))
     for path, url in urls:
         if base and not _is_url(url):
             url = f"{base}/{url[2:] if url.startswith('./') else url}"
-        plan.files.append(PlannedFile(path, _rewrite_url(url, version), root=owner))
+        plan.files.append(PlannedFile(path, _rewrite_url(url, version), root=owner, package=package))
     for dep, dep_version in body.get("deps", ()):
         walk(plan, dep, dep_version, indexes, None if folder else owner)
     for dep, dep_version in body.get("upstream", ()):
-        walk(plan, dep, dep_version, [UPSTREAM])
+        # micropython-lib is for MicroPython: CircuitPython's own libraries come
+        # from Adafruit's bundle, so only a URL means anything there.
+        if plan.circuitpython and not _is_url(dep):
+            plan.logs.append(f"Skipping {dep}: it's for MicroPython")
+        else:
+            walk(plan, dep, dep_version, [UPSTREAM])
+    if plan.circuitpython:
+        # What it needs from Adafruit's bundle in place of those.
+        for dep, dep_version in body.get("circuitpython", ()):
+            walk(plan, dep, dep_version, [ADAFRUIT])
+    else:
+        # What only MicroPython takes, such as a bus driver built on ``machine``.
+        for dep, dep_version in body.get("micropython", ()):
+            walk(plan, dep, dep_version, indexes, None if folder else owner)

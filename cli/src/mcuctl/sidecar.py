@@ -3801,6 +3801,10 @@ print(repr(_out))
         " return (found, left)\n"
     )
 
+    #: What CircuitPython writes as ``code.py`` on a fresh filesystem: this, or
+    #: an empty file on a build too small for the text.
+    _CP_DEFAULT_CODE = (b'print("Hello World!")\n', b"")
+
     def omip_install(
         self,
         packages: list[str],
@@ -3811,35 +3815,46 @@ print(repr(_out))
     ) -> dict[str, Any]:
         """Install packages the way ``omip`` does on a board, from the host.
 
-        Finds each package on the OmniPython index and then micropython-lib, or
-        on ``index`` alone, and follows its ``upstream`` key to micropython-lib.
-        Everything is downloaded before the first write, so a package that can't
-        be found leaves the board as it was. ``omip_file`` also copies ``omip.py``
-        itself, which is the one thing this does on CircuitPython.
+        The walk is the board's own (``omip.walk``), with its MicroPython or
+        CircuitPython rules by the board connected. Everything is downloaded
+        before the first write, so a package that can't be found leaves the
+        board as it was, and each package gets its record in
+        ``.omip-installed``. ``omip_file`` also copies ``omip.py`` itself.
+
+        On CircuitPython the files go through the CIRCUITPY drive when the
+        computer can write it, and over the serial REPL when the board has
+        taken its filesystem for itself (``storage.remount``). A ``main.py``
+        installed to the root replaces CircuitPython's untouched default
+        ``code.py``, which would run ahead of it, and stops at any other
+        ``code.py`` before a write.
         """
         from . import omip
 
         resolved_target = (target or "/lib").rstrip("/") or "/"
         if not resolved_target.startswith("/"):
             raise RuntimeError(f"omip target must be an absolute board path (got {resolved_target!r})")
-        if (self.interpreter or "micropython") == "circuitpython":
-            if packages or not omip_file:
-                raise RuntimeError(
-                    "omip installs packages on MicroPython; use mcuctl circup on CircuitPython"
-                )
-            return self._omip_file_to_circuitpython(resolved_target)
-
         specs = ([omip.OMIP_FILE] if omip_file else []) + list(packages)
         if not specs:
             raise RuntimeError("omip_install: packages required")
-        indexes = [index.rstrip("/")] if index else [omip.INDEX, omip.UPSTREAM]
+        interpreter = self.interpreter or "micropython"
+        circuitpython = interpreter == "circuitpython"
+        indexes = [index.rstrip("/")] if index else omip.indexes_for(interpreter)
         from mpremote import mip as mp_mip
 
         def op(t):
-            channel: Any = "py"
-            if mpy:
-                t.exec("import sys")
-                channel = t.eval("getattr(sys.implementation, '_mpy', 0) & 0xFF") or "py"
+            t.exec("import sys")
+            drive = None
+            if circuitpython:
+                major = int(t.eval("sys.implementation.version[0]"))
+                channel = omip.channel_for(interpreter, mpy, cp_major=major)
+                # The drive is the computer's while the board has it read-only.
+                t.exec("import storage")
+                if t.eval("storage.getmount('/').readonly"):
+                    drive = self._circuitpy_msc_root()
+            else:
+                major = None
+                mpy_version = int(t.eval("getattr(sys.implementation, '_mpy', 0) & 0xFF") or 0) if mpy else None
+                channel = omip.channel_for(interpreter, mpy, mpy_version=mpy_version)
             # What the firmware has frozen in isn't copied, as omip on the board
             # leaves it out: a frozen module runs ahead of a copy in /lib.
             t.exec(self._OMIP_FIRMWARE_PROBE)
@@ -3855,22 +3870,62 @@ print(repr(_out))
                 found, left = answer
                 return list(found), tuple(left)
 
+            def read(path: str) -> Optional[bytes]:
+                if drive is not None:
+                    host = map_circuitpy_remote_path(drive, path)
+                    return host.read_bytes() if host.is_file() else None
+                try:
+                    if not t.fs_exists(path):
+                        return None
+                    return bytes(t.fs_readfile(path))
+                except Exception as e:
+                    if "ENOENT" in str(e) or "No such file" in str(e):
+                        return None
+                    raise
+
+            def read_record(path: str):
+                data = read(path)
+                return None if data is None else omip.parse_record(data.decode("utf-8"))
+
+            def exists(path: str, short: str) -> bool:
+                if drive is not None:
+                    host = map_circuitpy_remote_path(drive, path)
+                    return host.is_file() and host_sha256(host.read_bytes()).startswith(short)
+                return mp_mip._check_exists(t, path, short)
+
             # Each package is laid out as its own `omip.install` would, so one
             # that names its own folder doesn't move where the others go.
             planned_files: list[tuple[str, omip.PlannedFile]] = []
+            records: list[tuple[str, str, list[str]]] = []
             seen: set[str] = set()
             logs: list[str] = []
             for spec in specs:
                 name, _, version = spec.partition("@")
                 _notify("mip_progress", {"package": spec, "target": resolved_target, "phase": "start"})
-                plan = omip.Plan(str(channel), resolved_target, seen=seen, firmware=firmware)
+                plan = omip.Plan(
+                    str(channel), resolved_target, seen=seen, firmware=firmware,
+                    interpreter=interpreter, cp_major=major, read_record=read_record,
+                )
                 omip.walk(plan, name, version or None, indexes)
                 logs.extend(plan.logs)
                 planned_files.extend((plan.dest(f), f) for f in plan.files)
+                records.extend(omip.records(plan))
+
+            removals: list[str] = []
+            if circuitpython and any(dest == "/main.py" for dest, _ in planned_files):
+                code = read("/code.py")
+                if code is not None and code not in self._CP_DEFAULT_CODE:
+                    raise omip.OmipError(
+                        "/code.py runs ahead of /main.py on CircuitPython, and it isn't the default one "
+                        "CircuitPython wrote. Move it or remove it, then install again"
+                    )
+                if code is not None:
+                    logs.append("Removing /code.py: CircuitPython's default, which would run ahead of /main.py")
+                    removals.append("/code.py")
 
             downloads: list[tuple[str, bytes]] = []
             for dest, planned in planned_files:
-                if planned.short_hash and mp_mip._check_exists(t, dest, planned.short_hash):
+                if planned.short_hash and exists(dest, planned.short_hash):
                     logs.append(f"Exists: {dest}")
                     continue
                 data = omip.fetch(planned.url)
@@ -3878,44 +3933,56 @@ print(repr(_out))
                     raise omip.OmipError(f"File not found: {planned.url}")
                 logs.append(f"Copying: {dest} from {planned.url}")
                 downloads.append((dest, data))
-            for dest, data in downloads:
-                mp_mip._ensure_path_exists(t, dest)
-                t.fs_writefile(dest, data, progress_callback=_progress_notifier(dest))
-            self._sync_remote_fs(t)
-            for spec in specs:
-                _notify("mip_progress", {"package": spec, "target": resolved_target, "phase": "done"})
+            # An earlier version's files this one doesn't have go, as omip removes them.
+            writes: list[tuple[str, bytes]] = list(downloads)
+            for path, version, files in records:
+                old = read_record(path)
+                removals.extend(f for f in (old[1] if old else ()) if f not in files and f not in removals)
+                if old != (version, files):
+                    writes.append((path, omip.record_text(version, files).encode("utf-8")))
+            if drive is None:
+                self._ensure_cp_writable(t)
+                for dest, data in writes:
+                    mp_mip._ensure_path_exists(t, dest)
+                    t.fs_writefile(dest, data, progress_callback=_progress_notifier(dest))
+                for path in removals:
+                    try:
+                        t.fs_rmfile(path)
+                    except Exception:
+                        pass
+                self._sync_remote_fs(t)
             return {
                 "output": "\n".join(logs),
                 "packages": specs,
                 "target": resolved_target,
                 "indexes": indexes,
                 "mpy": mpy,
+                "channel": str(channel),
+                "via": "serial" if drive is None else "circuitpy_msc",
+                "_drive": drive,
+                "_writes": writes,
+                "_removals": removals,
             }
 
-        return self.with_raw(self._transfer(op))
-
-    def _omip_file_to_circuitpython(self, target: str) -> dict[str, Any]:
-        """Copy ``omip.py`` on, through the drive when there is one."""
-        from . import omip
-
-        planned = omip.Plan("py")
-        omip.walk(planned, omip.OMIP_FILE, None, [omip.INDEX])
-        file = planned.files[0]
-        data = omip.fetch(file.url)
-        if data is None:
-            raise omip.OmipError(f"File not found: {file.url}")
-        dest = omip.join(target, file.path)
-        if self._circuitpy_host_path(dest) is None:
-            from mpremote import mip as mp_mip
-
-            self.with_raw(lambda t: (self._ensure_cp_writable(t), mp_mip._ensure_path_exists(t, dest)))
-        written = self.fs_write(dest, base64.b64encode(data).decode())
-        return {
-            "output": f"Copying: {dest} from {file.url}",
-            "packages": [omip.OMIP_FILE],
-            "target": target,
-            "via": written.get("via", "serial"),
-        }
+        result = self.with_raw(self._transfer(op))
+        drive = result.pop("_drive")
+        writes = result.pop("_writes")
+        removals = result.pop("_removals")
+        if drive is not None:
+            # Written by the computer, once the board is back at its REPL.
+            try:
+                for dest, data in writes:
+                    host = map_circuitpy_remote_path(drive, dest)
+                    host.parent.mkdir(parents=True, exist_ok=True)
+                    host.write_bytes(data)
+                    _notify("transfer_progress", {"path": dest, "done": len(data), "total": len(data)})
+                for path in removals:
+                    map_circuitpy_remote_path(drive, path).unlink(missing_ok=True)
+            except OSError as e:
+                raise _circuitpy_write_error(e) from e
+        for spec in specs:
+            _notify("mip_progress", {"package": spec, "target": resolved_target, "phase": "done"})
+        return result
 
     def _host_path_for_drive(self, letter: str) -> str:
         """How this interpreter reaches Windows drive ``letter``.
