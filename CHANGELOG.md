@@ -1,3 +1,8 @@
+## v0.2.3.dev0 (2026-12-03)
+
+- omip on CircuitPython: fixes from the first board runs, and a full drive skips a package (#290)
+- omip: install OmniPython packages on CircuitPython from the computer (#289)
+
 ## v0.2.2 (2026-12-02)
 
 - omip tests: Home's sample package needs icons, not the retired iconkit (#287)
