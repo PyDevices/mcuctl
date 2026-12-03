@@ -85,7 +85,9 @@ export class FirmwarePanel {
     reconnectAfterFlash: false,
     alsoFlashAfterBuild: false,
     device: "",
-    firmwareSource: "build",
+    // OmniPython's releases until the user picks another source: they need
+    // no checkout, and Detect then picks the build the board runs.
+    firmwareSource: "download",
     downloadSource: "omnipython",
     downloadVersion: "",
     downloadPreview: false,

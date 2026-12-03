@@ -14,7 +14,7 @@
       reconnectAfterFlash: false,
       alsoFlashAfterBuild: false,
       device: "",
-      firmwareSource: "build",
+      firmwareSource: "download",
       downloadSource: "omnipython",
       downloadVersion: "",
       downloadPreview: false,
@@ -345,6 +345,15 @@
       : "No MicroPython (bootloader / other firmware)";
     card.appendChild(el("div", "info-status", status));
 
+    // The match below is against a MicroPython tree, which OmniPython's
+    // releases don't use: say which of its builds fits instead.
+    const omni = model.prefs.firmwareSource === "download" && model.prefs.downloadSource === "omnipython";
+    if (omni) {
+      if (model.selection.board) {
+        card.appendChild(el("p", "hint sm", "OmniPython's " + model.selection.board + " fits " + (mp.build || "this board") + "."));
+      }
+      return card;
+    }
     if (m.confidence && m.confidence !== "matched") {
       card.appendChild(
         pill(
