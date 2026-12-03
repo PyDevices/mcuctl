@@ -642,6 +642,17 @@ class NativeBuilds(Base):
         self.assertEqual(self.on_board(), {})
 
 
+    def test_a_native_only_package_another_needs_is_skipped_when_none_fits(self):
+        add_package(self.ours_root, "6", "pngcodec", {}, native={"6.3": {"xtensawin": [["pngcodec.mpy", self.font_hash()]]}})
+        add_package(self.ours_root, "6", "draws", {"draws.mpy": b"draws"}, deps=[["pngcodec", "latest"]])
+        self.board.mpy = native_mpy("rv32imc")
+        result = self.session.omip_install(["draws"])
+        self.assertIn("Skipping pngcodec: no native build for this MicroPython (rv32imc, .mpy 6.3), and it has no Python version", result["output"])
+        self.assertEqual(self.on_board(), {"/lib/draws.mpy": b"draws"})
+        self.board.mpy = native_mpy("xtensawin")
+        self.session.omip_install(["draws"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/draws.mpy", "/lib/pngcodec.mpy"])
+
 class CircuitPython(Base):
     """The board's CircuitPython rules, through the drive or over serial."""
 

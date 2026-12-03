@@ -26,7 +26,9 @@ walk and copies the files. The rules are the board's own, in omnipython's
 - A package with a native module carries one build per architecture under
   ``native``. On MicroPython the build that fits the board's
   ``sys.implementation._mpy`` goes on in place of the Python files; with none,
-  the Python files do, and the log says which.
+  the Python files do, and the log says which. A package that is only a
+  native module stops the install when none fits, and is skipped when another
+  package needs it.
 
 Nothing here touches a board: `walk` returns the files, and the sidecar copies
 them and writes the record of each package in ``.omip-installed``, as
@@ -302,12 +304,14 @@ def skip_stand_in(plan: Plan, spec: str, module: Optional[str]) -> bool:
     return True
 
 
-def pick_native(plan: Plan, spec: str, native: dict, hashes: list, urls: list) -> tuple[list, list]:
+def pick_native(plan: Plan, spec: str, native: dict, hashes: list, urls: list, needed: bool = False) -> tuple[list, list]:
     """The files to install of a package with native builds: the build that fits the board, or its Python files.
 
     ``native`` is the package JSON's ``{".mpy version": {"architecture": hashes}}``.
     An ARM board loads a build for any ARM architecture from armv6m up to its
-    own, as MicroPython does. The board's own `omip` does the same.
+    own, as MicroPython does. ``needed`` says another package needs ``spec``:
+    one with no build that fits and no Python is then skipped, as what needs it
+    works without it. The board's own `omip` does the same.
     """
     mpy = 0 if plan.circuitpython else plan.mpy
     version, arch = f"{mpy & 0xFF}.{(mpy >> 8) & 3}", (mpy >> 10) & 0x2F
@@ -324,6 +328,9 @@ def pick_native(plan: Plan, spec: str, native: dict, hashes: list, urls: list) -
         plan.logs.append(f"No native {spec} for {here}: installing the Python one")
         return hashes, urls
     built = sorted({a for archs in native.values() for a in archs})
+    if needed:
+        plan.logs.append(f"Skipping {spec}: no native build for {here}, and it has no Python version")
+        return [], []
     raise OmipError(f"No native {spec} for {here}, and it has no Python version. It's built for {', '.join(built)}")
 
 
@@ -484,7 +491,7 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
         hashes = urls = []
     elif not folder:
         if "native" in body:
-            hashes, urls = pick_native(plan, spec, body["native"], hashes, urls)
+            hashes, urls = pick_native(plan, spec, body["native"], hashes, urls, entry is not plan.roots[0])
         drop, whole = frozen_part(plan, spec, [path for path, _ in hashes] + [path for path, _ in urls])
         if whole:
             hashes = urls = []
