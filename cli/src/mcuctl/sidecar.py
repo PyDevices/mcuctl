@@ -32,7 +32,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import ble, config, emu, mdns, package_search, rawpaste, ssdp, webrepl, wifiboard
+from . import ble, boards, config, emu, mdns, package_search, rawpaste, ssdp, webrepl, wifiboard
 from .parentwatch import exit_with_parent
 
 
@@ -380,6 +380,45 @@ def friendly_follow_timeout_message(detail: str, timeout: Optional[float]) -> st
     )
 
 
+def usb_link_dead(serial: Any, wait: float = 1.5) -> bool:
+    """True when a board's own USB port has stopped taking what the host sends.
+
+    An ESP32-S3 on native USB can stop servicing its USB port while its
+    program carries on (Wi-Fi, WebREPL and all), so a followed script just
+    goes quiet (seen on ESP32-S3 boards during long installs). One NUL byte tells the two apart: a live port takes it at
+    once, even while the program ignores its input; a dead one leaves it in
+    the host's queue. Only asked once a follow has already given up.
+    """
+    import time
+
+    try:
+        if serial.out_waiting:
+            return True
+        serial.write(b"\x00")
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            if not serial.out_waiting:
+                return False
+            time.sleep(0.05)
+        return True
+    except Exception:
+        return False
+
+
+def usb_link_dead_message(detail: str, device: Optional[str], ws: Optional[str]) -> str:
+    """The error for a native-USB port that stopped answering mid-run."""
+    where = f"`mcuctl hard-reset -d {ws}`" if ws else "WebREPL (`mcuctl hard-reset -d ws://<its address>`)"
+    return (
+        f"{detail}\n"
+        f"The board stopped answering on {device or 'its USB port'}: what mcuctl sends there "
+        "isn't taken any more. The board may still be running, but its USB port stays dead "
+        f"until the board resets. Reset it over {where} or with its RESET button; a USB restart "
+        "from the computer takes it off USB instead. An ESP32-S3 can do this during a long run "
+        "of flash writes with USB traffic, such as an install; on a board with Wi-Fi, run "
+        "installs over WebREPL (-d ws://...) instead."
+    )
+
+
 def friendly_exec_timeout_message(detail: str) -> str:
     return (
         f"{detail}\n"
@@ -421,6 +460,10 @@ class FollowTimeoutError(RuntimeError):
         super().__init__(message)
         self.partial_output = partial_output
         self.timeout = timeout
+
+
+class UsbLinkDeadError(FollowTimeoutError):
+    """The board's own USB port stopped taking data mid-run (see `usb_link_dead`)."""
 
 
 def follow_timeout(value: Any) -> Optional[float]:
@@ -2155,6 +2198,22 @@ class Session:
             pass
         return device
 
+    def _usb_link_dead(self, t: Any) -> bool:
+        """Whether a native-USB board stopped taking data (`usb_link_dead`)."""
+        if not port_is_native_cdc(self.device or self.last_device):
+            return False
+        serial = getattr(t, "serial", None)
+        return serial is not None and usb_link_dead(serial)
+
+    def _known_ws(self) -> Optional[str]:
+        """The ws:// address mcuctl last saw this board at, if it has one."""
+        identity = self.board_identity or {}
+        if identity.get("ip"):
+            return f"ws://{identity['ip']}"
+        uid = str(identity.get("uid") or "").lower()
+        entry = boards.load().get(uid) if uid else None
+        return boards.device_for(entry) if entry and entry.get("ip") else None
+
     def _release_dead_transport(self, reason: str) -> Optional[str]:
         """Close a wedged handle and notify clients (mcuctl#3 recovery)."""
         device = self.device or self.last_device
@@ -2320,7 +2379,11 @@ class Session:
                 return fn(self._require())
             except Exception as e:
                 if is_eof_timeout_error(e):
+                    dead_link = self._usb_link_dead(self.transport)
                     self._release_dead_transport(str(e))
+                    if dead_link:
+                        message = usb_link_dead_message(str(e), self.device or self.last_device, self._known_ws())
+                        raise UsbLinkDeadError(message, "", None) from e
                     raise RuntimeError(friendly_exec_timeout_message(str(e))) from e
                 if is_dead_serial_error(e) or "serial handle dead" in str(e).lower():
                     self._release_dead_transport(str(e))
@@ -3255,7 +3318,12 @@ print(repr(_out))
                 return result
             except Exception as e:
                 if is_eof_timeout_error(e) or is_dead_serial_error(e):
+                    dead_link = self._usb_link_dead(t)
                     self._release_dead_transport(str(e))
+                    if dead_link:
+                        message = usb_link_dead_message(str(e), self.device or self.last_device, self._known_ws())
+                        partial = e.partial_output if isinstance(e, FollowTimeoutError) else ""
+                        raise UsbLinkDeadError(message, partial, getattr(e, "timeout", None)) from e
                     if isinstance(e, FollowTimeoutError):
                         message = friendly_follow_timeout_message(str(e), e.timeout)
                         raise FollowTimeoutError(message, e.partial_output, e.timeout) from e
