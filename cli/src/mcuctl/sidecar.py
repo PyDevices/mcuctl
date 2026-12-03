@@ -3939,7 +3939,10 @@ print(repr(_out))
                     interpreter=interpreter, cp_major=major, read_record=read_record,
                 )
                 omip.walk(plan, name, version or None, indexes)
-                logs.extend(plan.logs)
+                for line in plan.logs:
+                    # Many packages can need the same thing skipped: say so once.
+                    if not (line.startswith("Skipping ") and line in logs):
+                        logs.append(line)
                 planned_files.extend((plan.dest(f), f) for f in plan.files)
                 records.extend(omip.records(plan))
 

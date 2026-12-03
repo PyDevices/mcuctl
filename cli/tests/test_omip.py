@@ -551,6 +551,15 @@ class CircuitPython(Base):
         self.assertEqual(result["channel"], "11.x")
         self.assertEqual(sorted(self.records()), ["adafruit_ticks", "asyncio", "cpble"])
 
+    def test_a_micropython_need_many_share_is_skipped_once_in_the_output(self):
+        for channel in ("py", "10.x", "11.x"):
+            add_package(self.ours_root, channel, "cpble2", {"cpble2.py": b"two"}, upstream=[["aioble", "latest"]])
+            add_package(self.ours_root, channel, "both", {"both.py": b"both"}, deps=[["cpble", "latest"], ["cpble2", "latest"]])
+        result = self.session.omip_install(["both"])
+        self.assertEqual(result["output"].count("Skipping aioble: it's for MicroPython"), 1)
+        result = self.session.omip_install(["cpble", "cpble2"])
+        self.assertEqual(result["output"].count("Skipping aioble: it's for MicroPython"), 1)
+
     def test_the_bundle_follows_the_major_too(self):
         self.board.major = 10
         self.session.omip_install(["cpble"])
