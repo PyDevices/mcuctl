@@ -1,3 +1,7 @@
+## v0.2.3.dev1 (2026-12-03)
+
+- omip: a file fetched by URL is copied once when its sha256 is known (#292)
+
 ## v0.2.3.dev0 (2026-12-03)
 
 - omip on CircuitPython: fixes from the first board runs, and a full drive skips a package (#290)
