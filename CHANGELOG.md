@@ -1,3 +1,7 @@
+## v0.2.3.dev4 (2026-12-03)
+
+- omip: a package's native build for the board's architecture, or its Python (#301)
+
 ## v0.2.3.dev3 (2026-12-03)
 
 - Firmware: OmniPython's releases in the desktop app, the browser page and VS Code (#299)
