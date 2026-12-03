@@ -5821,12 +5821,49 @@ METHODS = {
 EMULATOR_ENV = "MCUCTL_EMULATOR"
 
 
+#: Set while main() runs a request; the stdin reader checks it at end-of-file.
+_BUSY = threading.Event()
+
+#: How long a request may go on once stdin has closed under it.
+ORPHAN_GRACE_SECS = 1.0
+
+
+def _caller_gone() -> None:
+    """stdin closed: end now if a request is still running.
+
+    Nobody can read the answer, and the request may be waiting on the board
+    for minutes (a long ``--timeout``, a board that stopped answering) while
+    this process holds its serial port. That is what happens when the command
+    that started the sidecar is killed but the sidecar isn't: under WSL, a
+    Windows sidecar outlives a Linux parent killed on its own, and its parent
+    on the Windows side is a WSL host process that lives on, so only the
+    closed pipe says the caller is gone. Exiting releases the port at once.
+    """
+    if not _BUSY.is_set():
+        return
+    deadline = time.monotonic() + ORPHAN_GRACE_SECS
+    while _BUSY.is_set() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if not _BUSY.is_set():
+        return
+    try:
+        print("mcuctl sidecar: stdin closed during a request; exiting to free the port", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+    try:
+        release_sidecar_pid()
+    except Exception:
+        pass
+    os._exit(1)
+
+
 def _requests() -> Any:
     """stdin's requests, one line at a time, for main()'s loop.
 
     A thread reads stdin so the emulator's lines reach its link at once:
     a request in progress may be waiting on exactly those bytes, and they
-    would otherwise queue behind it.
+    would otherwise queue behind it. At end-of-file with a request still
+    running, the caller is gone, and the process ends (`_caller_gone`).
     """
     import queue
 
@@ -5842,6 +5879,7 @@ def _requests() -> Any:
                 continue
             q.put(line)
         q.put(None)
+        _caller_gone()
 
     threading.Thread(target=read, daemon=True).start()
     return iter(q.get, None)
@@ -5955,7 +5993,11 @@ def main() -> None:
             if method not in METHODS:
                 _error(req_id, f"unknown method: {method}")
                 continue
-            result = METHODS[method](params)
+            _BUSY.set()
+            try:
+                result = METHODS[method](params)
+            finally:
+                _BUSY.clear()
             _result(req_id, result)
         except Exception as e:
             _error_from_exception(req_id, e)
