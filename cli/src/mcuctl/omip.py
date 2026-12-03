@@ -23,6 +23,10 @@ walk and copies the files. The rules are the board's own, in omnipython's
 - The index's ``.mpy`` channel is the board's bytecode version on MicroPython,
   and its major version (``10.x``) on the CircuitPython majors in
   `CP_MPY_MAJORS`, since CircuitPython's ``.mpy`` files are its own.
+- A package with a native module carries one build per architecture under
+  ``native``. On MicroPython the build that fits the board's
+  ``sys.implementation._mpy`` goes on in place of the Python files; with none,
+  the Python files do, and the log says which.
 
 Nothing here touches a board: `walk` returns the files, and the sidecar copies
 them and writes the record of each package in ``.omip-installed``, as
@@ -55,6 +59,8 @@ BOARD_CONFIG_FILES = ("board_config.py", "board_config.mpy")
 #: {package: the package that stands in for it once installed}: a board config's
 #: dep on omnipython is met by omnipython-stock on stock firmware.
 STOCK = {"omnipython": "omnipython-stock"}
+#: MicroPython's native architectures, by the number ``sys.implementation._mpy`` carries.
+ARCHS = ("", "x86", "x64", "armv6", "armv6m", "armv7m", "armv7em", "armv7emsp", "armv7emdp", "xtensa", "xtensawin", "rv32imc", "rv64imc")
 #: The one file that gives a board ``omip.install``, the bootstrap ``mip`` uses too.
 OMIP_FILE = "github:PyDevices/omnipython/lib/omip.py"
 
@@ -125,6 +131,9 @@ class Plan:
     #: Reads a record on the board: ``read_record(path)`` gives (version, files),
     #: or None when there's none. Without it, no record is there.
     read_record: Optional[Callable[[str], Optional[tuple[str, list[str]]]]] = None
+    #: The board's ``sys.implementation._mpy``: the ``.mpy`` version and the
+    #: architecture of native code it loads. 0 when it has none.
+    mpy: int = 0
 
     @property
     def circuitpython(self) -> bool:
@@ -293,6 +302,31 @@ def skip_stand_in(plan: Plan, spec: str, module: Optional[str]) -> bool:
     return True
 
 
+def pick_native(plan: Plan, spec: str, native: dict, hashes: list, urls: list) -> tuple[list, list]:
+    """The files to install of a package with native builds: the build that fits the board, or its Python files.
+
+    ``native`` is the package JSON's ``{".mpy version": {"architecture": hashes}}``.
+    An ARM board loads a build for any ARM architecture from armv6m up to its
+    own, as MicroPython does. The board's own `omip` does the same.
+    """
+    mpy = 0 if plan.circuitpython else plan.mpy
+    version, arch = f"{mpy & 0xFF}.{(mpy >> 8) & 3}", (mpy >> 10) & 0x2F
+    builds = native.get(version) or {}
+    for n in range(arch, 3, -1) if 4 <= arch <= 8 else (arch,):
+        if n and n < len(ARCHS) and ARCHS[n] in builds:
+            plan.logs.append(f"Installing {spec} native, built for {ARCHS[n]} (.mpy {version})")
+            return list(builds[ARCHS[n]]), []
+    if plan.circuitpython:
+        here = "CircuitPython"
+    else:
+        here = f"this MicroPython ({ARCHS[arch] if 0 < arch < len(ARCHS) else 'no native code'}, .mpy {version})"
+    if hashes or urls:
+        plan.logs.append(f"No native {spec} for {here}: installing the Python one")
+        return hashes, urls
+    built = sorted({a for archs in native.values() for a in archs})
+    raise OmipError(f"No native {spec} for {here}, and it has no Python version. It's built for {', '.join(built)}")
+
+
 def skip_for_stock(plan: Plan, spec: str) -> bool:
     """Whether ``spec`` is met by the stock package for it, installed in the library folder."""
     stock = STOCK.get(spec)
@@ -449,6 +483,8 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
     if not folder and skip_stand_in(plan, spec, body.get("stands_in_for")):
         hashes = urls = []
     elif not folder:
+        if "native" in body:
+            hashes, urls = pick_native(plan, spec, body["native"], hashes, urls)
         drop, whole = frozen_part(plan, spec, [path for path, _ in hashes] + [path for path, _ in urls])
         if whole:
             hashes = urls = []
