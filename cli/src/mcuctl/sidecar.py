@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -153,6 +154,63 @@ def data_has_enter_repl_prompt(data: bytes) -> bool:
     if not data:
         return False
     return any(m in data for m in _CP_ENTER_REPL_MARKERS)
+
+
+# The bytes free on the board's drive, as an expression for its REPL.
+_OMIP_FREE = "(lambda s: s[0] * s[3])(__import__('os').statvfs('/'))"
+
+
+def _omip_drive_full(exc: BaseException) -> bool:
+    """Whether a write failed because the board's drive is full.
+
+    Over serial, CircuitPython's ``[Errno 28]`` comes back as mpremote's
+    TransportExecError; through the drive it's the computer's ENOSPC.
+    """
+    import errno
+
+    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        return True
+    return "[Errno 28]" in str(getattr(exc, "error_output", ""))
+
+
+def _omip_land(first_removals, units, write, rename, remove, is_new, logs) -> list[str]:
+    """Put omip's planned files on the board, a package at a time, and return the packages skipped.
+
+    A package that doesn't fit is skipped, with a message, and the files it
+    added are taken off again so the space goes to the ones after it. A file
+    it replaces lands under a temporary name first, so one that doesn't fit
+    leaves the old file as it was.
+    """
+    for path in first_removals:
+        remove(path)
+    skipped: list[str] = []
+    for unit in units:
+        added: list[str] = []
+        try:
+            for dest, data in unit["writes"]:
+                if is_new(dest):
+                    added.append(dest)
+                    write(dest, data)
+                else:
+                    added.append(dest + ".part")
+                    write(dest + ".part", data)
+                    rename(dest + ".part", dest)
+                    added.pop()
+            if unit["record"] is not None:
+                write(*unit["record"])
+        except Exception as e:
+            if not _omip_drive_full(e):
+                raise
+            for dest in added:
+                remove(dest)
+            skipped.append(unit["name"])
+            logs.append(f"Skipping {unit['name']}: the drive is full")
+            continue
+        for path in unit["stale"]:
+            remove(path)
+    if skipped:
+        logs.append(f"Not installed, for want of space: {', '.join(skipped)}. Free some space, or install less, and run it again")
+    return skipped
 
 
 def _circuitpy_write_error(exc: OSError) -> Exception:
@@ -3840,6 +3898,7 @@ print(repr(_out))
         circuitpython = interpreter == "circuitpython"
         indexes = [index.rstrip("/")] if index else omip.indexes_for(interpreter)
         from mpremote import mip as mp_mip
+        from mpremote.transport import TransportExecError
 
         def op(t):
             t.exec("import sys")
@@ -3851,6 +3910,16 @@ print(repr(_out))
                 t.exec("import storage")
                 if t.eval("storage.getmount('/').readonly"):
                     drive = self._circuitpy_msc_root()
+                    if drive is None:
+                        # A board whose drive no computer sees, as on a UART-only
+                        # cable, can take its filesystem back for the install.
+                        self._ensure_cp_writable(t)
+                    if drive is None and t.eval("storage.getmount('/').readonly"):
+                        raise RuntimeError(
+                            "The board's filesystem is read-only to the board, which leaves it to the computer, "
+                            "and the CIRCUITPY drive isn't mounted here. Mount the drive, or give the filesystem "
+                            'to the board with storage.remount("/", readonly=False) in boot.py and reset it'
+                        )
             else:
                 major = None
                 mpy_version = int(t.eval("getattr(sys.implementation, '_mpy', 0) & 0xFF") or 0) if mpy else None
@@ -3870,12 +3939,32 @@ print(repr(_out))
                 found, left = answer
                 return list(found), tuple(left)
 
+            def missing(e: TransportExecError) -> bool:
+                # CircuitPython says "[Errno 2] No such file/directory", which
+                # mpremote doesn't turn into FileNotFoundError as it does ENOENT.
+                return "[Errno 2]" in e.error_output
+
+            def present(path: str) -> bool:
+                try:
+                    return t.fs_exists(path)
+                except TransportExecError as e:
+                    if missing(e):
+                        return False
+                    raise
+
+            def make_folders(dest: str) -> None:
+                folder = ""
+                for part in dest.strip("/").split("/")[:-1]:
+                    folder += "/" + part
+                    if not present(folder):
+                        t.fs_mkdir(folder)
+
             def read(path: str) -> Optional[bytes]:
                 if drive is not None:
                     host = map_circuitpy_remote_path(drive, path)
                     return host.read_bytes() if host.is_file() else None
                 try:
-                    if not t.fs_exists(path):
+                    if not present(path):
                         return None
                     return bytes(t.fs_readfile(path))
                 except Exception as e:
@@ -3891,7 +3980,12 @@ print(repr(_out))
                 if drive is not None:
                     host = map_circuitpy_remote_path(drive, path)
                     return host.is_file() and host_sha256(host.read_bytes()).startswith(short)
-                return mp_mip._check_exists(t, path, short)
+                try:
+                    return mp_mip._check_exists(t, path, short)
+                except TransportExecError as e:
+                    if missing(e):
+                        return False
+                    raise
 
             # Each package is laid out as its own `omip.install` would, so one
             # that names its own folder doesn't move where the others go.
@@ -3907,11 +4001,14 @@ print(repr(_out))
                     interpreter=interpreter, cp_major=major, read_record=read_record,
                 )
                 omip.walk(plan, name, version or None, indexes)
-                logs.extend(plan.logs)
+                for line in plan.logs:
+                    # Many packages can need the same thing skipped: say so once.
+                    if not (line.startswith("Skipping ") and line in logs):
+                        logs.append(line)
                 planned_files.extend((plan.dest(f), f) for f in plan.files)
                 records.extend(omip.records(plan))
 
-            removals: list[str] = []
+            first_removals: list[str] = []
             if circuitpython and any(dest == "/main.py" for dest, _ in planned_files):
                 code = read("/code.py")
                 if code is not None and code not in self._CP_DEFAULT_CODE:
@@ -3921,9 +4018,23 @@ print(repr(_out))
                     )
                 if code is not None:
                     logs.append("Removing /code.py: CircuitPython's default, which would run ahead of /main.py")
-                    removals.append("/code.py")
+                    first_removals.append("/code.py")
 
-            downloads: list[tuple[str, bytes]] = []
+            # Each package lands as a unit: its files, then its record, after
+            # what an earlier version had that this one doesn't is gone.
+            units: list[dict[str, Any]] = []
+            unit_of: dict[str, dict[str, Any]] = {}
+            for path, version, files in records:
+                old = read_record(path)
+                unit = {
+                    "name": path.rpartition("/")[2],
+                    "writes": [],
+                    "stale": [f for f in (old[1] if old else ()) if f not in files],
+                    "record": None if old == (version, files) else (path, omip.record_text(version, files).encode("utf-8")),
+                }
+                units.append(unit)
+                for f in files:
+                    unit_of[f] = unit
             for dest, planned in planned_files:
                 if planned.short_hash and exists(dest, planned.short_hash):
                     logs.append(f"Exists: {dest}")
@@ -3932,25 +4043,39 @@ print(repr(_out))
                 if data is None:
                     raise omip.OmipError(f"File not found: {planned.url}")
                 logs.append(f"Copying: {dest} from {planned.url}")
-                downloads.append((dest, data))
-            # An earlier version's files this one doesn't have go, as omip removes them.
-            writes: list[tuple[str, bytes]] = list(downloads)
-            for path, version, files in records:
-                old = read_record(path)
-                removals.extend(f for f in (old[1] if old else ()) if f not in files and f not in removals)
-                if old != (version, files):
-                    writes.append((path, omip.record_text(version, files).encode("utf-8")))
+                unit = unit_of.get(dest)
+                if unit is None:
+                    unit = {"name": dest, "writes": [], "stale": [], "record": None}
+                    units.append(unit)
+                    unit_of[dest] = unit
+                unit["writes"].append((dest, data))
             if drive is None:
                 self._ensure_cp_writable(t)
-                for dest, data in writes:
-                    mp_mip._ensure_path_exists(t, dest)
-                    t.fs_writefile(dest, data, progress_callback=_progress_notifier(dest))
-                for path in removals:
+
+                def write(dest: str, data: bytes) -> None:
+                    try:
+                        make_folders(dest)
+                        t.fs_writefile(dest, data, progress_callback=_progress_notifier(dest))
+                    except TransportExecError as e:
+                        # A full FAT drive refuses a new folder or file as
+                        # "[Errno 13] Permission denied", not as full.
+                        if "[Errno 13]" in e.error_output and int(t.eval(_OMIP_FREE)) < len(data) + 4096:
+                            raise OSError(errno.ENOSPC, f"No space left on device for {dest}") from e
+                        raise
+
+                def remove(path: str) -> None:
                     try:
                         t.fs_rmfile(path)
                     except Exception:
                         pass
+
+                def rename(src: str, dest: str) -> None:
+                    t.exec(f"import os\nos.rename({src!r}, {dest!r})")
+
+                skipped = _omip_land(first_removals, units, write, rename, remove, lambda path: not present(path), logs)
                 self._sync_remote_fs(t)
+            else:
+                skipped = None
             return {
                 "output": "\n".join(logs),
                 "packages": specs,
@@ -3959,27 +4084,39 @@ print(repr(_out))
                 "mpy": mpy,
                 "channel": str(channel),
                 "via": "serial" if drive is None else "circuitpy_msc",
+                "skipped": skipped,
                 "_drive": drive,
-                "_writes": writes,
-                "_removals": removals,
+                "_land": (first_removals, units),
             }
 
         result = self.with_raw(self._transfer(op))
         drive = result.pop("_drive")
-        writes = result.pop("_writes")
-        removals = result.pop("_removals")
+        first_removals, units = result.pop("_land")
         if drive is not None:
             # Written by the computer, once the board is back at its REPL.
-            try:
-                for dest, data in writes:
-                    host = map_circuitpy_remote_path(drive, dest)
-                    host.parent.mkdir(parents=True, exist_ok=True)
+            logs = [result["output"]] if result["output"] else []
+
+            def write(dest: str, data: bytes) -> None:
+                host = map_circuitpy_remote_path(drive, dest)
+                host.parent.mkdir(parents=True, exist_ok=True)
+                try:
                     host.write_bytes(data)
-                    _notify("transfer_progress", {"path": dest, "done": len(data), "total": len(data)})
-                for path in removals:
-                    map_circuitpy_remote_path(drive, path).unlink(missing_ok=True)
-            except OSError as e:
-                raise _circuitpy_write_error(e) from e
+                except OSError as e:
+                    if _omip_drive_full(e):
+                        raise
+                    raise _circuitpy_write_error(e) from e
+                _notify("transfer_progress", {"path": dest, "done": len(data), "total": len(data)})
+
+            def remove(path: str) -> None:
+                map_circuitpy_remote_path(drive, path).unlink(missing_ok=True)
+
+            def rename(src: str, dest: str) -> None:
+                os.replace(map_circuitpy_remote_path(drive, src), map_circuitpy_remote_path(drive, dest))
+
+            result["skipped"] = _omip_land(
+                first_removals, units, write, rename, remove, lambda path: not map_circuitpy_remote_path(drive, path).exists(), logs
+            )
+            result["output"] = "\n".join(logs)
         for spec in specs:
             _notify("mip_progress", {"package": spec, "target": resolved_target, "phase": "done"})
         return result

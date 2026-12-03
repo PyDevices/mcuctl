@@ -36,7 +36,10 @@ inside any other, and what the app needs goes in a `lib` folder: `--target
 same places `omip.install` on the board puts them.
 
 Everything is downloaded before the first file is written, so a package that
-can't be found leaves the board as it was. `--index` looks for the package on
+can't be found leaves the board as it was. A package that doesn't fit on the
+board's drive is skipped, with `Skipping backline: the drive is full`, and the
+packages after it still land; the last line lists what was left out, so you can
+free some space or install less and run it again. `--index` looks for the package on
 that index alone; what it needs from micropython-lib still comes from there.
 
 To let the board install for itself, put `omip.py` on it:
@@ -72,7 +75,9 @@ needs from micropython-lib is left out:
 
 The files go through the CIRCUITPY drive when the computer can write it, and
 over the serial REPL when the board's `boot.py` has taken the filesystem for
-itself (`storage.remount("/", False)`). mcuctl picks; it never edits `boot.py`.
+itself (`storage.remount("/", False)`) or when no computer sees its drive, as
+on a board cabled through a USB-to-serial chip. mcuctl picks; it never edits
+`boot.py`.
 
 CircuitPython runs `code.py` ahead of `main.py`, so an app's `main.py`
 installed to `/` would never start. When the `code.py` there is the untouched

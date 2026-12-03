@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import errno
 import hashlib
 import http.server
 import io
@@ -26,6 +27,7 @@ from unittest import mock
 
 from mcuctl import omip
 from mcuctl.cli import build_parser, cmd_omip
+from mpremote.transport import TransportExecError
 from test_helpers import _load_sidecar
 
 
@@ -58,6 +60,7 @@ class FolderBoard:
     """The parts of an mpremote transport an install uses, on a folder."""
 
     in_raw_repl = True
+    circuitpython_errors = False
 
     def __init__(self, root: Path, mpy=6):
         self.root = root
@@ -71,11 +74,26 @@ class FolderBoard:
         self.firmware: dict[str, str] = {}
         self.left_out: tuple[str, ...] = ()
         self.frozen_wins = True
+        # Whether a computer sees the drive over USB, which stops the board
+        # remounting it for itself.
+        self.usb_visible = True
+        # Whether a new folder is refused for a reason other than space.
+        self.denied = False
+        # The bytes the drive holds, or None for room enough.
+        self.space = None
 
     def _at(self, path: str) -> Path:
         return self.root / path.lstrip("/")
 
     def exec(self, code, **kwargs):
+        if "storage.remount('/', False)" in code and not self.usb_visible:
+            self.readonly = False
+            return b""
+        if code.startswith("import os\nos.rename("):
+            src, dest = ast.literal_eval(code[len("import os\nos.rename"):])
+            self.writes.append(f"mv {src} {dest}")
+            self._at(src).replace(self._at(dest))
+            return b""
         # The probe stores its answer in a global, so what a module prints on
         # import (upysh does) never shares a reply with it.
         prefix = "_mcuctl_found = _mcuctl_firmware"
@@ -94,10 +112,17 @@ class FolderBoard:
             return self.major
         if expr == "storage.getmount('/').readonly":
             return self.readonly
+        if "statvfs" in expr:
+            return 1 << 30 if self.space is None else max(self.space - self.used(), 0)
         return self.mpy
 
     def fs_exists(self, path):
-        return self._at(path).exists()
+        if self._at(path).exists():
+            return True
+        if self.circuitpython_errors:
+            # mpremote's fs_exists turns only an ENOENT it recognises into False.
+            raise TransportExecError(1, "Traceback (most recent call last):\r\nOSError: [Errno 2] No such file/directory\r\n")
+        return False
 
     def fs_readfile(self, path, chunk_size=256, progress_callback=None):
         return self._at(path).read_bytes()
@@ -106,16 +131,31 @@ class FolderBoard:
         self.writes.append("rm " + path)
         self._at(path).unlink()
 
+    def used(self):
+        return sum(p.stat().st_size for p in self.root.rglob("*") if p.is_file())
+
     def fs_mkdir(self, path):
+        if self.denied or (self.space is not None and self.used() >= self.space):
+            # A full FAT drive refuses a new folder this way, as does a protected one.
+            raise TransportExecError(1, "Traceback (most recent call last):\r\n  File \"<stdin>\", line 2, in <module>\r\nOSError: [Errno 13] Permission denied\r\n")
         self._at(path).mkdir()
 
     def fs_hashfile(self, path, algo):
         if not self._at(path).exists():
+            if self.circuitpython_errors:
+                # How mpremote passes on CircuitPython's missing file: not as FileNotFoundError.
+                raise TransportExecError(1, f"Traceback (most recent call last):\r\nOSError: [Errno 2] No such file/directory: {path}\r\n")
             raise FileNotFoundError(path)
         return hashlib.sha256(self._at(path).read_bytes()).digest()
 
     def fs_writefile(self, path, data, chunk_size=256, progress_callback=None):
         self.writes.append(path)
+        if self.space is not None:
+            used = sum(p.stat().st_size for p in self.root.rglob("*") if p.is_file())
+            if used + len(data) > self.space:
+                # As CircuitPython answers, once mpremote passes it on.
+                self._at(path).write_bytes(b"")
+                raise TransportExecError(1, "Traceback (most recent call last):\r\nOSError: [Errno 28] No space left on device\r\n")
         self._at(path).write_bytes(data)
 
 
@@ -410,6 +450,7 @@ class OmipItself(Base):
 
     def test_self_copies_over_serial_on_circuitpython_with_no_drive(self):
         self.session.interpreter = "circuitpython"
+        self.board.readonly = False
         self.session._circuitpy_msc_root = lambda: None
         self.session.omip_install([], omip_file=True)
         self.assertEqual(self.on_board(), {"/lib/omip.py": b"# omip\n"})
@@ -499,7 +540,10 @@ class CircuitPython(Base):
     def setUp(self):
         super().setUp()
         self.session.interpreter = "circuitpython"
-        # No drive unless a test gives one: the files go over serial.
+        # The board has its filesystem, so the files go over serial, unless a
+        # test hands it to the computer and gives a drive.
+        self.board.readonly = False
+        self.board.circuitpython_errors = True
         self.session._circuitpy_msc_root = lambda: None
         adafruit = self.ours_root / "adafruit"
         for channel in ("py", "10.x", "11.x"):
@@ -509,9 +553,11 @@ class CircuitPython(Base):
                 micropython=[["ourhelper", "latest"]],
             )
             add_package(self.ours_root, channel, "core", {"core.py": b"core"})
-            add_package(self.ours_root, channel, "twin-board", {"board_config.py": b"import machine"}, deps=[["core", "latest"]])
+            # A MicroPython config is compiled on the .mpy channels, as the index has it.
+            config = "board_config.py" if channel == "py" else "board_config.mpy"
+            add_package(self.ours_root, channel, "twin-board", {config: b"import machine"}, deps=[["core", "latest"]])
             add_package(self.ours_root, channel, "cp-twin-board", {"board_config.py": b"cp"}, deps=[["core", "latest"]])
-            add_package(self.ours_root, channel, "mp-only-board", {"board_config.py": b"import machine"})
+            add_package(self.ours_root, channel, "mp-only-board", {config: b"import machine"})
             add_package(self.ours_root / "untested", channel, "cp-mp-only-board", {"board_config.py": b"cp"})
         for major in ("10.x", "11.x"):
             add_package(adafruit, major, "asyncio", {"asyncio/__init__.mpy": f"bundle {major}".encode()}, deps=[["adafruit_ticks", "latest"]])
@@ -534,6 +580,15 @@ class CircuitPython(Base):
         self.assertIn("Skipping aioble: it's for MicroPython", result["output"])
         self.assertEqual(result["channel"], "11.x")
         self.assertEqual(sorted(self.records()), ["adafruit_ticks", "asyncio", "cpble"])
+
+    def test_a_micropython_need_many_share_is_skipped_once_in_the_output(self):
+        for channel in ("py", "10.x", "11.x"):
+            add_package(self.ours_root, channel, "cpble2", {"cpble2.py": b"two"}, upstream=[["aioble", "latest"]])
+            add_package(self.ours_root, channel, "both", {"both.py": b"both"}, deps=[["cpble", "latest"], ["cpble2", "latest"]])
+        result = self.session.omip_install(["both"])
+        self.assertEqual(result["output"].count("Skipping aioble: it's for MicroPython"), 1)
+        result = self.session.omip_install(["cpble", "cpble2"])
+        self.assertEqual(result["output"].count("Skipping aioble: it's for MicroPython"), 1)
 
     def test_the_bundle_follows_the_major_too(self):
         self.board.major = 10
@@ -568,7 +623,64 @@ class CircuitPython(Base):
         self.assertIn(f"mcuctl omip cp-mp-only-board --index {self.urls['ours']}/untested", str(ctx.exception))
         self.assertEqual(self.on_board(), {})
 
+    def add_sized(self):
+        for channel in ("py", "10.x", "11.x"):
+            add_package(self.ours_root, channel, "small", {"small.py": b"s" * 100})
+            add_package(self.ours_root, channel, "big", {"big/a.py": b"a" * 100, "big/kit.sf2": b"k" * 5000})
+            add_package(self.ours_root, channel, "after", {"after.py": b"f" * 100})
+            add_package(self.ours_root, channel, "suite", {"suite.py": b"x"}, deps=[["small", "latest"], ["big", "latest"], ["after", "latest"]])
+
+    def test_a_package_that_doesnt_fit_is_skipped_and_the_rest_land(self):
+        self.add_sized()
+        self.board.space = 2000
+        result = self.session.omip_install(["suite"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/after.py", "/lib/small.py", "/lib/suite.py"])
+        self.assertEqual(result["skipped"], ["big"])
+        self.assertIn("Skipping big: the drive is full", result["output"])
+        self.assertIn("Not installed, for want of space: big.", result["output"])
+        self.assertEqual(sorted(self.records()), ["after", "small", "suite"])
+
+    def test_a_full_drive_that_refuses_a_new_folder_skips_the_package(self):
+        self.add_sized()
+        self.board.space = 0
+        result = self.session.omip_install(["suite"])
+        self.assertEqual(sorted(result["skipped"]), ["after", "big", "small", "suite"])
+        self.assertEqual(self.on_board(), {})
+
+    def test_a_folder_refused_with_room_to_spare_stops_the_install(self):
+        self.add_sized()
+        self.board.denied = True
+        with self.assertRaisesRegex(Exception, "Permission denied"):
+            self.session.omip_install(["big"])
+
+    def test_a_file_that_doesnt_fit_leaves_the_one_it_was_replacing(self):
+        self.add_sized()
+        self.board.space = 2000
+        (self.board_root / "lib" / "big").mkdir(parents=True)
+        (self.board_root / "lib" / "big" / "kit.sf2").write_bytes(b"old kit")
+        result = self.session.omip_install(["big"])
+        self.assertEqual(result["skipped"], ["big"])
+        self.assertEqual(self.on_board(), {"/lib/big/kit.sf2": b"old kit"})
+
+    def test_a_package_that_doesnt_fit_the_drive_is_skipped_there_too(self):
+        self.add_sized()
+        self.board.readonly = True
+        real = Path.write_bytes
+
+        def write_bytes(path, data):
+            if path.name == "kit.sf2":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real(path, data)
+
+        with tempfile.TemporaryDirectory() as drive, mock.patch.object(Path, "write_bytes", write_bytes):
+            self.session._circuitpy_msc_root = lambda: Path(drive)
+            result = self.session.omip_install(["suite"])
+            landed = sorted(p.relative_to(drive).as_posix() for p in Path(drive).rglob("*.py"))
+        self.assertEqual(landed, ["lib/after.py", "lib/small.py", "lib/suite.py"])
+        self.assertEqual(result["skipped"], ["big"])
+
     def test_through_the_drive_while_the_board_has_it_read_only(self):
+        self.board.readonly = True
         with tempfile.TemporaryDirectory() as drive:
             self.session._circuitpy_msc_root = lambda: Path(drive)
             result = self.session.omip_install(["twin-board"])
@@ -580,13 +692,25 @@ class CircuitPython(Base):
         self.assertIn("Exists: /lib/board_config.py", again["output"])
 
     def test_over_serial_when_the_board_took_its_drive(self):
-        self.board.readonly = False
         with tempfile.TemporaryDirectory() as drive:
             self.session._circuitpy_msc_root = lambda: Path(drive)
             result = self.session.omip_install(["twin-board"])
             self.assertEqual(list(Path(drive).iterdir()), [])
         self.assertEqual(result["via"], "serial")
         self.assertEqual(self.on_board(), {"/lib/board_config.py": b"cp", "/lib/core.py": b"core"})
+
+    def test_a_drive_left_to_the_computer_but_not_mounted_stops_before_a_download(self):
+        self.board.readonly = True
+        with mock.patch.object(omip, "fetch", side_effect=AssertionError("fetched")), self.assertRaisesRegex(RuntimeError, "isn't mounted here"):
+            self.session.omip_install(["twin-board"])
+        self.assertEqual(self.on_board(), {})
+
+    def test_a_board_no_computer_sees_takes_its_filesystem_back_for_serial(self):
+        self.board.readonly = True
+        self.board.usb_visible = False
+        result = self.session.omip_install(["twin-board"])
+        self.assertEqual(result["via"], "serial")
+        self.assertEqual(self.on_board()["/lib/board_config.py"], b"cp")
 
     def test_main_py_at_the_root_takes_the_place_of_the_default_code_py(self):
         for default in (b'print("Hello World!")\n', b""):
