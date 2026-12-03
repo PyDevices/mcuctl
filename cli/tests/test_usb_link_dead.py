@@ -11,7 +11,6 @@ import unittest
 from mcuctl import sidecar
 
 
-
 class FakeSerial:
     def __init__(self, takes: bool, queued: int = 0) -> None:
         self.takes = takes
