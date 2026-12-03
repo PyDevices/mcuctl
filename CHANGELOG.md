@@ -1,3 +1,7 @@
+## v0.2.3.dev3 (2026-12-03)
+
+- Firmware: OmniPython's releases in the desktop app, the browser page and VS Code (#299)
+
 ## v0.2.3.dev2 (2026-12-03)
 
 - run --follow and installs: say when a board's own USB port stopped answering (#297)
