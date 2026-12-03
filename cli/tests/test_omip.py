@@ -426,6 +426,38 @@ class AppPackage(Base):
         )
 
 
+class UrlFiles(Base):
+    """A file a package fetches by URL is left alone when the package gives its sha256 and the board's copy matches."""
+
+    KIT = b"RIFF" + bytes(range(256)) * 8
+
+    def setUp(self):
+        super().setUp()
+        (self.web_root / "kit.sf2").write_bytes(self.KIT)
+        (self.web_root / "loose.sf2").write_bytes(self.KIT)
+        add_package(
+            self.ours_root, "6", "kit", {"kit.mpy": b"kit"},
+            urls=[["kit.sf2", self.urls["web"] + "/kit.sf2"], ["loose.sf2", self.urls["web"] + "/loose.sf2"]],
+            url_hashes=[["kit.sf2", hashlib.sha256(self.KIT).hexdigest()]],
+        )
+
+    def test_a_second_install_leaves_a_matching_file_alone(self):
+        self.session.omip_install(["kit"])
+        self.board.writes.clear()
+        result = self.session.omip_install(["kit"])
+        self.assertIn("Exists: /lib/kit.sf2", result["output"])
+        self.assertFalse([w for w in self.board.writes if "kit.sf2" in w])
+        # Without a sha256, as in a package from before, it's copied each time.
+        self.assertIn("mv /lib/loose.sf2.part /lib/loose.sf2", self.board.writes)
+
+    def test_a_copy_that_differs_is_replaced(self):
+        self.session.omip_install(["kit"])
+        (self.board_root / "lib" / "kit.sf2").write_bytes(b"RIFF damaged")
+        result = self.session.omip_install(["kit"])
+        self.assertIn("Copying: /lib/kit.sf2", result["output"])
+        self.assertEqual(self.on_board()["/lib/kit.sf2"], self.KIT)
+
+
 class OmipItself(Base):
     def test_self_copies_the_file_as_source_on_micropython(self):
         self.session.omip_install([], omip_file=True)

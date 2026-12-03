@@ -90,7 +90,7 @@ class Package:
 class PlannedFile:
     path: str  # relative to the folder of its root
     url: str
-    short_hash: Optional[str] = None  # set when the file comes from an index
+    short_hash: Optional[str] = None  # set when the file comes from an index, or its package gives the sha256
     root: Root = field(default_factory=Root)
     package: Optional[Package] = None
 
@@ -457,10 +457,12 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
             urls = [u for u in urls if not in_modules(u[0], drop)]
     for path, short_hash in hashes:
         plan.files.append(PlannedFile(path, f"{source}/file/{short_hash[:2]}/{short_hash}", short_hash, owner, package))
+    # A URL file whose sha256 the package gives is left alone when the copy there matches.
+    known = dict(body.get("url_hashes", ()))
     for path, url in urls:
         if base and not _is_url(url):
             url = f"{base}/{url[2:] if url.startswith('./') else url}"
-        plan.files.append(PlannedFile(path, _rewrite_url(url, version), root=owner, package=package))
+        plan.files.append(PlannedFile(path, _rewrite_url(url, version), known.get(path), owner, package))
     for dep, dep_version in body.get("deps", ()):
         walk(plan, dep, dep_version, indexes, None if folder else owner)
     for dep, dep_version in body.get("upstream", ()):
