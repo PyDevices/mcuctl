@@ -615,60 +615,80 @@
   }
 
   /**
-   * ⋯ menu groups (mirrors Command Palette). Most-used session/control first;
-   * specialized mpremote tools last.
+   * ⋯ menu groups, the most used first, with a separator between groups. The
+   * titles are the Command Palette's, without its "MCU Control:" prefix. The
+   * browser page and the desktop app show the same menu, less the commands
+   * their host leaves out of state.commands.
    */
   const MCUCTL_COMMAND_GROUPS = [
     {
-      // Session + board control (also on the toolbar)
+      // Connection and the REPL
       items: [
-        { command: "mcuctl.connect", title: "Connect to Board" },
+        { command: "mcuctl.connect", title: "Connect to Board (USB or Wi-Fi)" },
         { command: "mcuctl.disconnect", title: "Disconnect", needsConnected: true },
         { command: "mcuctl.resume", title: "Resume Last Device" },
         { command: "mcuctl.refreshPorts", title: "Refresh Serial Ports" },
-        { command: "mcuctl.interrupt", title: "Interrupt (Ctrl+C)", needsConnected: true },
-        { command: "mcuctl.softReset", title: "Soft Reset", needsConnected: true },
-        { command: "mcuctl.softReboot", title: "Soft Reboot (runs main.py / code.py)", needsConnected: true },
-        { command: "mcuctl.hardReset", title: "Hard Reset", needsConnected: true },
-        { command: "mcuctl.usbRestart", title: "Restart a Board's USB (Windows)…" },
         { command: "mcuctl.openRepl", title: "Open REPL" },
-        { command: "mcuctl.runFile", title: "Run Editor Buffer", needsConnected: true },
+        { command: "mcuctl.openFtp", title: "Open File Transfer in Panel" },
+        { command: "mcuctl.openFtpEditor", title: "Open File Transfer in Editor" },
       ],
     },
     {
-      // Views / tooling
+      // Run code and edit files
       items: [
-        { command: "mcuctl.openFtp", title: "Open File Transfer in Panel" },
-        { command: "mcuctl.openFtpEditor", title: "Open File Transfer in Editor" },
-        { command: "mcuctl.openFirmware", title: "Build & Flash Firmware…" },
-        { command: "mcuctl.enableWifiAccess", title: "Enable Wi-Fi Access (boot.py)…", needsConnected: true },
-        { command: "mcuctl.disableWifiAccess", title: "Disable Wi-Fi Access (boot.py)…", needsConnected: true },
+        { command: "mcuctl.runFile", title: "Run Editor Buffer", needsConnected: true },
+        { command: "mcuctl.eval", title: "Eval Expression", needsConnected: true },
+        { command: "mcuctl.exec", title: "Exec Code", needsConnected: true },
         { command: "mcuctl.editRemote", title: "Edit Board File", needsConnected: true },
       ],
     },
     {
-      // mpremote-oriented tools
+      // Packages
       items: [
-        { command: "mcuctl.eval", title: "Eval Expression", needsConnected: true },
-        { command: "mcuctl.exec", title: "Exec Code", needsConnected: true },
-        { command: "mcuctl.bootloader", title: "Enter Bootloader", needsConnected: true },
-        { command: "mcuctl.rtcGet", title: "Get RTC", needsConnected: true },
-        { command: "mcuctl.rtcSet", title: "Set RTC from Host", needsConnected: true },
         { command: "mcuctl.installPackage", title: "Install Package", needsConnected: true },
         { command: "mcuctl.searchPackages", title: "Search Packages…", needsConnected: true },
+      ],
+    },
+    {
+      // Board control
+      items: [
+        { command: "mcuctl.interrupt", title: "Interrupt (Ctrl+C)", needsConnected: true },
+        { command: "mcuctl.softReset", title: "Soft Reset (skip main.py)", needsConnected: true },
+        { command: "mcuctl.softReboot", title: "Soft Reboot (run main.py / code.py)", needsConnected: true },
+        { command: "mcuctl.hardReset", title: "Hard Reset", needsConnected: true },
+        { command: "mcuctl.bootloader", title: "Enter Bootloader", needsConnected: true },
+        { command: "mcuctl.usbRestart", title: "Restart a Board's USB (Windows)…" },
+        { command: "mcuctl.rtcGet", title: "Get RTC", needsConnected: true },
+        { command: "mcuctl.rtcSet", title: "Set RTC from Host", needsConnected: true },
+      ],
+    },
+    {
+      // Firmware
+      items: [
+        { command: "mcuctl.openFirmware", title: "Build & Flash Firmware…" },
+        { command: "mcuctl.partitionTable", title: "Partition Table", needsConnected: true, interpreter: "micropython" },
+      ],
+    },
+    {
+      // Wi-Fi (WebREPL and Web Workflow)
+      items: [
+        { command: "mcuctl.enableWifiAccess", title: "Enable Wi-Fi Access…", needsConnected: true },
+        { command: "mcuctl.disableWifiAccess", title: "Disable Wi-Fi Access…", needsConnected: true },
+        { command: "mcuctl.wifiStatus", title: "Wi-Fi Status", needsConnected: true, interpreter: "micropython" },
+        { command: "mcuctl.forgetWifiBoard", title: "Forget a Wi-Fi Board…" },
+      ],
+    },
+    {
+      // Storage and diagnostics
+      items: [
         { command: "mcuctl.df", title: "Disk Free (df)", needsConnected: true },
         { command: "mcuctl.mount", title: "Mount Local Folder (/remote)", needsConnected: true, interpreter: "micropython" },
         { command: "mcuctl.umount", title: "Unmount /remote", needsConnected: true, interpreter: "micropython" },
         { command: "mcuctl.romfsQuery", title: "ROMFS Query", needsConnected: true, interpreter: "micropython" },
-        { command: "mcuctl.partitionTable", title: "Partition Table", needsConnected: true, interpreter: "micropython" },
-        { command: "mcuctl.wifiStatus", title: "Wi-Fi Status", needsConnected: true, interpreter: "micropython" },
         { command: "mcuctl.hashRemote", title: "Hash Board File", needsConnected: true },
         { command: "mcuctl.clean", title: "Clean Up Board Debris…", needsConnected: true },
+        { command: "mcuctl.agentStatus", title: "Agent Status (RPC / logs)" },
       ],
-    },
-    {
-      // Diagnostics (last)
-      items: [{ command: "mcuctl.agentStatus", title: "Agent Status (RPC / logs)" }],
     },
   ];
 
