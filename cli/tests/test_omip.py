@@ -77,6 +77,8 @@ class FolderBoard:
         # Whether a computer sees the drive over USB, which stops the board
         # remounting it for itself.
         self.usb_visible = True
+        # Whether a new folder is refused for a reason other than space.
+        self.denied = False
         # The bytes the drive holds, or None for room enough.
         self.space = None
 
@@ -110,6 +112,8 @@ class FolderBoard:
             return self.major
         if expr == "storage.getmount('/').readonly":
             return self.readonly
+        if "statvfs" in expr:
+            return 1 << 30 if self.space is None else max(self.space - self.used(), 0)
         return self.mpy
 
     def fs_exists(self, path):
@@ -127,7 +131,13 @@ class FolderBoard:
         self.writes.append("rm " + path)
         self._at(path).unlink()
 
+    def used(self):
+        return sum(p.stat().st_size for p in self.root.rglob("*") if p.is_file())
+
     def fs_mkdir(self, path):
+        if self.denied or (self.space is not None and self.used() >= self.space):
+            # A full FAT drive refuses a new folder this way, as does a protected one.
+            raise TransportExecError(1, "Traceback (most recent call last):\r\n  File \"<stdin>\", line 2, in <module>\r\nOSError: [Errno 13] Permission denied\r\n")
         self._at(path).mkdir()
 
     def fs_hashfile(self, path, algo):
@@ -629,6 +639,19 @@ class CircuitPython(Base):
         self.assertIn("Skipping big: the drive is full", result["output"])
         self.assertIn("Not installed, for want of space: big.", result["output"])
         self.assertEqual(sorted(self.records()), ["after", "small", "suite"])
+
+    def test_a_full_drive_that_refuses_a_new_folder_skips_the_package(self):
+        self.add_sized()
+        self.board.space = 0
+        result = self.session.omip_install(["suite"])
+        self.assertEqual(sorted(result["skipped"]), ["after", "big", "small", "suite"])
+        self.assertEqual(self.on_board(), {})
+
+    def test_a_folder_refused_with_room_to_spare_stops_the_install(self):
+        self.add_sized()
+        self.board.denied = True
+        with self.assertRaisesRegex(Exception, "Permission denied"):
+            self.session.omip_install(["big"])
 
     def test_a_file_that_doesnt_fit_leaves_the_one_it_was_replacing(self):
         self.add_sized()

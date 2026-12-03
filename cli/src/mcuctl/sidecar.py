@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -153,6 +154,10 @@ def data_has_enter_repl_prompt(data: bytes) -> bool:
     if not data:
         return False
     return any(m in data for m in _CP_ENTER_REPL_MARKERS)
+
+
+# The bytes free on the board's drive, as an expression for its REPL.
+_OMIP_FREE = "(lambda s: s[0] * s[3])(__import__('os').statvfs('/'))"
 
 
 def _omip_drive_full(exc: BaseException) -> bool:
@@ -4048,8 +4053,15 @@ print(repr(_out))
                 self._ensure_cp_writable(t)
 
                 def write(dest: str, data: bytes) -> None:
-                    make_folders(dest)
-                    t.fs_writefile(dest, data, progress_callback=_progress_notifier(dest))
+                    try:
+                        make_folders(dest)
+                        t.fs_writefile(dest, data, progress_callback=_progress_notifier(dest))
+                    except TransportExecError as e:
+                        # A full FAT drive refuses a new folder or file as
+                        # "[Errno 13] Permission denied", not as full.
+                        if "[Errno 13]" in e.error_output and int(t.eval(_OMIP_FREE)) < len(data) + 4096:
+                            raise OSError(errno.ENOSPC, f"No space left on device for {dest}") from e
+                        raise
 
                 def remove(path: str) -> None:
                     try:
