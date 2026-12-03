@@ -405,6 +405,7 @@ class OmnipythonBuilds(FirmwareSource):
         chip = str(build.get("chip") or "")
         port = next((p for p in ("esp32", "rp2", "stm32") if chip.startswith(p)), chip)
         label = str(build.get("label") or ident)
+        interpreter = str(build.get("interpreter") or ("circuitpython" if ident.startswith("cp-") else "micropython"))
         return {
             "source": self.name,
             "board": ident,
@@ -417,6 +418,12 @@ class OmnipythonBuilds(FirmwareSource):
             "variants": {},
             "flash_offset": normalize_flash_offset(build.get("flash_offset") or "0x0") if port == "esp32" else "",
             "features": [],
+            "interpreter": interpreter,
+            # What the firmware calls itself once it runs: MicroPython's
+            # ``sys.implementation._build`` is ``BOARD[-VARIANT]``, CircuitPython's
+            # ``board.board_id`` is the board.
+            "build_board": str(build.get("board") or ""),
+            "build_variant": str(build.get("variant") or ""),
         }
 
     def firmware(
@@ -431,6 +438,7 @@ class OmnipythonBuilds(FirmwareSource):
             tag = str(rel.get("tag_name") or manifest.get("tag") or "")
             by_name = {a.get("name"): a for a in rel.get("assets") or []}
             channel = "preview" if manifest.get("preview") or rel.get("prerelease") else "release"
+            release_name = str(rel.get("name") or tag)
             date = re.sub(r"\D", "", str(manifest.get("built") or ""))[:12]
             for f in build.get("files") or []:
                 role, name = f.get("role"), str(f.get("name") or "")
@@ -464,6 +472,7 @@ class OmnipythonBuilds(FirmwareSource):
                         "channel": channel,
                         "offset": offset,
                         "sha256": str(f.get("sha256") or ""),
+                        "release": release_name,
                     }
                 )
         return out
@@ -577,8 +586,14 @@ def load_catalog(
     return merged
 
 
+INTERPRETER_NAMES = {"micropython": "MicroPython", "circuitpython": "CircuitPython"}
+
+
 def board_label(b: dict[str, Any]) -> str:
     named = f"{b.get('vendor', '')} {b.get('model', '')}".strip()
+    interp = INTERPRETER_NAMES.get(b.get("interpreter") or "", "")
+    if named and interp:
+        named = f"{named}, {interp}"
     return f"{named} ({b['board']})" if named else b["board"]
 
 
@@ -586,10 +601,13 @@ def catalog_tree(
     catalog: Optional[list[dict[str, Any]]] = None, **load_kw: Any
 ) -> dict[str, Any]:
     """The catalog grouped by port, each with the flasher its boards use."""
+    interpreter = load_kw.pop("interpreter", "") or ""
     if catalog is None:
         catalog = load_catalog(**load_kw)
     ports: dict[str, dict[str, Any]] = {}
     for b in catalog:
+        if interpreter and b.get("interpreter", "micropython") != interpreter:
+            continue
         bucket = ports.setdefault(
             b["port"],
             {
@@ -612,11 +630,24 @@ def catalog_tree(
                 "catalogSource": b["source"],
                 "popular": False,
                 "variants": sorted(b["variants"]),
+                "interpreter": b.get("interpreter", ""),
+                "names": board_names(b),
+                "runs": _runs(b),
             }
         )
     ordered = [ports[p] for p in PORT_ORDER if p in ports]
     used = sources_for(load_kw.get("source", "")) or configured_sources()
     return {"ports": ordered, "sources": [s.name for s in used]}
+
+
+def _runs(b: dict[str, Any]) -> str:
+    """What an OmniPython build calls itself once it runs ("" for other sources):
+    MicroPython's ``sys.implementation._build``, CircuitPython's ``board.board_id``
+    (or the start of it, for a build named ``<board_id>_single_app``)."""
+    board = str(b.get("build_board") or "")
+    if not board or b.get("interpreter") == "circuitpython":
+        return board
+    return f"{board}-{b['build_variant']}" if b.get("build_variant") else board
 
 
 def find_variant(
@@ -633,6 +664,93 @@ def find_variant(
 
 
 find_board = find_variant
+
+
+def _norm(text: str) -> str:
+    """A name compared without case, spaces or punctuation: ``T-HMI`` is ``thmi``."""
+    return re.sub(r"[^0-9a-z]+", "", (text or "").lower())
+
+
+def board_names(entry: dict[str, Any]) -> list[str]:
+    """The human names a catalog board answers to: its title, and each board a
+    build's label lists (``ESP32-S3 with octal PSRAM (Qualia ESP32-S3, T-HMI)``
+    names ``Qualia ESP32-S3`` and ``T-HMI``; ``A and B`` names both)."""
+    title = str(entry.get("title") or "")
+    names = [title] if title else []
+    m = re.match(r"^(.*?)\s*\((.*)\)\s*$", title)
+    head, inner = (m.group(1), m.group(2)) if m else (title, "")
+    for part in [*re.split(r"\s+and\s+", head), *re.split(r",\s*", inner)]:
+        part = part.strip()
+        if part and part not in names:
+            names.append(part)
+    return names
+
+
+def resolve_board(
+    board: str,
+    catalog: list[dict[str, Any]],
+    *,
+    interpreter: str = "",
+) -> Optional[dict[str, Any]]:
+    """The catalog entry ``board`` names: a build id first, then a board's name.
+
+    A name matches a board whose title, or one of the boards its title lists,
+    is that name (``T-HMI``, ``ESP32-S3-Touch-LCD-7``), or failing that, a
+    title that contains it. ``interpreter`` (``micropython``,
+    ``circuitpython``) narrows the choice. A name that fits more than one build
+    is an error listing them, never a guess; one that fits none returns None.
+    """
+    pool = [b for b in catalog if not interpreter or b.get("interpreter", "micropython") == interpreter]
+    exact = find_variant(board, catalog=pool)
+    if exact:
+        return exact
+    want = _norm(board)
+    if not want:
+        return None
+    named = [b for b in pool if any(_norm(n) == want for n in board_names(b))]
+    if not named:
+        named = [b for b in pool if want in _norm(str(b.get("title") or ""))]
+    if len(named) == 1:
+        return named[0]
+    if not named:
+        return None
+    shown = [board_label(b) for b in named[:20]]
+    more = f", and {len(named) - 20} more" if len(named) > 20 else ""
+    hint = "" if interpreter else " or add --interpreter"
+    raise RuntimeError(
+        f"{board!r} names {len(named)} boards: {'; '.join(shown)}{more}. "
+        f"Give the build id, the name in parentheses,{hint} to choose one"
+    )
+
+
+def match_running(
+    catalog: list[dict[str, Any]], *, build: str = "", board_id: str = "", interpreter: str = ""
+) -> list[dict[str, Any]]:
+    """The catalog builds that fit the firmware a board runs now, best first.
+
+    ``build`` is MicroPython's ``sys.implementation._build`` (``ESP32_GENERIC_S3-LCD_7``),
+    ``board_id`` CircuitPython's ``board.board_id``. A build for the same board
+    under the other interpreter (same title) follows the ones that match.
+    """
+    found: list[dict[str, Any]] = []
+    b_up = (build or "").upper()
+    cp_id = (board_id or "").lower()
+    for b in catalog:
+        bb = str(b.get("build_board") or "")
+        if not bb:
+            continue
+        if b.get("interpreter") == "circuitpython":
+            if cp_id and (bb.lower() == cp_id or bb.lower().startswith(cp_id + "_")):
+                found.append(b)
+        elif b_up:
+            want = bb.upper() + (f"-{b['build_variant'].upper()}" if b.get("build_variant") else "")
+            if want == b_up:
+                found.append(b)
+    titles = {b["title"] for b in found}
+    twins = [b for b in catalog if b not in found and b["title"] in titles]
+    if interpreter:
+        found.sort(key=lambda b: b.get("interpreter") != interpreter)
+    return found + twins
 
 
 def _not_in_catalog(board: str, source: str, catalog: Optional[list[dict[str, Any]]]) -> RuntimeError:
@@ -689,6 +807,7 @@ def downloads_by_variant(
                 "offset": f["offset"],
                 "role": f.get("role", ""),
                 "sha256": f.get("sha256", ""),
+                "release": f.get("release", ""),
             }
         )
     return out
@@ -761,11 +880,15 @@ def list_board(
     include_preview_probe: bool = False,
     force: bool = False,
     source: str = "",
+    interpreter: str = "",
 ) -> dict[str, Any]:
-    """A board's variants and the downloads for one of them."""
+    """A board's variants and the downloads for one of them.
+
+    ``board`` is a build id or a board's name (``resolve_board``).
+    """
     if catalog is None:
         catalog = load_catalog(fetch=fetch, force=force, source=source)
-    entry = find_variant(board, catalog=catalog)
+    entry = resolve_board(board, catalog, interpreter=interpreter)
     if not entry:
         raise _not_in_catalog(board, source, catalog)
     by_var = downloads_by_variant(entry, fetch=fetch, force=force)
@@ -779,6 +902,8 @@ def list_board(
         "catalogSource": entry["source"],
         "vendor": entry["vendor"],
         "model": entry["model"],
+        "title": entry["title"],
+        "interpreter": entry.get("interpreter", ""),
         "family": entry["family"],
         "port": entry["port"],
         "flasher": FLASHERS.get(entry["port"], ""),
@@ -928,15 +1053,17 @@ def download_board(
     on_url: Optional[Callable[[str], None]] = None,
     force: bool = False,
     source: str = "",
+    interpreter: str = "",
 ) -> dict[str, Any]:
     """Choose, download and describe one board's firmware (the CLI's result).
 
-    A file whose source publishes a sha256 is checked against it, and a
-    mismatch is an error.
+    ``board`` is a build id or a board's name (``resolve_board``). A file
+    whose source publishes a sha256 is checked against it, and a mismatch is
+    an error.
     """
     if catalog is None:
         catalog = load_catalog(fetch=fetch, force=force, source=source)
-    entry = find_variant(board, catalog=catalog)
+    entry = resolve_board(board, catalog, interpreter=interpreter)
     if not entry:
         raise _not_in_catalog(board, source, catalog)
     by_variant = downloads_by_variant(entry, fetch=fetch, force=force)
@@ -983,6 +1110,10 @@ def download_board(
         "info_url": entry["info_url"],
         "vendor": entry["vendor"],
         "model": entry["model"],
+        "title": entry["title"],
+        "interpreter": entry.get("interpreter", ""),
+        "channel": chosen["channel"],
+        "release": chosen.get("release", ""),
     }
     if chosen.get("offset"):
         out["flashOffset"] = chosen["offset"]
@@ -1063,4 +1194,8 @@ def download_parts(
         "flashOffset": app["offset"],
         "sha256": app["sha256"],
         "parts": done,
+        "title": entry["title"],
+        "interpreter": entry.get("interpreter", ""),
+        "channel": chosen["channel"],
+        "release": chosen.get("release", ""),
     }

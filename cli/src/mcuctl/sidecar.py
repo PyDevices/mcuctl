@@ -32,7 +32,19 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import ble, boards, config, emu, mdns, package_search, rawpaste, ssdp, webrepl, wifiboard
+from . import (
+    ble,
+    boards,
+    config,
+    debris,
+    emu,
+    mdns,
+    package_search,
+    rawpaste,
+    ssdp,
+    webrepl,
+    wifiboard,
+)
 from .parentwatch import exit_with_parent
 
 
@@ -4918,6 +4930,35 @@ print(repr(rows))
 
         return self.with_raw(op)
 
+    def partition_table(self) -> dict[str, Any]:
+        """The running board's flash partitions (MicroPython on an ESP32), read
+        through the REPL, so the port stays open: what `mcuctl firmware ptable`
+        prints from an image, from the board itself."""
+        self._require_micropython("partition_table")
+        code = r"""
+try:
+ import esp32
+ _P=esp32.Partition
+ _r=[_p.info() for _t in (_P.TYPE_APP, _P.TYPE_DATA) for _p in _P.find(_t)]
+ _r.sort(key=lambda i: i[2])
+ print(repr([{'type':i[0],'subtype':i[1],'offset':i[2],'size':i[3],'label':i[4],'encrypted':i[5]} for i in _r]))
+except ImportError:
+ print('None')
+"""
+
+        def op(t):
+            out = t.exec(code)
+            text = out.decode("utf-8", "replace") if isinstance(out, bytes) else str(out)
+            line = text.strip().splitlines()[-1] if text.strip() else "None"
+            import ast
+
+            rows = ast.literal_eval(line)
+            if rows is None:
+                raise RuntimeError("this board has no esp32 module: partition tables are an ESP32's")
+            return {"partitions": rows}
+
+        return self.with_raw(op)
+
     def mount(self, path: str, unsafe_links: bool = False) -> dict[str, Any]:
         self._require_micropython("mount")
         if self.is_ble:
@@ -5809,6 +5850,14 @@ METHODS = {
     "fs_rename": lambda p: SESSION.fs_rename(p["src"], p["dest"]),
     "fs_hash": lambda p: SESSION.fs_hash(p["path"], p.get("algo", "sha256")),
     "fs_tree": lambda p: SESSION.fs_tree(p.get("path", "/")),
+    # What `mcuctl clean` removes: a dry run lists it, a second call removes it.
+    "fs_clean": lambda p: debris.clean(
+        SESSION.fs_tree,
+        lambda path, is_dir: SESSION.fs_rm_rf(path) if is_dir else SESSION.fs_rm(path),
+        p.get("path", "/"),
+        p.get("patterns"),
+        bool(p.get("dry_run", True)),
+    ),
     "fs_cp": lambda p: SESSION.fs_cp(
         p["src"], p["dest"], bool(p.get("verify", False)), bool(p.get("mpy", False))
     ),
@@ -5857,6 +5906,7 @@ METHODS = {
         prefer_web=bool(p.get("prefer_web", True)),
     ),
     "df": lambda _p: SESSION.df(),
+    "partition_table": lambda _p: SESSION.partition_table(),
     "mount": lambda p: SESSION.mount(p["path"], bool(p.get("unsafe_links", False))),
     "umount": lambda _p: SESSION.umount(),
     "romfs_query": lambda _p: SESSION.romfs_query(),

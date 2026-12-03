@@ -80,6 +80,36 @@ export class FirmwareEngine {
     return argv;
   }
 
+  /**
+   * One `mcuctl <args>` CLI command that prints JSON (usb-restart), run with
+   * the vendored package. Resolves with its JSON even when it exits 1, since
+   * the JSON says why.
+   */
+  async cli<T = Record<string, unknown>>(args: string[]): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const python = this.buildPython();
+      const launcher = path.join(this.extensionPath, "python", "mcuctl_launch.py");
+      const proc = spawn(python, [launcher, "cli", ...args], {
+        env: withWslenvForwarded(python, { ...process.env, PYTHONUNBUFFERED: "1" }),
+        windowsHide: true,
+      });
+      let out = "";
+      let err = "";
+      proc.stdout.setEncoding("utf8");
+      proc.stderr.setEncoding("utf8");
+      proc.stdout.on("data", (d: string) => (out += d));
+      proc.stderr.on("data", (d: string) => (err += d));
+      proc.on("error", reject);
+      proc.on("close", (code) => {
+        try {
+          resolve(JSON.parse(out) as T);
+        } catch {
+          reject(new Error(err.trim() || out.trim() || `mcuctl exited ${code}`));
+        }
+      });
+    });
+  }
+
   /** Single-shot JSON command (discover/tree/cmods/artifact/partitions/...). */
   async run<T = Record<string, unknown>>(
     cmd: string,

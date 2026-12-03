@@ -37,6 +37,7 @@ guides/troubleshooting
 :caption: Reference
 
 reference/cli
+reference/interfaces
 reference/settings
 reference/firmware-build-options
 ```

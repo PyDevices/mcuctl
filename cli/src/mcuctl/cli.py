@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import fnmatch
 import json
 import os
 import queue
@@ -1784,29 +1783,8 @@ def cmd_df(ns: argparse.Namespace) -> None:
             client.close()
 
 
-# Debris left behind by agent iteration: scratch probe scripts, probe#capture
-# targets, editor backups. Not everything an agent might ever write — a
-# starting point tuned to what actually accumulates (mcuctl#17).
-DEFAULT_CLEAN_PATTERNS: tuple[str, ...] = (
-    "probe_*.py",
-    "*.probe.py",
-    "result.txt",
-    "*.bak",
-    "__pycache__",
-    "*.pyc",
-)
-
-
-def _find_debris(node: dict, patterns: list[str], out: list[dict]) -> None:
-    """Walk an fs_tree() node, collecting matches. Does not descend into a
-    matched directory — fs_rm_rf removes its whole subtree, so there is
-    nothing further to find (or double-report) underneath it."""
-    for child in node.get("children") or []:
-        if any(fnmatch.fnmatch(child["name"], p) for p in patterns):
-            out.append(child)
-            continue
-        if child.get("isDir"):
-            _find_debris(child, patterns, out)
+from .debris import DEFAULT_CLEAN_PATTERNS  # noqa: E402  (kept importable from here)
+from .debris import find_debris as _find_debris  # noqa: E402
 
 
 def cmd_clean(ns: argparse.Namespace) -> None:
@@ -2570,6 +2548,8 @@ def cmd_firmware(ns: argparse.Namespace) -> None:
         if getattr(ns, "force", False):
             extra.append("--force")
         extra += ["--source", getattr(ns, "source", "micropython")]
+        if getattr(ns, "interpreter", ""):
+            extra += ["--interpreter", ns.interpreter]
         out(_engine_json("download-tree", extra))
         return
     if sub == "download-list":
@@ -2581,6 +2561,8 @@ def cmd_firmware(ns: argparse.Namespace) -> None:
         if getattr(ns, "force", False):
             extra.append("--force")
         extra += ["--source", getattr(ns, "source", "micropython")]
+        if getattr(ns, "interpreter", ""):
+            extra += ["--interpreter", ns.interpreter]
         out(_engine_json("download-list", extra))
         return
     if sub == "download":
@@ -2596,6 +2578,8 @@ def cmd_firmware(ns: argparse.Namespace) -> None:
         if getattr(ns, "force", False):
             extra.append("--force")
         extra += ["--source", getattr(ns, "source", "micropython")]
+        if getattr(ns, "interpreter", ""):
+            extra += ["--interpreter", ns.interpreter]
         res = _engine_stream("download", extra)
         out(res)
         if not res.get("ok"):
@@ -3327,7 +3311,15 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("micropython", "omnipython"),
         default="micropython",
         help="micropython: micropython.org's catalog. omnipython: OmniPython's own releases on "
-             "GitHub (omnipython-builds), where --board is a build id such as mp-s3-octal",
+             "GitHub (omnipython-builds). --board takes a build id (mp-s3-octal) or a board's "
+             "name (\"T-HMI\", \"ESP32-S3-Touch-LCD-7\"); a name that fits several builds is an "
+             "error that lists them",
+    )
+    fwdt.add_argument(
+        "--interpreter",
+        choices=("micropython", "circuitpython"),
+        default="",
+        help="only the builds for this interpreter (OmniPython builds both)",
     )
 
     fwdt.set_defaults(func=cmd_firmware)
@@ -3346,7 +3338,15 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("micropython", "omnipython"),
         default="micropython",
         help="micropython: micropython.org's catalog. omnipython: OmniPython's own releases on "
-             "GitHub (omnipython-builds), where --board is a build id such as mp-s3-octal",
+             "GitHub (omnipython-builds). --board takes a build id (mp-s3-octal) or a board's "
+             "name (\"T-HMI\", \"ESP32-S3-Touch-LCD-7\"); a name that fits several builds is an "
+             "error that lists them",
+    )
+    fwdlist.add_argument(
+        "--interpreter",
+        choices=("micropython", "circuitpython"),
+        default="",
+        help="only the builds for this interpreter (OmniPython builds both)",
     )
 
     fwdlist.set_defaults(func=cmd_firmware)
@@ -3372,7 +3372,15 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("micropython", "omnipython"),
         default="micropython",
         help="micropython: micropython.org's catalog. omnipython: OmniPython's own releases on "
-             "GitHub (omnipython-builds), where --board is a build id such as mp-s3-octal",
+             "GitHub (omnipython-builds). --board takes a build id (mp-s3-octal) or a board's "
+             "name (\"T-HMI\", \"ESP32-S3-Touch-LCD-7\"); a name that fits several builds is an "
+             "error that lists them",
+    )
+    fwdd.add_argument(
+        "--interpreter",
+        choices=("micropython", "circuitpython"),
+        default="",
+        help="only the builds for this interpreter (OmniPython builds both)",
     )
     fwdd.set_defaults(func=cmd_firmware)
 

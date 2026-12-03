@@ -31,6 +31,7 @@ terminal.
 ## Reference
 
 - [Command line](reference/cli.md)
+- [What each interface can do](reference/interfaces.md)
 - [Settings, environment and files](reference/settings.md)
 - [Firmware build options](reference/firmware-build-options.md)
 

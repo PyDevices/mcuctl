@@ -208,11 +208,40 @@ def _local_method(method: str, params: dict[str, Any]) -> Any:
         uid = str(params["uid"])
         boards.forget_password(uid)
         return {"ok": boards.forget(uid)}
+    if method in ("usb_devices", "usb_restart"):
+        return _usb_restart(method, params)
     raise KeyError(method)
 
 
+def _usb_restart(method: str, params: dict[str, Any]) -> Any:
+    """`mcuctl usb-restart` for the page: re-enumerate a wedged board's USB node
+    on Windows (or from WSL), through the scheduled task the CLI uses. The task
+    is checked first, so "not installed" isn't mistaken for a dead board."""
+    from . import espusb
+
+    try:
+        state = espusb.task_state()
+    except espusb.RecoveryError as e:
+        return {"usable": False, "reason": str(e), "devices": []}
+    if state.get("usable") and not espusb.rule_installed():
+        state["usable"] = False
+        state["reason"] = "the task is installed but its board rule is not"
+    if not state.get("usable"):
+        return {"usable": False, "reason": str(state.get("reason") or "the restart task isn't installed"), "devices": []}
+    if method == "usb_devices":
+        return {"usable": True, "devices": espusb.usb_devices()}
+    return espusb.restart_device(espusb.validate_instance_id(str(params.get("instanceId") or "")))
+
+
 LOCAL_METHODS = frozenset(
-    {"wifi_boards", "wifi_password_set", "wifi_password_forget", "wifi_board_forget"}
+    {
+        "wifi_boards",
+        "wifi_password_set",
+        "wifi_password_forget",
+        "wifi_board_forget",
+        "usb_devices",
+        "usb_restart",
+    }
 )
 
 
@@ -494,7 +523,13 @@ class SidecarRelay:
             method = str(msg.get("method") or "")
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
             if method in LOCAL_METHODS:
-                self._answer_locally(ws, msg["id"], method, params)
+                if method.startswith("usb_"):
+                    # PowerShell and the restart take seconds: off the reader.
+                    threading.Thread(
+                        target=self._answer_locally, args=(ws, msg["id"], method, params), daemon=True
+                    ).start()
+                else:
+                    self._answer_locally(ws, msg["id"], method, params)
                 return
             if method in self.flasher.METHODS:
                 self.flasher.handle(ws, msg["id"], method, params)

@@ -27,31 +27,42 @@ mcuctl firmware download --board ESP32_GENERIC_S3 [--variant SPIRAM_OCT] [--vers
 elsewhere. Releases come first, then the nightly previews. The catalog covers
 esp32 (written with esptool) and rp2, samd, nrf and mimxrt (UF2). A board
 whose images are only `.dfu` or `.hex` (stm32, most nrf) isn't listed; use its
-page on micropython.org. In the Firmware panel, choose **Download**, type part
-of the board's name (Pico, ESP32-S3, XIAO), then its variant and version. Choose
-**File** to flash a `.bin` or `.uf2` you already have. Images are kept in
+page on micropython.org. In Flash Firmware, choose **MicroPython**, and in VS
+Code's Firmware panel **micropython.org**; type part of the board's name (Pico,
+ESP32-S3, XIAO), then pick its variant and version. Flash Firmware's **File**
+and the panel's **Browse local…** flash a `.bin` or `.uf2` you already have. Images are kept in
 `~/.mcuctl/firmware-cache/`, and downloading one that's already there reuses it
 without going online; `--force` fetches it again.
 
 ### OmniPython's own firmware
 
-OmniPython's images are published as releases of
-[omnipython-builds](https://github.com/PyDevices/omnipython-builds/releases). Add
-`--source omnipython` to read those instead of micropython.org:
+OmniPython's images, MicroPython and CircuitPython, are published as releases
+of [omnipython-builds](https://github.com/PyDevices/omnipython-builds/releases).
+In the desktop app and the browser page, **Flash Firmware** opens on
+**OmniPython** when the connected board runs one of its builds, with that build
+chosen. Choose **MicroPython** for micropython.org's images, or **File** for
+one you have. In VS Code, the Firmware panel's **OmniPython** tab does the
+same, and **Detect** picks the build the board runs. Each version says whether
+it is a release or a pre-release.
+
+On the command line, add `--source omnipython`:
 
 ```bash
 mcuctl firmware download-tree --source omnipython
-mcuctl firmware download-list --board mp-s3-octal --source omnipython
+mcuctl firmware download-list --board LCD-7 --source omnipython --interpreter micropython
 mcuctl firmware download --board mp-p4-devkit --source omnipython [--version TAG | --preview]
 ```
 
-The board is a build's name from the release (`mp-s3-octal`, `mp-p4-devkit`,
-`cp-s3-lcd7`), not a MicroPython board. `download` fetches the whole-flash image
-for ESP builds and the `.uf2` for RP2, checks it against the sha256 the release
-lists, and prints the offset to flash it at. A release marked as a preview is
-fetched with `--preview`. A name the source doesn't have is an error that lists
-the names it does, and mcuctl doesn't try micropython.org in its place. Without
-`--source`, the catalog is micropython.org's, as before.
+`--board` takes a build's id (`mp-s3-lcd7`, `cp-p4-panel`) or the board's name,
+or part of it (`LCD-7`, `T-Embed`). A name that fits more than one build is an
+error that lists them, so give the id or add `--interpreter micropython` or
+`circuitpython`. `download` fetches the whole-flash image for ESP builds and
+the `.uf2` for RP2, checks it against the sha256 the release lists, and prints
+the offset to flash it at. A release marked as a preview is fetched with
+`--preview`. A board the source doesn't have is an error that lists the boards
+it does, and mcuctl never tries micropython.org in its place, in any of the
+interfaces. Without `--source`, the command line reads micropython.org, as
+before.
 
 A draft release is visible only with a GitHub token: set `GH_TOKEN` or
 `GITHUB_TOKEN` and mcuctl sends it to api.github.com and nowhere else.
@@ -59,7 +70,9 @@ A draft release is visible only with a GitHub token: set `GH_TOKEN` or
 ### Flash an Arduino GIGA
 
 The GIGA's firmware is three files: the application, the Wi-Fi firmware and the
-ROMFS. `download` fetches all three and checks each against the release's hash:
+ROMFS. Flash Firmware and the Firmware panel fetch and write all three. On the
+command line, `download` fetches all three and checks each against the
+release's hash:
 
 ```bash
 mcuctl firmware download --board mp-giga-shield --source omnipython --version TAG

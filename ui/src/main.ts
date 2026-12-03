@@ -273,6 +273,9 @@ async function runCommand(command: string): Promise<void> {
         reconnect: (device) => reconnectAfterReset(device, 30),
       });
       return;
+    case "mcuctl.usbRestart":
+      await usbRestartFlow();
+      return;
   }
   if (!needBoard()) {
     return;
@@ -419,6 +422,69 @@ async function runCommand(command: string): Promise<void> {
       repl.block(res?.output || "(no output)");
       return;
     }
+    case "mcuctl.softReboot": {
+      const res: { interpreter?: string } = await rpc.call("soft_reboot");
+      toast(
+        (res?.interpreter || board.interpreter) === "circuitpython"
+          ? "Soft reboot sent (Ctrl-D; code.py will run)"
+          : "Soft reboot sent (Ctrl-D; main.py will run)"
+      );
+      break;
+    }
+    case "mcuctl.mount": {
+      const path = await promptText({
+        prompt: "Folder on this computer to mount on the board as /remote",
+        value: board.localPath,
+      });
+      if (path) {
+        const res: { path?: string; mount?: string } = await rpc.call("mount", { path });
+        toast(`Mounted ${res?.path || path} at ${res?.mount || "/remote"}`);
+      }
+      break;
+    }
+    case "mcuctl.umount":
+      await rpc.call("umount");
+      toast("Unmounted /remote");
+      break;
+    case "mcuctl.wifiStatus": {
+      const res = await rpc.call("wifi_status");
+      repl.block(JSON.stringify(res, null, 2));
+      return;
+    }
+    case "mcuctl.partitionTable": {
+      const res: { partitions?: Array<Record<string, any>> } = await rpc.call("partition_table");
+      const hex = (n: number) => "0x" + Number(n).toString(16);
+      const rows = (res?.partitions || []).map(
+        (p) => `${String(p.label).padEnd(12)} type ${p.type} sub ${String(p.subtype).padEnd(3)} at ${hex(p.offset).padEnd(10)} ${Math.round(p.size / 1024)} KB${p.encrypted ? " (encrypted)" : ""}`
+      );
+      repl.block(rows.join("\n") || "(no partitions)");
+      return;
+    }
+    case "mcuctl.clean": {
+      const plan: { matched?: Array<{ path: string; isDir: boolean }>; patterns?: string[] } = await rpc.call(
+        "fs_clean",
+        { path: "/", dry_run: true }
+      );
+      const found = plan?.matched || [];
+      if (!found.length) {
+        toast(`Nothing to clean (looked for ${(plan?.patterns || []).join(", ")})`);
+        return;
+      }
+      const list = found.map((m) => m.path + (m.isDir ? "/" : "")).join("\n");
+      if (!(await confirmDialog(`Delete these from the board?\n\n${list}`, `Delete ${found.length}`))) {
+        return;
+      }
+      const res: { removed?: string[]; errors?: Array<{ path: string; error: string }> } = await rpc.call(
+        "fs_clean",
+        { path: "/", dry_run: false }
+      );
+      const errs = res?.errors || [];
+      toast(
+        `Removed ${res?.removed?.length || 0}` + (errs.length ? `; couldn't remove ${errs.map((e) => e.path).join(", ")}` : ""),
+        errs.length ? "warning" : "info"
+      );
+      break;
+    }
     case "mcuctl.hashRemote": {
       const remote = await promptText({ prompt: "Board file to hash", value: "/main.py" });
       if (remote) {
@@ -432,6 +498,29 @@ async function runCommand(command: string): Promise<void> {
   }
   // As FtpViewProvider does after a command: redraw the board list.
   rpc.sendPanel({ type: "refreshRemote" });
+}
+
+/** `mcuctl usb-restart` for a board whose USB is wedged (Windows, or WSL on Windows). */
+async function usbRestartFlow(): Promise<void> {
+  panelStatus("Listing USB devices…", "active");
+  const found: { usable: boolean; reason?: string; devices: Array<{ instanceId: string; name: string; status: string }> } =
+    await rpc.call("usb_devices");
+  panelStatus("");
+  if (!found.usable) {
+    toast(`USB restart isn't available here: ${found.reason}`, "warning");
+    return;
+  }
+  const pick = await pickOne(
+    "Restart which board's USB?",
+    found.devices.map((d) => ({ label: d.name || d.instanceId, detail: `${d.status} · ${d.instanceId}`, value: d.instanceId }))
+  );
+  if (!pick) {
+    return;
+  }
+  panelStatus("Restarting the board's USB…", "active");
+  const res: { ok?: boolean; error?: string; status?: string } = await rpc.call("usb_restart", { instanceId: pick });
+  panelStatus(res?.ok ? "USB restarted" : "USB restart failed", res?.ok ? "done" : "stalled");
+  toast(res?.ok ? "The board's USB restarted; connect when its port is back" : `USB restart failed: ${res?.error || res?.status}`, res?.ok ? "info" : "error");
 }
 
 function runSafely(command: string): void {

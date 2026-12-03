@@ -14,7 +14,8 @@
       reconnectAfterFlash: false,
       alsoFlashAfterBuild: false,
       device: "",
-      firmwareSource: "build",
+      firmwareSource: "download",
+      downloadSource: "omnipython",
       downloadVersion: "",
       downloadPreview: false,
       buildPreset: "",
@@ -45,6 +46,11 @@
 
   function isDownloadMode() {
     return model.prefs.firmwareSource === "download";
+  }
+
+  /** "omnipython", "micropython" or "build": the segment that is lit. */
+  function sourceKey() {
+    return isDownloadMode() ? model.prefs.downloadSource || "omnipython" : "build";
   }
 
   const $ = (sel, root) => (root || document).querySelector(sel);
@@ -339,6 +345,15 @@
       : "No MicroPython (bootloader / other firmware)";
     card.appendChild(el("div", "info-status", status));
 
+    // The match below is against a MicroPython tree, which OmniPython's
+    // releases don't use: say which of its builds fits instead.
+    const omni = model.prefs.firmwareSource === "download" && model.prefs.downloadSource === "omnipython";
+    if (omni) {
+      if (model.selection.board) {
+        card.appendChild(el("p", "hint sm", "OmniPython's " + model.selection.board + " fits " + (mp.build || "this board") + "."));
+      }
+      return card;
+    }
     if (m.confidence && m.confidence !== "matched") {
       card.appendChild(
         pill(
@@ -394,23 +409,21 @@
   // Step 2 — Select Build or Download
   function renderSource() {
     const card = el("section", "card step");
-    const mode = isDownloadMode() ? "Download" : "Build";
-    card.appendChild(stepHead("2", "Select", mode));
+    const names = { omnipython: "OmniPython", micropython: "micropython.org", build: "Build" };
+    card.appendChild(stepHead("2", "Select", names[sourceKey()]));
 
     const sourceRow = el("div", "source-row");
     const seg = el("div", "seg");
-    for (const [id, label] of [
-      ["download", "Download"],
-      ["build", "Build"],
-    ]) {
-      const btn = el(
-        "button",
-        "seg-btn" + (model.prefs.firmwareSource === id ? " active" : ""),
-        label
-      );
+    for (const id of ["omnipython", "micropython", "build"]) {
+      const btn = el("button", "seg-btn" + (sourceKey() === id ? " active" : ""), names[id]);
       btn.onclick = () => {
-        if (model.prefs.firmwareSource === id) return;
-        model.prefs.firmwareSource = id;
+        if (sourceKey() === id) return;
+        if (id === "build") {
+          model.prefs.firmwareSource = "build";
+        } else {
+          model.prefs.firmwareSource = "download";
+          model.prefs.downloadSource = id;
+        }
         vscode.postMessage({ type: "setSource", source: id });
         render();
       };
@@ -424,7 +437,9 @@
         el(
           "p",
           "muted sm",
-          "Official builds via Thonny’s catalog → micropython.org (no local checkout required)."
+          sourceKey() === "omnipython"
+            ? "OmniPython's own firmware releases, MicroPython and CircuitPython (no local checkout required)."
+            : "MicroPython's official builds from micropython.org (no local checkout required)."
         )
       );
     } else {
@@ -459,7 +474,8 @@
     for (const port of model.tree) {
       const portMatch = matches(port.port);
       const boards = (port.boards || []).filter(
-        (b) => portMatch || matches(b.board)
+        (b) => portMatch || matches(b.board) || matches(b.label || "") ||
+          (b.names || []).some((n) => matches(n))
       );
       const variants = (port.variants || []).filter((v) => portMatch || matches(v));
       if (!portMatch && !boards.length && !variants.length) continue;
@@ -672,15 +688,24 @@
     latest.value = "";
     latest.textContent = "Latest release";
     sel.appendChild(latest);
+    const omni = sourceKey() === "omnipython";
     const prev = document.createElement("option");
     prev.value = "__preview__";
-    prev.textContent = "Latest preview";
+    prev.textContent = omni ? "Latest pre-release" : "Latest preview";
     sel.appendChild(prev);
+    const listed = new Set();
     for (const d of model.downloadVersions || []) {
-      if (d.channel === "preview") continue;
+      // micropython.org's nightlies are many: only "Latest preview" names them.
+      // OmniPython's pre-releases are each a published set, so each is listed.
+      if ((d.channel === "preview" && !omni) || listed.has(d.version)) continue;
+      if (d.role && d.role !== "flash" && d.role !== "uf2") continue;
+      listed.add(d.version);
       const o = document.createElement("option");
       o.value = d.version;
-      o.textContent = d.version;
+      const name = d.release ? String(d.release).replace(/^OmniPython firmware\s*/, "") : d.version;
+      o.textContent =
+        name + (d.channel === "preview" ? (omni ? " (pre-release)" : " (preview)") : "") +
+        (d.release && !name.includes(d.version) ? " · " + d.version : "");
       sel.appendChild(o);
     }
     if (model.prefs.downloadPreview) {
@@ -718,7 +743,13 @@
       }
       const meta = [
         model.artifact.variant ? String(model.artifact.variant) : "default",
-        model.artifact.version ? "v" + String(model.artifact.version).replace(/^v/, "") : "",
+        model.artifact.release
+          ? String(model.artifact.release).replace(/^OmniPython firmware\s*/, "") +
+            (model.artifact.channel === "preview" ? ", pre-release" : "")
+          : model.artifact.version
+            ? "v" + String(model.artifact.version).replace(/^v/, "")
+            : "",
+        model.artifact.parts ? model.artifact.parts.length + " files, written over DFU" : "",
         humanSize(model.artifact.size),
         model.artifact.source === "local" ? "local file" : "cached",
       ]
