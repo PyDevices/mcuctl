@@ -3877,12 +3877,32 @@ print(repr(_out))
                 found, left = answer
                 return list(found), tuple(left)
 
+            def missing(e: TransportExecError) -> bool:
+                # CircuitPython says "[Errno 2] No such file/directory", which
+                # mpremote doesn't turn into FileNotFoundError as it does ENOENT.
+                return "[Errno 2]" in e.error_output
+
+            def present(path: str) -> bool:
+                try:
+                    return t.fs_exists(path)
+                except TransportExecError as e:
+                    if missing(e):
+                        return False
+                    raise
+
+            def make_folders(dest: str) -> None:
+                folder = ""
+                for part in dest.strip("/").split("/")[:-1]:
+                    folder += "/" + part
+                    if not present(folder):
+                        t.fs_mkdir(folder)
+
             def read(path: str) -> Optional[bytes]:
                 if drive is not None:
                     host = map_circuitpy_remote_path(drive, path)
                     return host.read_bytes() if host.is_file() else None
                 try:
-                    if not t.fs_exists(path):
+                    if not present(path):
                         return None
                     return bytes(t.fs_readfile(path))
                 except Exception as e:
@@ -3901,9 +3921,7 @@ print(repr(_out))
                 try:
                     return mp_mip._check_exists(t, path, short)
                 except TransportExecError as e:
-                    # CircuitPython says "[Errno 2] No such file/directory", which
-                    # mpremote doesn't turn into FileNotFoundError as it does ENOENT.
-                    if "[Errno 2]" in e.error_output:
+                    if missing(e):
                         return False
                     raise
 
@@ -3957,7 +3975,7 @@ print(repr(_out))
             if drive is None:
                 self._ensure_cp_writable(t)
                 for dest, data in writes:
-                    mp_mip._ensure_path_exists(t, dest)
+                    make_folders(dest)
                     t.fs_writefile(dest, data, progress_callback=_progress_notifier(dest))
                 for path in removals:
                     try:

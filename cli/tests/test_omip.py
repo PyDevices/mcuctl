@@ -99,7 +99,12 @@ class FolderBoard:
         return self.mpy
 
     def fs_exists(self, path):
-        return self._at(path).exists()
+        if self._at(path).exists():
+            return True
+        if self.circuitpython_errors:
+            # mpremote's fs_exists turns only an ENOENT it recognises into False.
+            raise TransportExecError(1, "Traceback (most recent call last):\r\nOSError: [Errno 2] No such file/directory\r\n")
+        return False
 
     def fs_readfile(self, path, chunk_size=256, progress_callback=None):
         return self._at(path).read_bytes()
