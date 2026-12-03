@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import errno
 import hashlib
 import http.server
 import io
@@ -73,11 +74,18 @@ class FolderBoard:
         self.firmware: dict[str, str] = {}
         self.left_out: tuple[str, ...] = ()
         self.frozen_wins = True
+        # The bytes the drive holds, or None for room enough.
+        self.space = None
 
     def _at(self, path: str) -> Path:
         return self.root / path.lstrip("/")
 
     def exec(self, code, **kwargs):
+        if code.startswith("import os\nos.rename("):
+            src, dest = ast.literal_eval(code[len("import os\nos.rename"):])
+            self.writes.append(f"mv {src} {dest}")
+            self._at(src).replace(self._at(dest))
+            return b""
         # The probe stores its answer in a global, so what a module prints on
         # import (upysh does) never shares a reply with it.
         prefix = "_mcuctl_found = _mcuctl_firmware"
@@ -126,6 +134,12 @@ class FolderBoard:
 
     def fs_writefile(self, path, data, chunk_size=256, progress_callback=None):
         self.writes.append(path)
+        if self.space is not None:
+            used = sum(p.stat().st_size for p in self.root.rglob("*") if p.is_file())
+            if used + len(data) > self.space:
+                # As CircuitPython answers, once mpremote passes it on.
+                self._at(path).write_bytes(b"")
+                raise TransportExecError(1, "Traceback (most recent call last):\r\nOSError: [Errno 28] No space left on device\r\n")
         self._at(path).write_bytes(data)
 
 
@@ -592,6 +606,49 @@ class CircuitPython(Base):
         self.assertIn("mp-only-board is a board config for MicroPython, and there's no CircuitPython one, cp-mp-only-board", str(ctx.exception))
         self.assertIn(f"mcuctl omip cp-mp-only-board --index {self.urls['ours']}/untested", str(ctx.exception))
         self.assertEqual(self.on_board(), {})
+
+    def add_sized(self):
+        for channel in ("py", "10.x", "11.x"):
+            add_package(self.ours_root, channel, "small", {"small.py": b"s" * 100})
+            add_package(self.ours_root, channel, "big", {"big/a.py": b"a" * 100, "big/kit.sf2": b"k" * 5000})
+            add_package(self.ours_root, channel, "after", {"after.py": b"f" * 100})
+            add_package(self.ours_root, channel, "suite", {"suite.py": b"x"}, deps=[["small", "latest"], ["big", "latest"], ["after", "latest"]])
+
+    def test_a_package_that_doesnt_fit_is_skipped_and_the_rest_land(self):
+        self.add_sized()
+        self.board.space = 2000
+        result = self.session.omip_install(["suite"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/after.py", "/lib/small.py", "/lib/suite.py"])
+        self.assertEqual(result["skipped"], ["big"])
+        self.assertIn("Skipping big: the drive is full", result["output"])
+        self.assertIn("Not installed, for want of space: big.", result["output"])
+        self.assertEqual(sorted(self.records()), ["after", "small", "suite"])
+
+    def test_a_file_that_doesnt_fit_leaves_the_one_it_was_replacing(self):
+        self.add_sized()
+        self.board.space = 2000
+        (self.board_root / "lib" / "big").mkdir(parents=True)
+        (self.board_root / "lib" / "big" / "kit.sf2").write_bytes(b"old kit")
+        result = self.session.omip_install(["big"])
+        self.assertEqual(result["skipped"], ["big"])
+        self.assertEqual(self.on_board(), {"/lib/big/kit.sf2": b"old kit"})
+
+    def test_a_package_that_doesnt_fit_the_drive_is_skipped_there_too(self):
+        self.add_sized()
+        self.board.readonly = True
+        real = Path.write_bytes
+
+        def write_bytes(path, data):
+            if path.name == "kit.sf2":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real(path, data)
+
+        with tempfile.TemporaryDirectory() as drive, mock.patch.object(Path, "write_bytes", write_bytes):
+            self.session._circuitpy_msc_root = lambda: Path(drive)
+            result = self.session.omip_install(["suite"])
+            landed = sorted(p.relative_to(drive).as_posix() for p in Path(drive).rglob("*.py"))
+        self.assertEqual(landed, ["lib/after.py", "lib/small.py", "lib/suite.py"])
+        self.assertEqual(result["skipped"], ["big"])
 
     def test_through_the_drive_while_the_board_has_it_read_only(self):
         self.board.readonly = True
