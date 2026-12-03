@@ -36,7 +36,10 @@ inside any other, and what the app needs goes in a `lib` folder: `--target
 same places `omip.install` on the board puts them.
 
 Everything is downloaded before the first file is written, so a package that
-can't be found leaves the board as it was. `--index` looks for the package on
+can't be found leaves the board as it was. A package that doesn't fit on the
+board's drive is skipped, with `Skipping backline: the drive is full`, and the
+packages after it still land; the last line lists what was left out, so you can
+free some space or install less and run it again. `--index` looks for the package on
 that index alone; what it needs from micropython-lib still comes from there.
 
 To let the board install for itself, put `omip.py` on it:
