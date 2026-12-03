@@ -716,10 +716,10 @@ def resolve_board(
         return None
     shown = [board_label(b) for b in named[:20]]
     more = f", and {len(named) - 20} more" if len(named) > 20 else ""
-    hint = "" if interpreter else " or --interpreter"
+    hint = "" if interpreter else " or add --interpreter"
     raise RuntimeError(
         f"{board!r} names {len(named)} boards: {'; '.join(shown)}{more}. "
-        f"Give the build id in brackets{hint} to choose one"
+        f"Give the build id, the name in parentheses,{hint} to choose one"
     )
 
 
