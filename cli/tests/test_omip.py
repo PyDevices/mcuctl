@@ -74,6 +74,8 @@ class FolderBoard:
         self.firmware: dict[str, str] = {}
         self.left_out: tuple[str, ...] = ()
         self.frozen_wins = True
+        # The firmware's firmware_info: each package it froze in, with its version.
+        self.packages: dict[str, str] = {}
         # Whether a computer sees the drive over USB, which stops the board
         # remounting it for itself.
         self.usb_visible = True
@@ -96,6 +98,9 @@ class FolderBoard:
             return b""
         # The probe stores its answer in a global, so what a module prints on
         # import (upysh does) never shares a reply with it.
+        if code.startswith("_mcuctl_found = _mcuctl_packages("):
+            self.found = dict(self.packages) if self.frozen_wins else None
+            return b""
         prefix = "_mcuctl_found = _mcuctl_firmware"
         if code.startswith(prefix):
             names = ast.literal_eval(code[len(prefix):])[0]
@@ -525,6 +530,65 @@ class Records(Base):
         # Asked for by name, it installs over the stock one all the same.
         self.session.omip_install(["omnipython"])
         self.assertIn("/lib/full.mpy", self.on_board())
+
+    def need(self, have):
+        """A board config that needs omnipython 0.8.3.dev4, and an index whose omnipython is ``have``."""
+        add_package(self.ours_root, "6", "omnipython", {"full.mpy": b"full"}, version=have)
+        add_package(
+            self.ours_root, "6", "new-board", {"board_config.mpy": b"b"},
+            deps=[["omnipython", ">=0.8.3.dev4"], ["ourhelper", "latest"]],
+        )
+
+    def test_a_need_the_index_meets_installs(self):
+        self.need("0.8.3")
+        self.session.omip_install(["new-board"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/board_config.mpy", "/lib/full.mpy", "/lib/ourhelper.mpy"])
+
+    def test_a_need_newer_than_the_index_has_writes_nothing(self):
+        self.need("0.8.3.dev3")
+        with self.assertRaises(omip.OmipError) as raised:
+            self.session.omip_install(["new-board"])
+        self.assertIn("new-board 1.0 needs omnipython 0.8.3.dev4 or newer. The newest omnipython on", str(raised.exception))
+        self.assertEqual(self.on_board(), {})
+
+    def test_a_need_newer_than_the_frozen_copy_writes_nothing(self):
+        self.need("0.8.3")
+        self.board.firmware = {"full": "frozen"}
+        self.board.packages = {"omnipython": "0.8.2"}
+        with self.assertRaises(omip.OmipError) as raised:
+            self.session.omip_install(["new-board"])
+        self.assertIn("This firmware has omnipython 0.8.2 frozen in, which runs ahead of a copy in /lib", str(raised.exception))
+        self.assertEqual(self.on_board(), {})
+
+    def test_a_frozen_copy_of_no_known_version_writes_nothing(self):
+        self.need("0.8.3")
+        self.board.firmware = {"full": "frozen"}
+        with self.assertRaises(omip.OmipError) as raised:
+            self.session.omip_install(["new-board"])
+        self.assertIn("This firmware has omnipython frozen in and doesn't say which version", str(raised.exception))
+
+    def test_a_need_the_frozen_copy_meets_installs(self):
+        self.need("0.8.3")
+        self.board.firmware = {"full": "frozen"}
+        self.board.packages = {"omnipython": "0.8.3"}
+        self.session.omip_install(["new-board"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/board_config.mpy", "/lib/ourhelper.mpy"])
+
+    def test_a_need_newer_than_omnipython_stock_writes_nothing(self):
+        self.need("0.8.3")
+        add_package(self.ours_root, "6", "omnipython-stock", {"stock.mpy": b"stock"}, version="0.8.2")
+        self.session.omip_install(["omnipython-stock"])
+        with self.assertRaises(omip.OmipError) as raised:
+            self.session.omip_install(["new-board"])
+        self.assertIn("omnipython-stock 0.8.2 in /lib stands in for it", str(raised.exception))
+        self.assertEqual(sorted(self.on_board()), ["/lib/stock.mpy"])
+
+    def test_versions_sort_as_the_boards_omip_sorts_them(self):
+        order = ["0.8.2", "0.8.3.dev3", "0.8.3.dev4", "0.8.3a1", "0.8.3rc1", "0.8.3", "0.8.3.post1", "0.9"]
+        keys = [omip.version_key(v) for v in order]
+        self.assertEqual(keys, sorted(keys))
+        with self.assertRaises(ValueError):
+            omip.version_key("latest")
 
     def test_a_board_without_omnipython_stock_brings_omnipython(self):
         add_package(self.ours_root, "6", "omnipython", {"full.mpy": b"full"})

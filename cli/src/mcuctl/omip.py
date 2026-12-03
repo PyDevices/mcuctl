@@ -20,6 +20,10 @@ walk and copies the files. The rules are the board's own, in omnipython's
   MicroPython a ``cp-`` config stops it the same way.
 - ``omnipython-stock``, once installed, stands in for ``omnipython`` when a
   package needs it.
+- A dep can name the oldest version that will do, as ``["omnipython",
+  ">=0.8.3"]``: when the copy that would run (the firmware's frozen one,
+  omnipython-stock, or the index's) is older, nothing is copied and the
+  install says which firmware it needs.
 - The index's ``.mpy`` channel is the board's bytecode version on MicroPython,
   and its major version (``10.x``) on the CircuitPython majors in
   `CP_MPY_MAJORS`, since CircuitPython's ``.mpy`` files are its own.
@@ -136,6 +140,16 @@ class Plan:
     #: The board's ``sys.implementation._mpy``: the ``.mpy`` version and the
     #: architecture of native code it loads. 0 when it has none.
     mpy: int = 0
+    #: Asks the board which packages its firmware froze in, with their versions:
+    #: ``firmware_packages(libs)`` gives its ``firmware_info`` as ``{name: version}``,
+    #: or None when a copy in ``libs`` would run ahead of a frozen one.
+    firmware_packages: Optional[Callable[[str], Optional[dict]]] = None
+    #: (package, its version, the package it needs, the oldest version that will do).
+    needs: list[tuple[str, str, str, str]] = field(default_factory=list)
+    #: {package: (version, index)} for each package the walk read from an index.
+    versions: dict[str, tuple[str, str]] = field(default_factory=dict)
+    #: The packages the firmware has frozen in, whole or in part, where that copy runs.
+    frozen: list[str] = field(default_factory=list)
 
     @property
     def circuitpython(self) -> bool:
@@ -433,6 +447,97 @@ def _read_json(url: str) -> Optional[dict]:
         raise OmipError(f"Not JSON at {url}: {e}") from e
 
 
+#: Where a pre-release sorts among the releases of one version: 0.8.3.dev4 < 0.8.3a1 < 0.8.3b1 < 0.8.3rc1 < 0.8.3.
+_PRE = (("rc", 3), ("a", 1), ("b", 2))
+
+
+def version_key(text: str) -> tuple:
+    """A key that sorts versions as the board's ``omip._version_key`` does.
+
+    The forms are a release's: 0.8.3, 0.8.3.dev4, 0.8.3rc1 (or a1, b1) and
+    0.8.3.post1. Raises ValueError for anything else.
+    """
+    release: list[int] = []
+    pre = None
+    post = -1
+    dev = None
+    for part in text.split("."):
+        if part.startswith("dev") and part[3:].isdigit() and release:
+            dev = int(part[3:])
+            continue
+        if part.startswith("post") and part[4:].isdigit() and release:
+            post = int(part[4:])
+            continue
+        digits = 0
+        while digits < len(part) and part[digits].isdigit():
+            digits += 1
+        if not digits or pre is not None or post >= 0 or dev is not None:
+            raise ValueError(f"Not a version: {text!r}")
+        release.append(int(part[:digits]))
+        tail = part[digits:]
+        if tail:
+            for tag, rank in _PRE:
+                if tail.startswith(tag) and tail[len(tag) :].isdigit():
+                    pre = (rank, int(tail[len(tag) :]))
+                    break
+            else:
+                raise ValueError(f"Not a version: {text!r}")
+    while len(release) > 1 and release[-1] == 0:
+        release.pop()
+    if pre is None:
+        # A dev release with no pre-release comes before them all.
+        pre = (0, 0) if dev is not None and post < 0 else (4, 0)
+    return tuple(release), pre, post, (1 << 30) if dev is None else dev
+
+
+def _newer_than(have: str, need: str) -> bool:
+    try:
+        return version_key(have) >= version_key(need)
+    except ValueError:
+        return False
+
+
+def check_needs(plan: Plan) -> None:
+    """Stop before a file is copied when a package needs a newer copy of another than the board would run.
+
+    The board's own rule, ``omip._check_needs``: a package's deps can name the
+    oldest version that will do, as ``["omnipython", ">=0.8.3"]``. The copy that
+    runs is the firmware's when it froze the package in and that copy comes
+    first, omnipython-stock's when that stands in, and otherwise the index's.
+    """
+    if not plan.needs:
+        return
+    firmware = (plan.firmware_packages(plan.libs) if plan.firmware_packages else None) or {}
+    for who, who_version, spec, need in plan.needs:
+        try:
+            version_key(need)
+        except ValueError:
+            raise OmipError(f"{who} {who_version} needs {spec} {need}, which isn't a version omip can read") from None
+        wanted = f"{who} {who_version} needs {spec} {need} or newer. "
+        flash = f"Flash a firmware with {spec} {need} or newer"
+        stock = STOCK.get(spec)
+        record = plan.read_record(record_path(plan.libs, stock)) if stock and plan.read_record else None
+        if spec in firmware:
+            if _newer_than(firmware[spec], need):
+                continue
+            raise OmipError(wanted + f"This firmware has {spec} {firmware[spec]} frozen in, which runs ahead of a copy in {plan.libs}. {flash}")
+        if spec in plan.frozen:
+            raise OmipError(
+                wanted + f"This firmware has {spec} frozen in and doesn't say which version, "
+                f"and that copy runs ahead of one in {plan.libs}. {flash}"
+            )
+        if record is not None:
+            if _newer_than(record[0], need):
+                continue
+            raise OmipError(
+                wanted + f"{stock} {record[0] or 'of no known version'} in {plan.libs} stands in for it. Install {stock} again for a newer one"
+            )
+        have, where = plan.versions.get(spec, ("", ""))
+        if _newer_than(have, need):
+            continue
+        raise OmipError(wanted + f"The newest {spec} on {where} is {have or 'of no known version'}")
+
+
 def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owner: Optional[Root] = None) -> None:
     """Add the files of ``spec``, and of everything it needs, to ``plan``.
 
@@ -476,6 +581,7 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
         source = where
         indexes = [source]
     package.version = body.get("version") or package.version
+    plan.versions[spec] = (package.version, source)
     folder = body.get("target")
     if folder:
         # Its own folder: what it needs is a root of its own, bound for the library folder.
@@ -493,6 +599,8 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
         if "native" in body:
             hashes, urls = pick_native(plan, spec, body["native"], hashes, urls, entry is not plan.roots[0])
         drop, whole = frozen_part(plan, spec, [path for path, _ in hashes] + [path for path, _ in urls])
+        if drop or whole:
+            plan.frozen.append(spec)
         if whole:
             hashes = urls = []
         elif drop:
@@ -507,6 +615,11 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
             url = f"{base}/{url[2:] if url.startswith('./') else url}"
         plan.files.append(PlannedFile(path, _rewrite_url(url, version), known.get(path), owner, package))
     for dep, dep_version in body.get("deps", ()):
+        if dep_version and dep_version.startswith(">="):
+            # The oldest version that will do, not one to fetch: the newest is
+            # looked up, and check_needs holds the copy that runs to it.
+            plan.needs.append((package.name, package.version, dep, dep_version[2:]))
+            dep_version = None
         walk(plan, dep, dep_version, indexes, None if folder else owner)
     for dep, dep_version in body.get("upstream", ()):
         # micropython-lib is for MicroPython: CircuitPython's own libraries come

@@ -3937,6 +3937,20 @@ print(repr(_out))
         "  sys.path[:] = path\n"
         "  sys.modules.pop('_omip_left_out', None)\n"
         " return (found, left)\n"
+        "def _mcuctl_packages(libs):\n"
+        " import sys\n"
+        " if _mcuctl_firmware([], libs) is None:\n"
+        "  return None\n"
+        " path = sys.path[:]\n"
+        " sys.path[:] = ['.frozen']\n"
+        " try:\n"
+        "  import firmware_info\n"
+        "  return dict(firmware_info.PACKAGES)\n"
+        " except (ImportError, AttributeError):\n"
+        "  return {}\n"
+        " finally:\n"
+        "  sys.path[:] = path\n"
+        "  sys.modules.pop('firmware_info', None)\n"
     )
 
     #: What CircuitPython writes as ``code.py`` on a fresh filesystem: this, or
@@ -4022,6 +4036,11 @@ print(repr(_out))
                 found, left = answer
                 return list(found), tuple(left)
 
+            def firmware_packages(libs):
+                # What the firmware froze in, with versions, from its firmware_info.
+                t.exec("_mcuctl_found = _mcuctl_packages(%r)" % (libs,))
+                return t.eval("_mcuctl_found")
+
             def missing(e: TransportExecError) -> bool:
                 # CircuitPython says "[Errno 2] No such file/directory", which
                 # mpremote doesn't turn into FileNotFoundError as it does ENOENT.
@@ -4082,9 +4101,10 @@ print(repr(_out))
                 plan = omip.Plan(
                     str(channel), resolved_target, seen=seen, firmware=firmware,
                     interpreter=interpreter, cp_major=major, read_record=read_record,
-                    mpy=board_mpy,
+                    mpy=board_mpy, firmware_packages=firmware_packages,
                 )
                 omip.walk(plan, name, version or None, indexes)
+                omip.check_needs(plan)
                 for line in plan.logs:
                     # Many packages can need the same thing skipped: say so once.
                     if not (line.startswith("Skipping ") and line in logs):
