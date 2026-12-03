@@ -13,3 +13,9 @@ if something is broken or missing for you, open an
   updater would fetch and install a new version for you.
 - **Translations.** The browser interface and the extension in your
   language, with English as the fallback for anything not yet translated.
+- **ROMFS from the panels.** Build a ROMFS image from a folder and write it
+  to the board from the desktop app, the browser page and VS Code, as
+  `mcuctl romfs build` and `deploy` do now.
+- **Forget a Wi-Fi board in the browser page.** The desktop app and the
+  browser page get the Connect list's counterpart of VS Code's Forget a
+  Wi-Fi Board.

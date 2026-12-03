@@ -40,9 +40,10 @@ extension's, so connect a board in one or the other, not both.
   (Ctrl+Shift+S) saves a copy on this computer or the board, and the tab
   follows the copy. Double-clicking a local file uploads it, as in VS Code.
 - **Run** code: the play button runs a board `.py`, or uploads and runs a
-  local one, and its output appears in the REPL. The `⋯` menu has the rest:
-  interrupt, soft and hard reset, eval and exec, `mip` and `circup` installs,
-  package search, the RTC, `df`, Wi-Fi access and running the editor's file.
+  local one, and its output appears in the REPL. The `⋯` menu has the rest,
+  grouped by task: eval and exec, packages, resets and the RTC, firmware,
+  Wi-Fi, and storage and diagnostics. [What each interface can do](../reference/interfaces.md)
+  lists every command and where it is.
 - **Plot** what the board prints: the Plotter button over the REPL opens a
   graph beside it. Every line that is only numbers adds a sample, one series
   per number: `print(t)`, `print(t, h, p)` (commas or spaces), or named,
@@ -50,7 +51,8 @@ extension's, so connect a board in one or the other, not both.
   to eight series and the newest 500 samples, scaled to fit. Hover for the
   values at a sample. Pause stops adding samples, Clear starts again, and
   other REPL output is left alone.
-- **Flash firmware** with the Firmware button; see
+- **Flash firmware** with the Firmware button, OmniPython's own builds or
+  micropython.org's; see
   [Download and flash firmware](download-and-flash-firmware.md).
 - **Install it as an app**: Chrome and Edge offer Install in the address bar.
   The app still needs `python -m mcuctl` running to reach your boards.
