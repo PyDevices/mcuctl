@@ -1,3 +1,8 @@
+## v0.2.3.dev2 (2026-12-03)
+
+- run --follow and installs: say when a board's own USB port stopped answering (#297)
+- sidecar: exits when its caller is gone mid-request, freeing the COM port (#296)
+
 ## v0.2.3.dev1 (2026-12-03)
 
 - omip: a file fetched by URL is copied once when its sha256 is known (#292)
