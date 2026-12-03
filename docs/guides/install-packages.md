@@ -75,7 +75,9 @@ needs from micropython-lib is left out:
 
 The files go through the CIRCUITPY drive when the computer can write it, and
 over the serial REPL when the board's `boot.py` has taken the filesystem for
-itself (`storage.remount("/", False)`). mcuctl picks; it never edits `boot.py`.
+itself (`storage.remount("/", False)`) or when no computer sees its drive, as
+on a board cabled through a USB-to-serial chip. mcuctl picks; it never edits
+`boot.py`.
 
 CircuitPython runs `code.py` ahead of `main.py`, so an app's `main.py`
 installed to `/` would never start. When the `code.py` there is the untouched

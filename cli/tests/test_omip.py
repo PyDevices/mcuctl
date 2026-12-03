@@ -74,6 +74,9 @@ class FolderBoard:
         self.firmware: dict[str, str] = {}
         self.left_out: tuple[str, ...] = ()
         self.frozen_wins = True
+        # Whether a computer sees the drive over USB, which stops the board
+        # remounting it for itself.
+        self.usb_visible = True
         # The bytes the drive holds, or None for room enough.
         self.space = None
 
@@ -81,6 +84,9 @@ class FolderBoard:
         return self.root / path.lstrip("/")
 
     def exec(self, code, **kwargs):
+        if "storage.remount('/', False)" in code and not self.usb_visible:
+            self.readonly = False
+            return b""
         if code.startswith("import os\nos.rename("):
             src, dest = ast.literal_eval(code[len("import os\nos.rename"):])
             self.writes.append(f"mv {src} {dest}")
@@ -675,6 +681,13 @@ class CircuitPython(Base):
         with mock.patch.object(omip, "fetch", side_effect=AssertionError("fetched")), self.assertRaisesRegex(RuntimeError, "isn't mounted here"):
             self.session.omip_install(["twin-board"])
         self.assertEqual(self.on_board(), {})
+
+    def test_a_board_no_computer_sees_takes_its_filesystem_back_for_serial(self):
+        self.board.readonly = True
+        self.board.usb_visible = False
+        result = self.session.omip_install(["twin-board"])
+        self.assertEqual(result["via"], "serial")
+        self.assertEqual(self.on_board()["/lib/board_config.py"], b"cp")
 
     def test_main_py_at_the_root_takes_the_place_of_the_default_code_py(self):
         for default in (b'print("Hello World!")\n', b""):

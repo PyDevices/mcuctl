@@ -3906,6 +3906,10 @@ print(repr(_out))
                 if t.eval("storage.getmount('/').readonly"):
                     drive = self._circuitpy_msc_root()
                     if drive is None:
+                        # A board whose drive no computer sees, as on a UART-only
+                        # cable, can take its filesystem back for the install.
+                        self._ensure_cp_writable(t)
+                    if drive is None and t.eval("storage.getmount('/').readonly"):
                         raise RuntimeError(
                             "The board's filesystem is read-only to the board, which leaves it to the computer, "
                             "and the CIRCUITPY drive isn't mounted here. Mount the drive, or give the filesystem "
