@@ -156,3 +156,30 @@ class CmdCleanTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SidecarCleanTests(unittest.TestCase):
+    """The panels' Clean command: the sidecar's fs_clean, shared with the CLI's patterns."""
+
+    def test_a_dry_run_lists_and_a_second_call_removes(self):
+        from mcuctl import debris
+
+        removed = []
+        plan = debris.clean(lambda p: TREE, lambda p, d: removed.append((p, d)), "/", None, True)
+        self.assertTrue(plan["dry_run"])
+        self.assertTrue(plan["matched"])
+        self.assertEqual(removed, [])
+        done = debris.clean(lambda p: TREE, lambda p, d: removed.append((p, d)), "/", None, False)
+        self.assertEqual(done["removed"], [m["path"] for m in plan["matched"]])
+        self.assertEqual([p for p, _ in removed], done["removed"])
+
+    def test_one_stuck_file_does_not_stop_the_rest(self):
+        from mcuctl import debris
+
+        def remove(path, is_dir):
+            if path.endswith(".bak"):
+                raise OSError("busy")
+
+        done = debris.clean(lambda p: TREE, remove, "/", None, False)
+        self.assertTrue(done["errors"])
+        self.assertTrue(done["removed"])

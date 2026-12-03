@@ -2728,7 +2728,13 @@ def do_download_tree(ns: argparse.Namespace) -> None:
 
     force = bool(getattr(ns, "force", False))
     try:
-        print_json(catalog_tree(force=force, source=getattr(ns, "source", "") or ""))
+        print_json(
+            catalog_tree(
+                force=force,
+                source=getattr(ns, "source", "") or "",
+                interpreter=getattr(ns, "interpreter", "") or "",
+            )
+        )
     except Exception as e:  # noqa: BLE001
         print_json({"error": str(e)})
         raise SystemExit(1) from e
@@ -2749,6 +2755,7 @@ def do_download_list(ns: argparse.Namespace) -> None:
                 include_preview_probe=bool(getattr(ns, "preview", False)),
                 force=bool(getattr(ns, "force", False)),
                 source=getattr(ns, "source", "") or "",
+                interpreter=getattr(ns, "interpreter", "") or "",
             )
         )
     except Exception as e:  # noqa: BLE001
@@ -2777,6 +2784,7 @@ def do_download(ns: argparse.Namespace) -> None:
             uf2=bool(getattr(ns, "uf2", False)),
             force=bool(getattr(ns, "force", False)),
             source=getattr(ns, "source", "") or "",
+            interpreter=getattr(ns, "interpreter", "") or "",
             progress=progress,
             on_url=lambda url: emit_log(f"[mcuctl] downloading {url}"),
         )
@@ -2907,6 +2915,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="where the firmware comes from: micropython.org, or OmniPython's own "
         "releases on GitHub (omnipython-builds). A board that isn't in the chosen source is an error",
     )
+    dlt.add_argument(
+        "--interpreter",
+        choices=("micropython", "circuitpython"),
+        default="",
+        help="only the builds for this interpreter (OmniPython has both)",
+    )
 
     dlt.set_defaults(func=do_download_tree)
 
@@ -2925,6 +2939,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="micropython",
         help="where the firmware comes from: micropython.org, or OmniPython's own "
         "releases on GitHub (omnipython-builds). A board that isn't in the chosen source is an error",
+    )
+    dll.add_argument(
+        "--interpreter",
+        choices=("micropython", "circuitpython"),
+        default="",
+        help="only the builds for this interpreter (OmniPython has both)",
     )
 
     dll.set_defaults(func=do_download_list)
@@ -2951,6 +2971,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="micropython",
         help="where the firmware comes from: micropython.org, or OmniPython's own "
         "releases on GitHub (omnipython-builds). A board that isn't in the chosen source is an error",
+    )
+    dld.add_argument(
+        "--interpreter",
+        choices=("micropython", "circuitpython"),
+        default="",
+        help="only the builds for this interpreter (OmniPython has both)",
     )
     dld.set_defaults(func=do_download)
 

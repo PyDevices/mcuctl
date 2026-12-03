@@ -20,6 +20,8 @@ interface Prefs {
   device: string;
   /** Explicit source — never inferred from MicroPython checkout presence. */
   firmwareSource: "build" | "download";
+  /** Where a download comes from: OmniPython's releases or micropython.org. */
+  downloadSource: "omnipython" | "micropython";
   /** Empty = latest stable release from catalog. */
   downloadVersion: string;
   downloadPreview: boolean;
@@ -84,6 +86,7 @@ export class FirmwarePanel {
     alsoFlashAfterBuild: false,
     device: "",
     firmwareSource: "build",
+    downloadSource: "omnipython",
     downloadVersion: "",
     downloadPreview: false,
     buildPreset: "",
@@ -155,6 +158,9 @@ export class FirmwarePanel {
       if (s.firmwareSource === "build" || s.firmwareSource === "download") {
         this.prefs.firmwareSource = s.firmwareSource;
       }
+      if (s.downloadSource === "omnipython" || s.downloadSource === "micropython") {
+        this.prefs.downloadSource = s.downloadSource;
+      }
       if (typeof s.downloadVersion === "string") {
         this.prefs.downloadVersion = s.downloadVersion;
       }
@@ -180,6 +186,7 @@ export class FirmwarePanel {
     s.reconnectAfterFlash = this.prefs.reconnectAfterFlash;
     s.alsoFlashAfterBuild = this.prefs.alsoFlashAfterBuild;
     s.firmwareSource = this.prefs.firmwareSource;
+    s.downloadSource = this.prefs.downloadSource;
     s.downloadVersion = this.prefs.downloadVersion;
     s.downloadPreview = this.prefs.downloadPreview;
     s.buildPreset = this.prefs.buildPreset;
@@ -393,7 +400,11 @@ export class FirmwarePanel {
         this.savePrefs();
         break;
       case "setSource":
-        await this.setSource(msg.source === "download" ? "download" : "build");
+        if (msg.source === "omnipython" || msg.source === "micropython") {
+          await this.setSource("download", msg.source);
+        } else {
+          await this.setSource(msg.source === "download" ? "download" : "build");
+        }
         break;
       case "download":
         await this.doDownload();
@@ -406,8 +417,19 @@ export class FirmwarePanel {
     }
   }
 
-  private async setSource(source: "build" | "download"): Promise<void> {
+  private async setSource(
+    source: "build" | "download",
+    from?: "omnipython" | "micropython"
+  ): Promise<void> {
     this.prefs.firmwareSource = source;
+    if (from && from !== this.prefs.downloadSource) {
+      // The board list is another source's now: a board is never carried
+      // across to a source that may not have it.
+      this.prefs.downloadSource = from;
+      this.selection = { port: "", board: "", variant: "" };
+      this.prefs.downloadVersion = "";
+      this.prefs.downloadPreview = false;
+    }
     this.downloadedArtifact = undefined;
     this.savePrefs();
     await this.refreshAll();
@@ -466,7 +488,9 @@ export class FirmwarePanel {
 
     if (this.prefs.firmwareSource === "download") {
       try {
-        const t = await this.engine.run<{ ports: any[] }>("download-tree");
+        const t = await this.engine.run<{ ports: any[] }>("download-tree", {
+          source: this.prefs.downloadSource,
+        });
         this.downloadTree = t.ports || [];
         this.tree = this.downloadTree;
       } catch (e: any) {
@@ -528,8 +552,19 @@ export class FirmwarePanel {
         board: this.selection.board,
         variant: this.selection.variant || undefined,
         preview: this.prefs.downloadPreview ? true : undefined,
+        source: this.prefs.downloadSource,
       });
       this.downloadVersions = info.downloads || [];
+      // OmniPython's firmware so far is all pre-releases: "Latest release"
+      // would find nothing, so the newest pre-release is the default there.
+      if (
+        !this.prefs.downloadVersion &&
+        !this.prefs.downloadPreview &&
+        this.downloadVersions.length &&
+        !this.downloadVersions.some((d) => d.channel === "release")
+      ) {
+        this.prefs.downloadPreview = true;
+      }
       if (info.family) {
         this.downloadFamily = info.family;
       }
@@ -745,6 +780,7 @@ export class FirmwarePanel {
       "import json as _j",
       "_d = {}",
       "try:\n import sys\n _d['platform']=sys.platform\n _d['impl']=sys.implementation.name\n _d['build']=getattr(sys.implementation,'_build','')\nexcept Exception: pass",
+      "try:\n import board as _b\n _d['boardId']=_b.board_id\nexcept Exception: pass",
       // Rebuild the boot banner: prefix from implementation name (MP or CP).
       "try:\n import os as _os\n _u=_os.uname()\n _d['machine']=_u.machine\n _impl=_d.get('impl') or 'MicroPython'\n _name='CircuitPython' if str(_impl).lower().startswith('circuit') else 'MicroPython'\n _d['version']=_name+' '+_u.version+' on '+_u.machine\nexcept Exception: pass",
       "try:\n import machine as _m\n _d['freq']=_m.freq()\nexcept Exception: pass",
@@ -772,7 +808,48 @@ export class FirmwarePanel {
   }
 
   /** Apply Detect's suggested port/board/variant when confidence allows. */
+  /**
+   * The OmniPython build that fits what the board runs now, from Detect's
+   * hints: MicroPython's `_build` (ESP32_GENERIC_S3-LCD_7) or CircuitPython's
+   * board_id. Only the OmniPython catalog carries these.
+   */
+  private omnipythonBuildFor(hints: Record<string, unknown>): { port: string; board: string } | undefined {
+    const build = String(hints.build || "").toUpperCase();
+    const boardId = String(hints.boardId || "").toLowerCase();
+    const impl = String(hints.impl || "");
+    let twin: { port: string; board: string } | undefined;
+    for (const p of this.downloadTree) {
+      for (const b of p.boards || []) {
+        const runs = String(b.runs || "");
+        if (!runs) {
+          continue;
+        }
+        const fits =
+          b.interpreter === "circuitpython"
+            ? !!boardId && (runs.toLowerCase() === boardId || runs.toLowerCase().startsWith(boardId + "_"))
+            : !!build && runs.toUpperCase() === build;
+        if (fits && (!impl || b.interpreter === impl)) {
+          return { port: p.port, board: b.board };
+        }
+        if (fits && !twin) {
+          twin = { port: p.port, board: b.board };
+        }
+      }
+    }
+    return twin;
+  }
+
   private applyDetect(res: Record<string, unknown>): void {
+    const hints = ((res as any).mp || {}) as Record<string, unknown>;
+    if (this.prefs.firmwareSource === "download" && this.prefs.downloadSource === "omnipython") {
+      const ours = this.omnipythonBuildFor(hints);
+      if (ours) {
+        this.log(`[mcuctl] the board runs ${hints.build || hints.boardId}: OmniPython's ${ours.board} fits it`);
+        this.selection = { port: ours.port, board: ours.board, variant: "" };
+        this.savePrefs();
+        return;
+      }
+    }
     const m = (res.match || {}) as Record<string, unknown>;
     const conf = String(m.confidence || "");
     const port = String(m.port || "");
@@ -1237,6 +1314,7 @@ export class FirmwarePanel {
       "download",
       {
         board: this.selection.board,
+        source: this.prefs.downloadSource,
         variant: this.selection.variant || undefined,
         version: this.prefs.downloadPreview
           ? undefined
@@ -1328,7 +1406,7 @@ export class FirmwarePanel {
       void vscode.window.showWarningMessage(`Flashing is not supported for '${port}'.`);
       return;
     }
-    if (downloadMode && !["esp32", "rp2", "samd"].includes(port)) {
+    if (downloadMode && !["esp32", "rp2", "samd", "stm32"].includes(port)) {
       void vscode.window.showWarningMessage(`Flashing is not supported for '${port}'.`);
       return;
     }
@@ -1356,7 +1434,7 @@ export class FirmwarePanel {
     if (connected && (connected === device || !isSerial)) {
       wasConnected = true;
       try {
-        if (port === "rp2" || port === "samd") {
+        if (port === "rp2" || port === "samd" || port === "stm32") {
           this.log("[mcuctl] rebooting board into bootloader…");
           try {
             await this.bridge.request("bootloader", {});

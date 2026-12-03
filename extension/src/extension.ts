@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { FirmwareEngine } from "./firmware/engine";
 import { ActivityLog } from "./activityLog";
 import { adoptLegacyStateDir } from "./legacyState";
 import { AgentRpcServer } from "./agent/AgentRpcServer";
@@ -642,6 +643,95 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const res = await bridge.request<{ output: string }>("romfs_query");
       log.appendLine(res.output || "(no output)");
       log.show(true);
+    }),
+    vscode.commands.registerCommand("mcuctl.wifiStatus", async () => {
+      if (!(await ensureConnected())) {
+        return;
+      }
+      const res = await bridge.request("wifi_status");
+      log.appendLine(JSON.stringify(res, null, 2));
+      log.show(true);
+    }),
+    vscode.commands.registerCommand("mcuctl.partitionTable", async () => {
+      if (!(await ensureConnected())) {
+        return;
+      }
+      const res = await bridge.request<{ partitions: Array<Record<string, any>> }>("partition_table");
+      const hex = (n: number) => "0x" + Number(n).toString(16);
+      for (const p of res.partitions || []) {
+        log.appendLine(
+          `${String(p.label).padEnd(12)} type ${p.type} sub ${String(p.subtype).padEnd(3)} at ${hex(p.offset).padEnd(10)} ` +
+            `${Math.round(p.size / 1024)} KB${p.encrypted ? " (encrypted)" : ""}`
+        );
+      }
+      log.show(true);
+    }),
+    vscode.commands.registerCommand("mcuctl.clean", async () => {
+      if (!(await ensureConnected())) {
+        return;
+      }
+      const plan = await bridge.request<{ matched: Array<{ path: string; isDir: boolean }>; patterns: string[] }>(
+        "fs_clean",
+        { path: "/", dry_run: true }
+      );
+      if (!plan.matched?.length) {
+        void vscode.window.showInformationMessage(`Nothing to clean (looked for ${plan.patterns.join(", ")}).`);
+        return;
+      }
+      const list = plan.matched.map((m) => m.path + (m.isDir ? "/" : ""));
+      const ok = await vscode.window.showWarningMessage(
+        `Delete ${list.length} from the board?`,
+        { modal: true, detail: list.join("\n") },
+        "Delete"
+      );
+      if (ok !== "Delete") {
+        return;
+      }
+      const res = await bridge.request<{ removed: string[]; errors: Array<{ path: string; error: string }> }>(
+        "fs_clean",
+        { path: "/", dry_run: false }
+      );
+      for (const r of res.removed || []) {
+        log.appendLine(`removed ${r}`);
+      }
+      for (const e of res.errors || []) {
+        log.appendLine(`couldn't remove ${e.path}: ${e.error}`);
+      }
+      void vscode.window.showInformationMessage(
+        `Removed ${res.removed?.length || 0}` + (res.errors?.length ? `; ${res.errors.length} couldn't be removed (see the log)` : "")
+      );
+      await ftpProvider.refresh().catch(() => undefined);
+    }),
+    vscode.commands.registerCommand("mcuctl.usbRestart", async () => {
+      const engine = new FirmwareEngine(context.extensionPath);
+      const state = await engine.cli<{ usable: boolean; reason?: string }>(["usb-restart", "--status"]).catch(
+        (e: any) => ({ usable: false, reason: String(e?.message || e) })
+      );
+      if (!state.usable) {
+        void vscode.window.showWarningMessage(`USB restart isn't available here: ${state.reason}`);
+        return;
+      }
+      const listed = await engine.cli<{ devices: Array<{ instanceId: string; name: string; status: string }> }>([
+        "usb-restart",
+        "--list",
+      ]);
+      const pick = await vscode.window.showQuickPick(
+        (listed.devices || []).map((d) => ({ label: d.name || d.instanceId, description: d.status, detail: d.instanceId })),
+        { title: "Restart which board's USB?" }
+      );
+      if (!pick) {
+        return;
+      }
+      const res = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: `Restarting ${pick.label}'s USB…` },
+        () => engine.cli<{ ok?: boolean; error?: string; status?: string }>(["usb-restart", "--instance", pick.detail])
+      );
+      log.appendLine(JSON.stringify(res, null, 2));
+      if (res.ok) {
+        void vscode.window.showInformationMessage(`${pick.label}'s USB restarted; connect when its port is back.`);
+      } else {
+        void vscode.window.showErrorMessage(`USB restart failed: ${res.error || res.status}`);
+      }
     }),
     vscode.commands.registerCommand("mcuctl.hashRemote", async () => {
       if (!(await ensureConnected())) {

@@ -156,6 +156,22 @@
         "title": "MCU Control: Hash Board File"
       },
       {
+        "command": "mcuctl.wifiStatus",
+        "title": "MCU Control: Wi-Fi Status"
+      },
+      {
+        "command": "mcuctl.partitionTable",
+        "title": "MCU Control: Partition Table"
+      },
+      {
+        "command": "mcuctl.clean",
+        "title": "MCU Control: Clean Up Board Debris…"
+      },
+      {
+        "command": "mcuctl.usbRestart",
+        "title": "MCU Control: Restart a Board's USB (Windows)…"
+      },
+      {
         "command": "mcuctl.enableWifiAccess",
         "title": "MCU Control: Enable Wi-Fi Access…"
       },

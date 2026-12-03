@@ -248,3 +248,53 @@ class DownloadTests(Isolated):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BoardNameTests(Isolated):
+    """--board takes a board's name as well as a build id."""
+
+    def setUp(self):
+        super().setUp()
+        self.cat = self.catalog(Network([release("v0.8.0")]))
+
+    def test_a_board_listed_in_a_label_finds_its_build(self):
+        self.assertEqual(fd.resolve_board("T-HMI", self.cat)["board"], "mp-s3-octal")
+        self.assertEqual(fd.resolve_board("thmi", self.cat)["board"], "mp-s3-octal")
+
+    def test_each_side_of_an_and_is_a_name(self):
+        self.assertEqual(fd.resolve_board("ESP32-P4-WIFI6-DEV-KIT", self.cat)["board"], "mp-p4-devkit")
+
+    def test_the_build_id_still_works(self):
+        self.assertEqual(fd.resolve_board("MP-S3-OCTAL", self.cat)["board"], "mp-s3-octal")
+
+    def test_a_name_that_fits_several_builds_is_an_error_listing_them(self):
+        cat = self.cat + [{**self.cat[0], "board": "cp-s3-octal", "interpreter": "circuitpython",
+                           "title": next(b for b in self.cat if b["board"] == "mp-s3-octal")["title"],
+                           "model": next(b for b in self.cat if b["board"] == "mp-s3-octal")["title"]}]
+        with self.assertRaisesRegex(RuntimeError, r"names 2 boards: (?=.*CircuitPython \(cp-s3-octal\))(?=.*MicroPython \(mp-s3-octal\))"):
+            fd.resolve_board("T-HMI", cat)
+        self.assertEqual(fd.resolve_board("T-HMI", cat, interpreter="circuitpython")["board"], "cp-s3-octal")
+
+    def test_part_of_a_title_matches_when_no_name_does(self):
+        self.assertEqual(fd.resolve_board("Display Shield", self.cat)["board"], "mp-giga-shield")
+
+    def test_no_match_is_none(self):
+        self.assertIsNone(fd.resolve_board("ESP32_GENERIC_S3", self.cat))
+
+    def test_download_list_takes_a_name(self):
+        out = fd.list_board("Feather RP2040", catalog=self.cat, source="omnipython",
+                            fetch=Network([release("v0.8.0")]))
+        self.assertEqual(out["board"], "cp-feather-rp2040")
+        self.assertEqual(out["interpreter"], "circuitpython")
+
+
+class RunningBoardTests(Isolated):
+    def test_a_micropython_build_string_finds_its_board(self):
+        cat = self.catalog(Network([release("v0.8.0")]))
+        build = next(b for b in cat if b["board"] == "mp-s3-octal")
+        found = fd.match_running(cat, build=f"{build['build_board']}-{build['build_variant']}")
+        self.assertEqual([b["board"] for b in found], ["mp-s3-octal"])
+
+    def test_nothing_running_matches_nothing(self):
+        cat = self.catalog(Network([release("v0.8.0")]))
+        self.assertEqual(fd.match_running(cat), [])

@@ -38,11 +38,18 @@ export const BROWSER_COMMANDS = [
   "mcuctl.df",
   "mcuctl.romfsQuery",
   "mcuctl.hashRemote",
+  "mcuctl.softReboot",
+  "mcuctl.mount",
+  "mcuctl.umount",
+  "mcuctl.wifiStatus",
+  "mcuctl.partitionTable",
+  "mcuctl.clean",
+  "mcuctl.usbRestart",
 ];
 
 /** The menu's names for what a command does here, where that differs from VS Code. */
 export const BROWSER_COMMAND_TITLES: Record<string, string> = {
-  "mcuctl.openFirmware": "Flash Firmware (esptool)…",
+  "mcuctl.openFirmware": "Flash Firmware…",
 };
 
 /** What the panel last said about the board (its "state" message). */

@@ -343,28 +343,76 @@ class FakeCatalog:
         ]
         self.downloaded: list[str] = []
 
-    def catalog_tree(self, force=False):
+        #: What each source has: micropython.org's one board, and OmniPython's.
+        self.sources = {"micropython": [self.entry], "omnipython": []}
+        self.contents: dict[str, bytes] = {}
+        self.asked_sources: list[str] = []
+
+    def catalog_tree(self, force=False, source=""):
+        self.asked_sources.append(source)
         return {"ports": [{"port": "rp2", "flasher": "uf2", "boards": [{"board": "RPI_PICO"}]}]}
 
-    def find_board(self, board, force=False):
-        return self.entry if board.upper() == "RPI_PICO" else None
+    def load_catalog(self, force=False, source=""):
+        self.asked_sources.append(source)
+        return list(self.sources[source or "micropython"])
+
+    def find_board(self, board, catalog=None, force=False):
+        return next((b for b in catalog if b["board"].upper() == board.upper()), None)
+
+    def board_label(self, b):
+        return f"{b['title']} ({b['board']})"
+
+    def match_running(self, catalog, build="", board_id="", interpreter=""):
+        from mcuctl import firmware_download
+
+        return firmware_download.match_running(catalog, build=build, board_id=board_id, interpreter=interpreter)
 
     def board_files(self, entry, force=False):
-        return list(self.files)
+        return list(entry.get("files", self.files))
 
     def flashable_files(self, entry, files):
-        return [f for f in files if f["kind"] == "uf2"]
+        return [f for f in files if f["kind"] in ("uf2", "bin", "dfu")]
 
     def preferred_artifact_kind(self, entry):
         return "uf2"
 
-    def download_file(self, url, progress=None):
+    def download_file(self, url, progress=None, name=""):
         self.downloaded.append(url)
-        path = self.cache / url.rsplit("/", 1)[-1]
-        path.write_bytes(uf2_image())
+        path = self.cache / (name or url.rsplit("/", 1)[-1])
+        data = self.contents.get(url, uf2_image())
+        path.write_bytes(data)
         if progress:
-            progress(len(uf2_image()), len(uf2_image()))
+            progress(len(data), len(data))
         return path
+
+    @staticmethod
+    def _sha256(path):
+        import hashlib
+
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def padded_p4() -> bytes:
+    """CircuitPython's P4 release image: 0xFF from 0x0, the bootloader at 0x2000."""
+    return b"\xff" * 0x2000 + combined(0x12)
+
+
+def omni_entry(board, title, interpreter, port, build_board, build_variant="", files=()):
+    return {
+        "source": "omnipython-builds", "board": board, "title": title, "port": port,
+        "family": "", "info_url": "https://github.com/PyDevices/omnipython-builds/releases",
+        "variants": {}, "interpreter": interpreter, "build_board": build_board,
+        "build_variant": build_variant, "files": list(files),
+    }
+
+
+def omni_file(name, kind, offset, sha="", role="flash", version="staged-final-20261202"):
+    return {
+        "name": name, "version": version, "date": "202612021150",
+        "url": f"https://github.com/PyDevices/omnipython-builds/releases/download/{version}/{name}",
+        "kind": kind, "variant": "", "channel": "preview", "offset": offset, "sha256": sha,
+        "role": role, "release": "OmniPython firmware 0.8.2 (2026-12-02)",
+    }
 
 
 class CatalogMethodTests(unittest.TestCase):
@@ -383,8 +431,20 @@ class CatalogMethodTests(unittest.TestCase):
         self.assertEqual(info["preferred"], "uf2")
 
     def test_an_unknown_board_is_refused(self):
-        with self.assertRaisesRegex(webflash.Refused, "isn't in the firmware catalog"):
+        with self.assertRaisesRegex(webflash.Refused, "isn't in micropython.org's catalog"):
             self.h.flasher.board({"board": "NOPE"})
+
+    def test_a_board_missing_from_the_named_source_is_never_found_in_the_other(self):
+        with self.assertRaisesRegex(webflash.Refused, "isn't in OmniPython's releases"):
+            self.h.flasher.board({"board": "RPI_PICO", "source": "omnipython"})
+        self.assertEqual(self.cat.asked_sources, ["omnipython"])
+
+    def test_the_catalog_reads_the_source_the_page_names(self):
+        tree = self.h.flasher.catalog({"source": "omnipython"})
+        self.assertEqual(tree["source"], "omnipython")
+        self.assertEqual(self.cat.asked_sources, ["omnipython"])
+        with self.assertRaisesRegex(webflash.Refused, "unknown firmware source"):
+            self.h.flasher.catalog({"source": "elsewhere"})
 
     def test_fetch_downloads_only_a_url_the_catalog_lists(self):
         with self.assertRaisesRegex(webflash.Refused, "isn't one of RPI_PICO's firmware files"):
@@ -539,3 +599,105 @@ class EngineWithFakeEsptoolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OmnipythonSourceTests(unittest.TestCase):
+    """The page's OmniPython choice: offsets, checksums, DFU sets, the connected board."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cache = Path(tmp.name)
+        self.cat = FakeCatalog(self.cache)
+
+    def harness(self, sidecar=None, connected=""):
+        h = Harness(sidecar, connected=connected)
+        h.flasher.catalog_module = self.cat
+        return h
+
+    def add(self, entry, data: dict[str, bytes]):
+        self.cat.sources["omnipython"].append(entry)
+        for f in entry["files"]:
+            self.cat.contents[f["url"]] = data.get(f["name"], b"")
+
+    def test_a_padded_p4_release_image_goes_at_the_offset_its_release_names(self):
+        import hashlib
+
+        image = padded_p4()
+        f = omni_file("omnipython-cp-p4.bin", "bin", "0x0", hashlib.sha256(image).hexdigest())
+        self.add(omni_entry("cp-p4-devkit", "ESP32-P4-WIFI6-DEV-KIT", "circuitpython", "esp32",
+                            "waveshare_esp32p4_wifi6_dev_kit", files=[f]), {f["name"]: image})
+        h = self.harness()
+        res = h.flasher.fetch(h.ws, {"board": "cp-p4-devkit", "url": f["url"], "source": "omnipython"})
+        self.assertEqual(res["offset"], "0x0")
+        with mock.patch.object(webflash, "run_engine", side_effect=engine_ok()) as run:
+            out = h.flasher.flash(h.ws, {"device": "COM9"})
+        self.assertTrue(out["ok"], out)
+        argv = run.call_args[0][0]
+        self.assertEqual(argv[argv.index("--offset") + 1], "0x0")
+        self.assertEqual(argv[argv.index("--family") + 1], "esp32p4")
+
+    def test_a_release_offset_that_disagrees_with_the_image_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "p4.bin"
+            p.write_bytes(combined(0x12))
+            with self.assertRaisesRegex(webflash.Refused, "release says 0x0"):
+                webflash.check_image(p, "p4.bin", "0x0")
+            self.assertEqual(webflash.check_image(p, "p4.bin", "0x2000"), ("esp32p4", "0x2000"))
+
+    def test_a_download_that_isnt_the_published_file_is_refused(self):
+        f = omni_file("omnipython-mp-s3.bin", "bin", "0x0", "0" * 64)
+        self.add(omni_entry("mp-s3-lcd7", "ESP32-S3-Touch-LCD-7", "micropython", "esp32",
+                            "ESP32_GENERIC_S3", "LCD_7", files=[f]), {f["name"]: combined(0x09)})
+        h = self.harness()
+        with self.assertRaisesRegex(webflash.Refused, "but the release lists"):
+            h.flasher.fetch(h.ws, {"board": "mp-s3-lcd7", "url": f["url"], "source": "omnipython"})
+
+    def test_a_dfu_set_is_fetched_whole_and_written_over_dfu(self):
+        stem = "omnipython-mp-arduino_giga-display_shield-staged-final-20261202"
+        files = [
+            omni_file(f"{stem}.firmware0-at-0x08040000.bin", "dfu", "0x8040000"),
+            omni_file(f"{stem}.firmware1-at-0x90F00000.bin", "dfu", "0x90f00000", role="wifi"),
+            omni_file(f"{stem}.romfs-at-0x90B00000.img", "dfu", "0x90b00000", role="romfs"),
+            omni_file(f"{stem.replace('1202', '1126')}.firmware0-at-0x08040000.bin", "dfu", "0x8040000",
+                      version="staged-final-20261126"),
+        ]
+        self.add(omni_entry("mp-giga-shield", "Arduino GIGA R1 WiFi + GIGA Display Shield", "micropython",
+                            "stm32", "ARDUINO_GIGA", "DISPLAY_SHIELD", files=files), {})
+        sidecar = FakeSidecar([[]], platform="'pyboard'")
+        h = self.harness(sidecar, connected="COM118")
+        res = h.flasher.fetch(h.ws, {"board": "mp-giga-shield", "url": files[0]["url"], "source": "omnipython"})
+        self.assertEqual(len(res["files"]), 3, res)
+        self.assertEqual(len(self.cat.downloaded), 3)
+        with mock.patch.object(webflash, "run_engine", side_effect=engine_ok()) as run:
+            out = h.flasher.flash(h.ws, {})
+        self.assertTrue(out["ok"], out)
+        self.assertTrue(out["reconnect"])
+        argv = run.call_args[0][0]
+        self.assertEqual(argv[argv.index("--port") + 1], "stm32")
+        self.assertTrue(argv[argv.index("--artifact") + 1].endswith(".firmware0-at-0x08040000.bin"))
+        self.assertLess(sidecar.calls.index("bootloader"), sidecar.calls.index("disconnect"))
+
+    def test_the_connected_board_finds_its_build_then_its_twin(self):
+        self.add(omni_entry("mp-s3-lcd7", "ESP32-S3-Touch-LCD-7", "micropython", "esp32",
+                            "ESP32_GENERIC_S3", "LCD_7"), {})
+        self.add(omni_entry("cp-s3-lcd7", "ESP32-S3-Touch-LCD-7", "circuitpython", "esp32",
+                            "waveshare_esp32s3_touch_lcd_7"), {})
+        self.add(omni_entry("mp-s3-octal", "ESP32-S3 with octal PSRAM", "micropython", "esp32",
+                            "ESP32_GENERIC_S3", "SPIRAM_OCT"), {})
+        sidecar = FakeSidecar([[]], platform="('micropython', 'ESP32_GENERIC_S3-LCD_7', '')")
+        h = self.harness(sidecar, connected="COM17")
+        out = h.flasher.match({})
+        self.assertEqual([m["board"] for m in out["matches"]], ["mp-s3-lcd7", "cp-s3-lcd7"])
+        self.assertEqual(out["build"], "ESP32_GENERIC_S3-LCD_7")
+
+    def test_no_board_connected_matches_nothing_and_asks_nothing(self):
+        h = self.harness()
+        self.assertEqual(h.flasher.match({})["matches"], [])
+        self.assertEqual(h.sidecar.calls, [])
+
+    def test_a_micropython_org_board_names_the_omnipython_builds_of_it(self):
+        self.add(omni_entry("mp-pico", "Raspberry Pi Pico", "micropython", "rp2", "RPI_PICO"), {})
+        h = self.harness()
+        info = h.flasher.board({"board": "RPI_PICO"})
+        self.assertEqual([b["board"] for b in info["omnipython"]], ["mp-pico"])
