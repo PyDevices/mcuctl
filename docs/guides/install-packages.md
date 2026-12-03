@@ -42,6 +42,13 @@ packages after it still land; the last line lists what was left out, so you can
 free some space or install less and run it again. `--index` looks for the package on
 that index alone; what it needs from micropython-lib still comes from there.
 
+A package with a native module, as pygraphics has, goes on as the build for
+the board's architecture, read from the board's `sys.implementation._mpy`, and
+the output says so: `Installing pygraphics native, built for rv32imc (.mpy
+6.3)`. A board none fits gets the Python package, with `No native pygraphics
+for this MicroPython (...): installing the Python one`. Whichever goes on
+replaces the other's files.
+
 To let the board install for itself, put `omip.py` on it:
 
 ```bash

@@ -566,6 +566,93 @@ class MicroPythonRules(Base):
         self.assertEqual(self.on_board(), {})
 
 
+def native_mpy(arch: str, version: int = 6, sub: int = 3) -> int:
+    """A board's sys.implementation._mpy for native code of ``arch``."""
+    return version | (sub | omip.ARCHS.index(arch) << 2) << 8
+
+
+class NativeBuilds(Base):
+    """A package with a native module installs the build that fits the board, or its Python files."""
+
+    def setUp(self):
+        super().setUp()
+        self.native = {}
+        for arch in ("xtensawin", "armv6m", "armv7emsp"):
+            data = arch.encode()
+            short = hashlib.sha256(data).hexdigest()[:8]
+            blob = self.ours_root / "file" / short[:2] / short
+            blob.parent.mkdir(parents=True, exist_ok=True)
+            blob.write_bytes(data)
+            self.native[arch] = [["gfx/__init__.mpy", short], ["gfx/_font.mpy", self.font_hash()]]
+        add_package(
+            self.ours_root, "6", "gfx",
+            {"gfx/__init__.mpy": b"python", "gfx/_draw.mpy": b"draw", "gfx/_font.mpy": b"font"},
+            native={"6.3": self.native},
+        )
+
+    def font_hash(self) -> str:
+        short = hashlib.sha256(b"font").hexdigest()[:8]
+        blob = self.ours_root / "file" / short[:2] / short
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(b"font")
+        return short
+
+    def test_the_build_for_the_boards_architecture_goes_on(self):
+        self.board.mpy = native_mpy("xtensawin")
+        result = self.session.omip_install(["gfx"])
+        self.assertIn("Installing gfx native, built for xtensawin (.mpy 6.3)", result["output"])
+        self.assertEqual(self.on_board(), {"/lib/gfx/__init__.mpy": b"xtensawin", "/lib/gfx/_font.mpy": b"font"})
+        self.assertEqual(result["channel"], "6")
+
+    def test_an_arm_board_takes_the_newest_arm_build_it_loads(self):
+        self.board.mpy = native_mpy("armv7emdp")
+        result = self.session.omip_install(["gfx"])
+        self.assertIn("built for armv7emsp", result["output"])
+        self.assertEqual(self.on_board()["/lib/gfx/__init__.mpy"], b"armv7emsp")
+
+    def test_with_no_build_that_fits_the_python_goes_on_and_it_says_so(self):
+        self.board.mpy = native_mpy("rv32imc")
+        result = self.session.omip_install(["gfx"])
+        self.assertIn("No native gfx for this MicroPython (rv32imc, .mpy 6.3): installing the Python one", result["output"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/gfx/__init__.mpy", "/lib/gfx/_draw.mpy", "/lib/gfx/_font.mpy"])
+        self.assertEqual(self.on_board()["/lib/gfx/__init__.mpy"], b"python")
+
+    def test_another_sub_version_gets_the_python(self):
+        self.board.mpy = native_mpy("xtensawin", sub=2)
+        result = self.session.omip_install(["gfx"])
+        self.assertIn("No native gfx for this MicroPython (xtensawin, .mpy 6.2)", result["output"])
+
+    def test_a_board_without_native_code_gets_the_python(self):
+        result = self.session.omip_install(["gfx"])
+        self.assertIn("No native gfx for this MicroPython (no native code, .mpy 6.0)", result["output"])
+
+    def test_the_python_files_go_when_the_native_build_replaces_them(self):
+        self.board.mpy = native_mpy("rv32imc")
+        self.session.omip_install(["gfx"])
+        self.board.mpy = native_mpy("xtensawin")
+        self.session.omip_install(["gfx"])
+        self.assertEqual(self.on_board(), {"/lib/gfx/__init__.mpy": b"xtensawin", "/lib/gfx/_font.mpy": b"font"})
+        self.assertEqual(self.records()["gfx"], ["1.0", "/lib/gfx/__init__.mpy", "/lib/gfx/_font.mpy"])
+
+    def test_a_native_only_package_with_no_build_that_fits_stops_before_a_write(self):
+        add_package(self.ours_root, "6", "pngcodec", {}, native={"6.3": {"xtensawin": self.native["xtensawin"]}})
+        self.board.mpy = native_mpy("rv32imc")
+        with self.assertRaisesRegex(omip.OmipError, "No native pngcodec for this MicroPython .rv32imc, .mpy 6.3., and it has no Python version. It's built for xtensawin"):
+            self.session.omip_install(["pngcodec"])
+        self.assertEqual(self.on_board(), {})
+
+
+    def test_a_native_only_package_another_needs_is_skipped_when_none_fits(self):
+        add_package(self.ours_root, "6", "pngcodec", {}, native={"6.3": {"xtensawin": [["pngcodec.mpy", self.font_hash()]]}})
+        add_package(self.ours_root, "6", "draws", {"draws.mpy": b"draws"}, deps=[["pngcodec", "latest"]])
+        self.board.mpy = native_mpy("rv32imc")
+        result = self.session.omip_install(["draws"])
+        self.assertIn("Skipping pngcodec: no native build for this MicroPython (rv32imc, .mpy 6.3), and it has no Python version", result["output"])
+        self.assertEqual(self.on_board(), {"/lib/draws.mpy": b"draws"})
+        self.board.mpy = native_mpy("xtensawin")
+        self.session.omip_install(["draws"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/draws.mpy", "/lib/pngcodec.mpy"])
+
 class CircuitPython(Base):
     """The board's CircuitPython rules, through the drive or over serial."""
 

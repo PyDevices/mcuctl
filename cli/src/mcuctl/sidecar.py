@@ -3986,6 +3986,7 @@ print(repr(_out))
             if circuitpython:
                 major = int(t.eval("sys.implementation.version[0]"))
                 channel = omip.channel_for(interpreter, mpy, cp_major=major)
+                board_mpy = 0
                 # The drive is the computer's while the board has it read-only.
                 t.exec("import storage")
                 if t.eval("storage.getmount('/').readonly"):
@@ -4002,7 +4003,9 @@ print(repr(_out))
                         )
             else:
                 major = None
-                mpy_version = int(t.eval("getattr(sys.implementation, '_mpy', 0) & 0xFF") or 0) if mpy else None
+                # The .mpy version, and the architecture of native code the board loads.
+                board_mpy = int(t.eval("getattr(sys.implementation, '_mpy', 0)") or 0)
+                mpy_version = board_mpy & 0xFF if mpy else None
                 channel = omip.channel_for(interpreter, mpy, mpy_version=mpy_version)
             # What the firmware has frozen in isn't copied, as omip on the board
             # leaves it out: a frozen module runs ahead of a copy in /lib.
@@ -4079,6 +4082,7 @@ print(repr(_out))
                 plan = omip.Plan(
                     str(channel), resolved_target, seen=seen, firmware=firmware,
                     interpreter=interpreter, cp_major=major, read_record=read_record,
+                    mpy=board_mpy,
                 )
                 omip.walk(plan, name, version or None, indexes)
                 for line in plan.logs:
