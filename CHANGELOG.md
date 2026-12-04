@@ -1,3 +1,7 @@
+## v0.3.0 (2026-12-04)
+
+- omip and put: wait 60 s for each write and hash on a slow flash, not 10 (#306)
+
 ## v0.2.3.dev5 (2026-12-04)
 
 - omip: a package that needs a newer OmniPython than the board runs stops before a file is copied (#303)
