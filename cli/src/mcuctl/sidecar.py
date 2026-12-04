@@ -392,6 +392,35 @@ def friendly_follow_timeout_message(detail: str, timeout: Optional[float]) -> st
     )
 
 
+#: How long a transfer waits on one write, hash or listing before it calls the
+#: board silent, in seconds. mpremote's 10 s is short for a filesystem that is
+#: erasing flash: littlefs can take longer than that to find space for a write
+#: on a mostly full ESP32 partition (mcuctl#304).
+TRANSFER_EXEC_TIMEOUT_SECS = 60.0
+
+
+@contextlib.contextmanager
+def _patient_exec(t: Any, timeout: float = TRANSFER_EXEC_TIMEOUT_SECS):
+    """Let each ``exec`` on ``t`` wait ``timeout`` seconds for the board, not 10."""
+    original = getattr(t, "exec_raw", None)
+    if original is None:
+        yield
+        return
+
+    def exec_raw(command, timeout=timeout, data_consumer=None):
+        return original(command, timeout=timeout, data_consumer=data_consumer)
+
+    before = vars(t).get("exec_raw")
+    t.exec_raw = exec_raw
+    try:
+        yield
+    finally:
+        if before is None:
+            vars(t).pop("exec_raw", None)
+        else:
+            t.exec_raw = before
+
+
 def usb_link_dead(serial: Any, wait: float = 1.5) -> bool:
     """True when a board's own USB port has stopped taking what the host sends.
 
@@ -2480,7 +2509,8 @@ class Session:
         def op(t):
             self._pm_enter(t)
             try:
-                result = fn(t)
+                with _patient_exec(t):
+                    result = fn(t)
             except Exception as e:
                 try:
                     report = self._pm_exit(self.transport or t)
