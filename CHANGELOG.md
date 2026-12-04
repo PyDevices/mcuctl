@@ -1,3 +1,7 @@
+## v0.2.3.dev5 (2026-12-04)
+
+- omip: a package that needs a newer OmniPython than the board runs stops before a file is copied (#303)
+
 ## v0.2.3.dev4 (2026-12-03)
 
 - omip: a package's native build for the board's architecture, or its Python (#301)
