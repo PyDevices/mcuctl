@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Brad Barnett
+#
+# SPDX-License-Identifier: MIT
+
 """A transfer's writes and hashes wait longer than mpremote's 10 s (mcuctl#304)."""
 
 from __future__ import annotations
@@ -36,9 +40,8 @@ class PatientExecTests(unittest.TestCase):
 
     def test_restores_after_an_error(self):
         t = FakeTransport()
-        with self.assertRaises(RuntimeError):
-            with _patient_exec(t):
-                raise RuntimeError("boom")
+        with self.assertRaises(RuntimeError), _patient_exec(t):
+            raise RuntimeError("boom")
         self.assertNotIn("exec_raw", vars(t))
 
 
