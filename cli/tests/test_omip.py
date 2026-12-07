@@ -20,13 +20,13 @@ import json
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path
 from unittest import mock
 
 from mcuctl import omip
-from mcuctl.cli import build_parser, cmd_omip
+from mcuctl.cli import SidecarClient, build_parser, cmd_omip
 from mpremote.transport import TransportExecError
 from test_helpers import _load_sidecar
 
@@ -927,12 +927,64 @@ class PlainMip(Base):
         )
 
 
+class Progress(Base):
+    """A big install over serial runs for minutes, so its log lines go to the
+    computer as they happen, not only in the result at the end."""
+
+    def test_each_line_is_sent_as_it_is_logged(self):
+        result = self.session.omip_install(["ourble"])
+        sent = [c.args[1]["line"] for c in self.mod._notify.call_args_list if c.args[0] == "omip_log"]
+        self.assertEqual(sent, result["output"].split("\n"))
+        self.assertTrue(any(line.startswith("Copying: /lib/ourhelper.mpy") for line in sent))
+
+    def test_the_sidecar_client_passes_notes_on_while_it_waits(self):
+        client = SidecarClient.__new__(SidecarClient)
+        client._id = 0
+        client.proc = mock.Mock()
+        client.proc.stdout = io.StringIO(
+            json.dumps({"type": "notify", "method": "omip_log", "params": {"line": "Copying: /lib/a.mpy"}}) + "\n"
+            + json.dumps({"type": "result", "id": 1, "result": {"output": "Copying: /lib/a.mpy"}}) + "\n"
+        )
+        notes = []
+        result = client.call("omip_install", {}, on_notify=lambda m, p: notes.append((m, p)))
+        self.assertEqual(notes, [("omip_log", {"line": "Copying: /lib/a.mpy"})])
+        self.assertEqual(result, {"output": "Copying: /lib/a.mpy"})
+
+    def test_the_cli_prints_them_to_stderr(self):
+        ns = build_parser().parse_args(["omip", "ourble"])
+
+        class Client:
+            def call(self, method, params=None, on_notify=None):
+                on_notify("mip_progress", {"package": "ourble", "phase": "start"})
+                on_notify("omip_log", {"line": "Copying: /lib/a.mpy from http://x/a.mpy"})
+                on_notify("transfer_progress", {"path": "/lib/a.mpy", "done": 10, "total": 20})
+                on_notify("transfer_progress", {"path": "/lib/a.mpy", "done": 20, "total": 20})
+                return {}
+
+        err = io.StringIO()
+        with (
+            mock.patch("mcuctl.cli.get_client", return_value=(Client(), "tcp")),
+            mock.patch("mcuctl.cli.ensure_device"),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(err),
+        ):
+            ns.func(ns)
+        self.assertEqual(
+            err.getvalue().splitlines(),
+            [
+                "mcuctl omip: looking up ourble and what it needs",
+                "mcuctl omip: Copying: /lib/a.mpy from http://x/a.mpy",
+                "mcuctl omip: Writing: /lib/a.mpy",
+            ],
+        )
+
+
 class Cli(unittest.TestCase):
     class Client:
         def __init__(self):
             self.calls = []
 
-        def call(self, method, params=None):
+        def call(self, method, params=None, on_notify=None):
             self.calls.append((method, params))
             return {}
 

@@ -242,7 +242,17 @@ def _tee_reset_clock(
 
 
 class RpcClient:
-    def call(self, method: str, params: Optional[dict] = None) -> Any:
+    def call(
+        self,
+        method: str,
+        params: Optional[dict] = None,
+        on_notify: Optional[Callable[[str, dict], None]] = None,
+    ) -> Any:
+        """Ask the session for ``method`` and return its result.
+
+        ``on_notify`` gets each note the session sends while it works, such as
+        an install's progress, where the session passes them on.
+        """
         raise NotImplementedError
 
     def stream_repl(
@@ -301,7 +311,14 @@ class TcpClient(RpcClient):
         self.port = port
         self._id = 0
 
-    def call(self, method: str, params: Optional[dict] = None) -> Any:
+    def call(
+        self,
+        method: str,
+        params: Optional[dict] = None,
+        on_notify: Optional[Callable[[str, dict], None]] = None,
+    ) -> Any:
+        # The extension's session answers with one line and sends its notes
+        # to the editor, so on_notify hears nothing here.
         self._id += 1
         req = {"id": self._id, "method": method, "params": params or {}}
         with socket.create_connection((self.host, self.port), timeout=self.call_timeout) as s:
@@ -656,7 +673,12 @@ class SidecarClient(RpcClient):
         thread.join(timeout=2)
         return "".join(self._stderr_lines)
 
-    def call(self, method: str, params: Optional[dict] = None) -> Any:
+    def call(
+        self,
+        method: str,
+        params: Optional[dict] = None,
+        on_notify: Optional[Callable[[str, dict], None]] = None,
+    ) -> Any:
         assert self.proc.stdin and self.proc.stdout
         self._id += 1
         self.proc.stdin.write(json.dumps({"id": self._id, "method": method, "params": params or {}}) + "\n")
@@ -666,7 +688,11 @@ class SidecarClient(RpcClient):
             if not line:
                 raise RuntimeError(f"sidecar closed: {self._stderr_text()}")
             msg = _sidecar_message(line)
-            if msg is None or msg.get("type") == "notify":
+            if msg is None:
+                continue
+            if msg.get("type") == "notify":
+                if on_notify is not None:
+                    on_notify(str(msg.get("method") or ""), msg.get("params") or {})
                 continue
             if msg.get("id") != self._id:
                 continue
@@ -1836,6 +1862,31 @@ def cmd_mip(ns: argparse.Namespace) -> None:
             client.close()
 
 
+class _OmipProgress:
+    """Prints an install's progress to stderr as it happens.
+
+    Over serial a file takes a second or two to check and as long to copy, so
+    a few packages and their dependencies run for minutes. Without these
+    lines that looks the same as a board that stopped answering.
+    """
+
+    def __init__(self) -> None:
+        self.writing: set[str] = set()
+
+    def __call__(self, method: str, params: dict) -> None:
+        if method == "mip_progress" and params.get("phase") == "start":
+            self._say(f"looking up {params.get('package')} and what it needs")
+        elif method == "omip_log" and params.get("line"):
+            self._say(str(params["line"]))
+        elif method == "transfer_progress" and params.get("path") not in self.writing:
+            self.writing.add(params.get("path"))
+            self._say(f"Writing: {params.get('path')}")
+
+    @staticmethod
+    def _say(text: str) -> None:
+        print(f"mcuctl omip: {text}", file=sys.stderr, flush=True)
+
+
 def cmd_omip(ns: argparse.Namespace) -> None:
     if not ns.packages and not ns.self_file:
         raise SystemExit("mcuctl omip: name a package, or pass --self to put omip.py on the board")
@@ -1850,7 +1901,7 @@ def cmd_omip(ns: argparse.Namespace) -> None:
         }
         if ns.index:
             params["index"] = ns.index
-        out(client.call("omip_install", params))
+        out(client.call("omip_install", params, on_notify=_OmipProgress()))
     finally:
         if mode.startswith("sidecar"):
             client.close()

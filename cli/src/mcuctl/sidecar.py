@@ -185,6 +185,19 @@ def _omip_drive_full(exc: BaseException) -> bool:
     return "[Errno 28]" in str(getattr(exc, "error_output", ""))
 
 
+class _OmipLog(list):
+    """omip's log, each line also sent to the computer as it's added.
+
+    An install over serial checks and copies a file every second or two, so a
+    few packages with their dependencies run for minutes, and these lines are
+    the only sign that it is moving.
+    """
+
+    def append(self, line: str) -> None:
+        super().append(line)
+        _notify("omip_log", {"line": line})
+
+
 def _omip_land(first_removals, units, write, rename, remove, is_new, logs) -> list[str]:
     """Put omip's planned files on the board, a package at a time, and return the packages skipped.
 
@@ -4124,7 +4137,7 @@ print(repr(_out))
             planned_files: list[tuple[str, omip.PlannedFile]] = []
             records: list[tuple[str, str, list[str]]] = []
             seen: set[str] = set()
-            logs: list[str] = []
+            logs = _OmipLog()
             for spec in specs:
                 name, _, version = spec.partition("@")
                 _notify("mip_progress", {"package": spec, "target": resolved_target, "phase": "start"})
@@ -4228,7 +4241,7 @@ print(repr(_out))
         first_removals, units = result.pop("_land")
         if drive is not None:
             # Written by the computer, once the board is back at its REPL.
-            logs = [result["output"]] if result["output"] else []
+            logs = _OmipLog([result["output"]] if result["output"] else [])
 
             def write(dest: str, data: bytes) -> None:
                 host = map_circuitpy_remote_path(drive, dest)
