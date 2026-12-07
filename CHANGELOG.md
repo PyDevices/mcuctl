@@ -1,3 +1,7 @@
+## v0.3.1.dev0 (2026-12-07)
+
+- omip: show each package, file check and write as the install runs (#309)
+
 ## v0.3.0 (2026-12-04)
 
 - omip and put: wait 60 s for each write and hash on a slow flash, not 10 (#306)
