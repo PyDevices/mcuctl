@@ -1,3 +1,8 @@
+## v0.3.1.dev1 (2026-12-08)
+
+- put: a write that fails partway leaves the board's old file as it was (#313)
+- Release workflows: move to publishing-v33 (#311)
+
 ## v0.3.1.dev0 (2026-12-07)
 
 - omip: show each package, file check and write as the install runs (#309)
