@@ -970,11 +970,14 @@ export class FtpViewProvider implements vscode.WebviewViewProvider {
         verify: getConfig().verifyTransfers,
       });
     } else {
-      await this.bridge.request("fs_write", {
+      // The session checks the hash before the new file replaces the old
+      // one; a CIRCUITPY drive write returns no "verified" and is hashed after.
+      const res = await this.bridge.request<{ verified?: string }>("fs_write", {
         path: dest,
         data_b64: data.toString("base64"),
+        verify: getConfig().verifyTransfers,
       });
-      if (getConfig().verifyTransfers) {
+      if (getConfig().verifyTransfers && !res?.verified) {
         await this.verifyRemoteHash(dest, data);
       }
     }

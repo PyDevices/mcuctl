@@ -238,6 +238,54 @@ def _omip_land(first_removals, units, write, rename, remove, is_new, logs) -> li
     return skipped
 
 
+#: The board side of taking a failed put's temporary file off. mpremote's
+#: writer leaves its file open as ``f`` when a write fails, and FAT must not
+#: lose a file that is still open.
+_PUT_CLEANUP = "import os\ntry:\n f.close()\nexcept Exception:\n pass\ntry:\n os.remove(%r)\nexcept OSError:\n pass"
+
+
+def _put_whole(
+    t: Any,
+    dest: str,
+    data: bytes,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+    verify: bool = False,
+) -> Optional[str]:
+    """Write a file to the board so that a failed write leaves the old one as it was.
+
+    Every transport truncates the file it writes before the bytes go, so a
+    write straight to ``dest`` that failed partway (a dropped link, a REPL
+    flooded with a program's output) left it empty (mcuctl#312). The bytes
+    land as ``dest.part`` beside it instead, and a rename puts them in place
+    once they have all arrived and, with ``verify``, hash right. On a failure
+    the ``.part`` file is taken off again, if the board still answers.
+
+    The old file stays until the rename, so the board needs room for both
+    copies. The rename replaces an existing file on littlefs and on
+    MicroPython's FAT.
+
+    Returns:
+        The sha256 of what landed when ``verify`` is set, else None.
+    """
+    tmp = dest + ".part"
+    try:
+        t.fs_writefile(tmp, data, progress_callback=progress_callback)
+        digest = None
+        if verify:
+            got = t.fs_hashfile(tmp, "sha256")
+            digest = got.hex() if isinstance(got, bytes) else str(got)
+            if digest != host_sha256(data):
+                raise RuntimeError(f"hash mismatch after upload: {dest} (the board kept its old copy)")
+        t.exec("import os\nos.rename(%r,%r)" % (tmp, dest))
+    except Exception:
+        try:
+            t.exec(_PUT_CLEANUP % tmp)
+        except Exception:
+            pass
+        raise
+    return digest
+
+
 def _circuitpy_write_error(exc: OSError) -> Exception:
     """Say what a refused write to the CIRCUITPY drive means.
 
@@ -2876,7 +2924,7 @@ class Session:
                     t.fs_rmfile(path)
                     expected = None
                 else:
-                    t.fs_writefile(path, new.encode("utf-8"))
+                    _put_whole(t, path, new.encode("utf-8"))
                     expected = new
                 self._sync_remote_fs(t)
                 after = self._read_text(t, path)
@@ -3158,14 +3206,10 @@ print(repr(_out))
                     new_name, data = self._compile_to_mpy(exe, name, data)
                     dest_path = _replace_remote_basename(dest_path, new_name)
                     compiled = True
-            t.fs_writefile(dest_path, data, progress_callback=_progress_notifier(dest_path))
+            hx = _put_whole(t, dest_path, data, _progress_notifier(dest_path), verify)
             self._sync_remote_fs(t)
             result: dict[str, Any] = {"path": dest_path, "size": len(data), "compiled": compiled}
             if verify:
-                digest = t.fs_hashfile(dest_path, "sha256")
-                hx = digest.hex() if isinstance(digest, bytes) else str(digest)
-                if hx != host_sha256(data):
-                    raise RuntimeError(f"hash mismatch after upload: {dest_path}")
                 result["verified"] = hx
             return result
 
@@ -5376,13 +5420,9 @@ except ImportError:
                     data = local_file.read_bytes()
                     out_name, data = stage(name, data)
                     remote_file = remote_dir.rstrip("/") + "/" + out_name
-                    t.fs_writefile(remote_file, data)
+                    _put_whole(t, remote_file, data, verify=verify)
                     copied.append(remote_file)
                     if verify:
-                        digest = t.fs_hashfile(remote_file, "sha256")
-                        hx = digest.hex() if isinstance(digest, bytes) else str(digest)
-                        if hx != host_sha256(data):
-                            raise RuntimeError(f"hash mismatch after upload: {remote_file}")
                         verified.append(remote_file)
         else:
             # File copy: if dest is/exists as directory, place basename inside.
@@ -5393,13 +5433,9 @@ except ImportError:
             out_name, data = stage(src_p.name, data)
             if out_name != src_p.name:
                 final = _replace_remote_basename(final, out_name)
-            t.fs_writefile(final, data)
+            _put_whole(t, final, data, verify=verify)
             copied.append(final)
             if verify:
-                digest = t.fs_hashfile(final, "sha256")
-                hx = digest.hex() if isinstance(digest, bytes) else str(digest)
-                if hx != host_sha256(data):
-                    raise RuntimeError(f"hash mismatch after upload: {final}")
                 verified.append(final)
         if copied:
             self._sync_remote_fs(t)
@@ -5508,6 +5544,19 @@ except ImportError:
     def _cp_remote_to_remote(
         self, t, src: str, dest: str, verify: bool, copied: list[str], verified: list[str]
     ) -> None:
+        def copy_one(rpath: str, dpath: str) -> None:
+            data = t.fs_readfile(rpath)
+            if verify:
+                # What was read is checked against the source before it
+                # replaces anything; _put_whole checks what landed.
+                got = t.fs_hashfile(rpath, "sha256")
+                if (got.hex() if isinstance(got, bytes) else str(got)) != host_sha256(data):
+                    raise RuntimeError(f"hash mismatch after copy: {dpath}")
+            _put_whole(t, dpath, data, verify=verify)
+            copied.append(dpath)
+            if verify:
+                verified.append(dpath)
+
         if self._remote_isdir(t, src):
             nest = self._remote_isdir(t, dest) and not (src.endswith("/") and len(src) > 1)
             root = dest.rstrip("/") + "/" + Path(src).name if nest else dest
@@ -5530,34 +5579,14 @@ except ImportError:
                             pass
                         walk(rpath, dpath)
                     else:
-                        data = t.fs_readfile(rpath)
-                        t.fs_writefile(dpath, data)
-                        copied.append(dpath)
-                        if verify:
-                            d1 = t.fs_hashfile(rpath, "sha256")
-                            d2 = t.fs_hashfile(dpath, "sha256")
-                            h1 = d1.hex() if isinstance(d1, bytes) else str(d1)
-                            h2 = d2.hex() if isinstance(d2, bytes) else str(d2)
-                            if h1 != h2:
-                                raise RuntimeError(f"hash mismatch after copy: {dpath}")
-                            verified.append(dpath)
+                        copy_one(rpath, dpath)
 
             walk(src, root)
         else:
             final = dest
             if dest.endswith("/") or self._remote_isdir(t, dest):
                 final = dest.rstrip("/") + "/" + Path(src).name
-            data = t.fs_readfile(src)
-            t.fs_writefile(final, data)
-            copied.append(final)
-            if verify:
-                d1 = t.fs_hashfile(src, "sha256")
-                d2 = t.fs_hashfile(final, "sha256")
-                h1 = d1.hex() if isinstance(d1, bytes) else str(d1)
-                h2 = d2.hex() if isinstance(d2, bytes) else str(d2)
-                if h1 != h2:
-                    raise RuntimeError(f"hash mismatch after copy: {final}")
-                verified.append(final)
+            copy_one(src, final)
 
     def edit_pull(self, path: str) -> dict[str, Any]:
         """Read a board file for host-side editing (extension / CLI)."""

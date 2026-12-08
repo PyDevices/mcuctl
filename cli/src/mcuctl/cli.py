@@ -1231,11 +1231,14 @@ def cmd_put(ns: argparse.Namespace) -> None:
                 )
             )
             return
+        # The session checks the hash before the new file replaces the old
+        # one; a CIRCUITPY drive write or an older session returns no
+        # "verified", and the file is hashed after it landed instead.
         res = client.call(
             "fs_write",
-            {"path": dest, "data_b64": base64.b64encode(data).decode("ascii")},
+            {"path": dest, "data_b64": base64.b64encode(data).decode("ascii"), "verify": verify},
         )
-        if verify:
+        if verify and "verified" not in res:
             import hashlib
 
             expect = hashlib.sha256(data).hexdigest()

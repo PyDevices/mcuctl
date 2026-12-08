@@ -153,8 +153,14 @@ class _FakeBoard:
             raise OSError(2, "ENOENT")
         self.dirs.add(path)
 
-    def fs_writefile(self, path, data):
+    def fs_writefile(self, path, data, progress_callback=None):
         self.files[path] = data
+
+    def exec(self, code):
+        # A put lands as dest.part and is renamed over dest.
+        if "os.rename(" in code:
+            src, dest = eval(code.split("os.rename", 1)[1])
+            self.files[dest] = self.files.pop(src)
 
     def fs_hashfile(self, path, algo):
         import hashlib

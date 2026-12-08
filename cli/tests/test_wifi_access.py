@@ -516,6 +516,9 @@ class FakeBoard:
             return repr({"secrets": bool(self.cp_secrets)}).encode()
         if code.startswith("def _mcuctl_cp("):
             return self._run_cp_enable(code)
+        if "os.rename(" in code:  # a write lands as path.part, then this
+            src, dest = eval(code.split("os.rename", 1)[1])
+            self.files[dest] = self.files.pop(src)
         return b""
 
     def _run_cp_enable(self, code):
@@ -556,7 +559,7 @@ class FakeBoard:
     def fs_readfile(self, path):
         return self.files[path]
 
-    def fs_writefile(self, path, data):
+    def fs_writefile(self, path, data, progress_callback=None):
         self.files[path] = bytes(data)
 
     def fs_rmfile(self, path):
