@@ -33,6 +33,14 @@ mcuctl df
 `put`, `get` and `cp` verify with SHA-256 unless you pass `--no-verify`. Add
 `-r` to `put` and `get` to copy a folder.
 
+Over the REPL (serial, Wi-Fi or Bluetooth), a file you write to the board
+lands as `name.part` beside the old one, and replaces it only once it has all
+arrived and, when verified, hashed right. A write that fails partway, over a
+dropped link or a console busy with a program's output, leaves the old file as
+it was. The board needs room for both copies while it writes: if it hasn't,
+remove the old file first. If the link drops, a `.part` file can be left
+behind, and the next write of that file replaces it.
+
 A trailing slash on the folder you copy means "its contents", the way rsync
 reads it. To update a library already on the board, put it with the slash:
 

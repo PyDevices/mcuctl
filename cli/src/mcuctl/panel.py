@@ -897,8 +897,10 @@ class PanelHost:
                 "fs_write", {"path": dest, "data_b64": data_b64, "mpy": True, "verify": verify}
             )
         else:
-            self.request("fs_write", {"path": dest, "data_b64": data_b64})
-            if verify:
+            # The session checks the hash before the new file replaces the old
+            # one; a CIRCUITPY drive write returns no "verified" and is hashed after.
+            res = self.request("fs_write", {"path": dest, "data_b64": data_b64, "verify": verify})
+            if verify and not (res or {}).get("verified"):
                 self.verify_remote_hash(dest, data)
         monitor.finish_file()
 
