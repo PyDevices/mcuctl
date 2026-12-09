@@ -33,6 +33,64 @@ WEBREPL_CFG_PATH = "/webrepl_cfg.py"
 #: so "Disable Wi-Fi access" can put it back.
 WEBREPL_CFG_BACKUP_PATH = "/webrepl_cfg.py.mcuctl-orig"
 
+#: The three paths above are for a board whose filesystem is mounted at ``/``.
+#: An STM32 board mounts its drive at ``/flash`` (or ``/sd``), runs boot.py
+#: from there, and has nothing writable at ``/`` (mcuctl#316). This asks the
+#: board which folder holds the boot.py it runs: the folder it started in
+#: first, then ``/``, ``/flash`` and ``/sd``, and with no boot.py anywhere, the
+#: first of those that is a filesystem with room in it. webrepl imports
+#: webrepl_cfg from the same folder, since that is where the board starts.
+BOOT_DIR_CODE = """\
+import os
+def _mcuctl_bd():
+ def kind(p):
+  try:
+   return os.stat(p)[0] & 0xF000
+  except OSError:
+   return 0
+ def fs(d):
+  try:
+   return os.statvfs(d)[2] > 0
+  except OSError:
+   return False
+ roots = ['/', '/flash', '/sd']
+ cwd = os.getcwd().rstrip('/') or '/'
+ if cwd in roots:
+  roots.remove(cwd)
+  roots.insert(0, cwd)
+ for d in roots:
+  if kind(d.rstrip('/') + '/boot.py') == 0x8000:
+   return d
+ for d in roots:
+  if kind(d) == 0x4000 and fs(d):
+   return d
+print('MCUCTL-BOOTDIR', repr(_mcuctl_bd()))
+del _mcuctl_bd
+"""
+
+
+def parse_boot_dir(text: Any) -> Optional[str]:
+    """The folder BOOT_DIR_CODE printed, or None when the board has no
+    filesystem to hold boot.py. Raises ValueError when there is no answer."""
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8", "replace")
+    for line in str(text or "").splitlines():
+        if line.startswith("MCUCTL-BOOTDIR "):
+            value = ast.literal_eval(line.split(None, 1)[1].strip())
+            if value is None or isinstance(value, str):
+                return value
+    raise ValueError(f"the board didn't say where its boot.py lives: {str(text or '').strip()!r}")
+
+
+def mp_paths(boot_dir: str) -> dict[str, str]:
+    """boot.py, webrepl_cfg.py and the kept copy of it, in the board's boot folder."""
+    base = boot_dir.rstrip("/")
+    return {
+        "boot": f"{base}/boot.py",
+        "cfg": f"{base}/webrepl_cfg.py",
+        "backup": f"{base}/webrepl_cfg.py.mcuctl-orig",
+    }
+
 #: CircuitPython reads its Wi-Fi and web workflow settings from here.
 SETTINGS_PATH = "/settings.toml"
 
@@ -451,7 +509,7 @@ def parse_cp_enable(text: Any) -> Optional[str]:
 #: sidecar keeps only the MCUCTL-IP line: the helper's own messages name the
 #: network, and they stay out of every reply and log.
 START_NOW_CODE = """\
-exec(open('boot.py').read().split({end!r})[0])
+exec(open({boot!r}).read().split({end!r})[0])
 import network
 _w=network.WLAN(network.STA_IF)
 print('MCUCTL-IP', _w.ifconfig()[0] if _w.isconnected() else '-')
