@@ -742,6 +742,10 @@ class CircuitPython(Base):
             add_package(self.ours_root, channel, "cp-twin-board", {"board_config.py": b"cp"}, deps=[["core", "latest"]])
             add_package(self.ours_root, channel, "mp-only-board", {config: b"import machine"})
             add_package(self.ours_root / "untested", channel, "cp-mp-only-board", {"board_config.py": b"cp"})
+            # A board whose package is its peripherals only, with no board_config, for each interpreter.
+            peripherals = "board_peripherals.py" if channel == "py" else "board_peripherals.mpy"
+            add_package(self.ours_root, channel, "twin-peripherals", {peripherals: b"import machine"})
+            add_package(self.ours_root, channel, "cp-twin-peripherals", {"board_peripherals.py": b"cp"})
         for major in ("10.x", "11.x"):
             add_package(adafruit, major, "asyncio", {"asyncio/__init__.mpy": f"bundle {major}".encode()}, deps=[["adafruit_ticks", "latest"]])
             add_package(adafruit, major, "adafruit_ticks", {"adafruit_ticks.mpy": f"ticks {major}".encode()})
@@ -798,6 +802,11 @@ class CircuitPython(Base):
         self.assertIn("Installing cp-twin-board, the CircuitPython config for twin-board", result["output"])
         self.assertEqual(self.on_board(), {"/lib/board_config.py": b"cp", "/lib/core.py": b"core"})
         self.assertEqual(sorted(self.records()), ["core", "cp-twin-board"])
+
+    def test_a_boards_peripherals_by_plain_name_bring_circuitpythons(self):
+        result = self.session.omip_install(["twin-peripherals"])
+        self.assertIn("Installing cp-twin-peripherals, the CircuitPython config for twin-peripherals", result["output"])
+        self.assertEqual(self.on_board(), {"/lib/board_peripherals.py": b"cp"})
 
     def test_a_board_with_only_a_micropython_config_stops_before_a_file_is_written(self):
         with self.assertRaises(omip.OmipError) as ctx:
