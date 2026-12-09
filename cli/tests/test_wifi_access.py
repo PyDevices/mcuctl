@@ -498,10 +498,41 @@ class FakeBoard:
         self.cp_readonly = False
         self.pm_log: list[int] = []
         self.fail_on: str | None = None
+        # Where filesystems are mounted, and the folder the board started in.
+        # An STM32 board has its drive at /flash and nothing writable at /.
+        self.mounts = ["/"]
+        self.cwd = "/"
+
+    def mounted(self, path):
+        return any(m == "/" or path == m or path.startswith(m + "/") for m in self.mounts)
+
+    def _fake_os(self):
+        """The calls BOOT_DIR_CODE makes, answered from this fake's files."""
+        import types
+
+        board = self
+
+        def stat(p):
+            p = p.rstrip("/") or "/"
+            if p in board.files:
+                return (0x8000,)
+            if p == "/" or p in board.mounts or any(f.startswith(p + "/") for f in board.files):
+                return (0x4000,)
+            raise OSError(2)
+
+        def statvfs(p):
+            return (4096, 4096, 100 if board.mounted(p) else 0) + (0,) * 7
+
+        return types.SimpleNamespace(getcwd=lambda: board.cwd, stat=stat, statvfs=statvfs)
 
     def exec(self, code):
         if self.fail_on and self.fail_on in code:
             raise OSError("connection reset")
+        if code == wifiboard.BOOT_DIR_CODE:
+            out = io.StringIO()
+            with mock.patch.dict(sys.modules, {"os": self._fake_os()}), contextlib.redirect_stdout(out):
+                exec(code, {})
+            return out.getvalue().encode()
         if code == wifiboard.PM_READ_CODE:
             return repr((self.pm, 0, self.ble)).encode()
         if "config(pm=" in code:
@@ -560,6 +591,9 @@ class FakeBoard:
         return self.files[path]
 
     def fs_writefile(self, path, data, progress_callback=None):
+        if not self.mounted(path):
+            # What a write to the VFS root of an STM32 board raised: no message.
+            raise Exception()
         self.files[path] = bytes(data)
 
     def fs_rmfile(self, path):
@@ -727,6 +761,87 @@ class WifiAccessTests(unittest.TestCase):
         board = FakeBoard(prereqs={"webrepl": False, "secrets": True, "names": False})
         plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
         self.assertEqual(len(plan["problems"]), 2)
+
+    # A board whose drive is /flash (STM32: the Arduino Giga R1)
+
+    def flash_board(self, boot=ORIGINAL_BOOT):
+        board = FakeBoard(boot=None)
+        board.mounts = ["/flash"]
+        board.cwd = "/flash"
+        if boot is not None:
+            board.files["/flash/boot.py"] = boot.encode()
+        return board
+
+    def test_a_flash_board_gets_its_files_in_flash(self):
+        board = self.flash_board()
+        s = self.serial_session(board)
+        plan = s.wifi_access_plan("enable", "p4wifi")
+        self.assertEqual(plan["problems"], [])
+        self.assertEqual(plan["path"], "/flash/boot.py")
+        self.assertEqual(plan["paths"], ["/flash/webrepl_cfg.py", "/flash/boot.py"])
+        done = s.wifi_access_apply("enable", "p4wifi", plan["sha256"])
+        self.assertEqual(done["path"], "/flash/boot.py")
+        self.assertTrue(board.files["/flash/boot.py"].endswith(ORIGINAL_BOOT.encode()))
+        self.assertIn(b'PASS = "p4wifi"', board.files["/flash/webrepl_cfg.py"])
+        self.assertEqual(sorted(board.files), ["/flash/boot.py", "/flash/webrepl_cfg.py"])
+        plan = s.wifi_access_plan("disable")
+        s.wifi_access_apply("disable", None, plan["sha256"])
+        self.assertEqual(board.files, {"/flash/boot.py": ORIGINAL_BOOT.encode()})
+
+    def test_a_flash_board_with_the_block_already_gets_no_second_one(self):
+        board = self.flash_board(boot=wifiboard.render_block(created=True))
+        board.files["/flash/webrepl_cfg.py"] = b'PASS = "theirs1"\n'
+        before = dict(board.files)
+        s = self.serial_session(board)
+        plan = s.wifi_access_plan("enable", None)
+        self.assertFalse(plan.get("needs_password"))
+        self.assertEqual(len(plan["problems"]), 1)
+        self.assertIn("/flash/boot.py already has mcuctl's Wi-Fi block", plan["problems"][0])
+        with self.assertRaisesRegex(RuntimeError, "already has mcuctl's Wi-Fi block"):
+            s.wifi_access_apply("enable", None, plan["sha256"])
+        self.assertEqual(board.files, before)
+
+    def test_a_flash_board_started_from_an_app_folder_still_finds_flash(self):
+        board = self.flash_board()
+        board.files["/flash/apps/home/main.py"] = b""
+        board.cwd = "/flash/apps/home"
+        plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
+        self.assertEqual(plan["path"], "/flash/boot.py")
+
+    def test_an_empty_flash_board_puts_a_new_boot_py_in_flash(self):
+        board = self.flash_board(boot=None)
+        s = self.serial_session(board)
+        plan = s.wifi_access_plan("enable", "abcd")
+        self.assertEqual(plan["paths"], ["/flash/webrepl_cfg.py", "/flash/boot.py"])
+        s.wifi_access_apply("enable", "abcd", plan["sha256"])
+        self.assertIn(b"mcuctl wifi-access", board.files["/flash/boot.py"])
+
+    def test_a_failed_write_says_what_it_wrote_where(self):
+        # A board that answers "/" but can't write there: the write raises an
+        # exception with no message, as the Giga's VFS root did.
+        board = FakeBoard()
+        board.mounts = ["/flash"]
+        s = self.serial_session(board)
+        with mock.patch.object(wifiboard, "BOOT_DIR_CODE", "print('MCUCTL-BOOTDIR', repr('/'))"):
+            plan = s.wifi_access_plan("enable", "p4wifi")
+            with self.assertRaises(RuntimeError) as caught:
+                s.wifi_access_apply("enable", "p4wifi", plan["sha256"])
+        msg = str(caught.exception)
+        self.assertIn("/webrepl_cfg.py", msg)
+        self.assertIn("couldn't write", msg)
+        self.assertNotRegex(msg, r":\s*$")
+
+    def test_an_error_with_no_message_still_says_what_it_was(self):
+        from mcuctl import cli
+
+        self.assertEqual(sidecar._exception_text(Exception()), "Exception with no message")
+        bare = OSError()
+        bare.errno = 19  # an errno with no text, as a transport may raise it
+        self.assertEqual(sidecar._exception_text(bare), "OSError 19 (ENODEV)")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli._emit_error_envelope(RuntimeError(""))
+        self.assertEqual(json.loads(out.getvalue())["error"], "RuntimeError with no message")
 
     def test_enable_needs_serial(self):
         s = network_session(FakeBoard())

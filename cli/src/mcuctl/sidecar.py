@@ -1014,12 +1014,26 @@ def _romfs_read_marker(serial: Any, want: bytes, stall_secs: float) -> bytes:
             time.sleep(0.002)
 
 
+def _exception_text(exc: BaseException) -> str:
+    """What went wrong, never empty: some transports raise an exception with no
+    message (a write to an STM32 board's VFS root did, mcuctl#316)."""
+    text = str(exc).strip()
+    if text:
+        return text
+    errno_ = getattr(exc, "errno", None)
+    if errno_ is not None:
+        import errno as errno_names
+
+        return f"{type(exc).__name__} {errno_} ({errno_names.errorcode.get(errno_, 'unknown')})"
+    return f"{type(exc).__name__} with no message"
+
+
 def _error_from_exception(req_id: Any, exc: BaseException) -> None:
     """Error reply for an exception a METHODS handler raised. Call it from the
     ``except`` block so the traceback is still the current one."""
     _error(
         req_id,
-        str(exc),
+        _exception_text(exc),
         traceback.format_exc(),
         partial_output=getattr(exc, "partial_output", None),
     )
@@ -2634,21 +2648,35 @@ class Session:
                 return None
             raise
 
-    def _read_boot(self, t: Any) -> Optional[str]:
-        return self._read_text(t, wifiboard.BOOT_PATH)
+    def _mp_paths(self, t: Any) -> dict[str, str]:
+        """Where this MicroPython board keeps boot.py and webrepl_cfg.py: ``/``
+        on most ports, ``/flash`` (or ``/sd``) on STM32 (mcuctl#316)."""
+        try:
+            boot_dir = wifiboard.parse_boot_dir(t.exec(wifiboard.BOOT_DIR_CODE))
+        except Exception as e:
+            raise RuntimeError(
+                f"couldn't find the folder the board runs boot.py from: {_exception_text(e)}"
+            ) from e
+        if boot_dir is None:
+            raise RuntimeError(
+                "the board has no filesystem for boot.py: no boot.py in /, /flash or /sd, "
+                "and none of them is a mounted drive"
+            )
+        return wifiboard.mp_paths(boot_dir)
 
     def _mp_changes(
-        self, t: Any, action: str, password: Optional[str], problems: list[str]
+        self, t: Any, action: str, password: Optional[str], problems: list[str], paths: dict[str, str]
     ) -> list[dict[str, Any]]:
         """The files "Enable/Disable Wi-Fi access" changes on a MicroPython board,
         in the order they are written: webrepl's password file, then boot.py."""
-        boot = self._read_text(t, wifiboard.BOOT_PATH)
-        cfg = self._read_text(t, wifiboard.WEBREPL_CFG_PATH)
-        backup = self._read_text(t, wifiboard.WEBREPL_CFG_BACKUP_PATH)
+        boot_path, cfg_path, backup_path = paths["boot"], paths["cfg"], paths["backup"]
+        boot = self._read_text(t, boot_path)
+        cfg = self._read_text(t, cfg_path)
+        backup = self._read_text(t, backup_path)
         old = {
-            wifiboard.BOOT_PATH: boot,
-            wifiboard.WEBREPL_CFG_PATH: cfg,
-            wifiboard.WEBREPL_CFG_BACKUP_PATH: backup,
+            boot_path: boot,
+            cfg_path: cfg,
+            backup_path: backup,
         }
         new = dict(old)
         order: list[str] = []
@@ -2662,33 +2690,33 @@ class Session:
             problems.extend(wifiboard.prereq_problems(prereqs))
             if boot is not None and wifiboard.find_block(boot):
                 problems.append(
-                    "boot.py already has mcuctl's Wi-Fi block. Disable Wi-Fi access first "
+                    f"{boot_path} already has mcuctl's Wi-Fi block. Disable Wi-Fi access first "
                     "to change the password."
                 )
             if password and cfg is not None and not wifiboard.cfg_is_ours(cfg) and backup is not None:
                 problems.append(
-                    f"{wifiboard.WEBREPL_CFG_BACKUP_PATH} is already on the board, so "
-                    f"mcuctl can't keep a copy of the {wifiboard.WEBREPL_CFG_PATH} that is there. "
+                    f"{backup_path} is already on the board, so "
+                    f"mcuctl can't keep a copy of the {cfg_path} that is there. "
                     "Move one of them away first."
                 )
             if not problems:
-                new[wifiboard.BOOT_PATH] = wifiboard.add_block(boot)
+                new[boot_path] = wifiboard.add_block(boot)
                 if password:
-                    new[wifiboard.WEBREPL_CFG_PATH] = wifiboard.webrepl_cfg_text(password)
+                    new[cfg_path] = wifiboard.webrepl_cfg_text(password)
                     if cfg is not None and not wifiboard.cfg_is_ours(cfg):
-                        new[wifiboard.WEBREPL_CFG_BACKUP_PATH] = cfg
-                    order = [wifiboard.WEBREPL_CFG_BACKUP_PATH, wifiboard.WEBREPL_CFG_PATH, wifiboard.BOOT_PATH]
+                        new[backup_path] = cfg
+                    order = [backup_path, cfg_path, boot_path]
                 else:
-                    order = [wifiboard.BOOT_PATH]
+                    order = [boot_path]
         else:
             if boot is None or not wifiboard.find_block(boot):
-                problems.append("boot.py has no mcuctl Wi-Fi block, so there is nothing to remove.")
+                problems.append(f"{boot_path} has no mcuctl Wi-Fi block, so there is nothing to remove.")
             else:
-                new[wifiboard.BOOT_PATH] = wifiboard.remove_block(boot)
+                new[boot_path] = wifiboard.remove_block(boot)
                 if wifiboard.cfg_is_ours(cfg):
-                    new[wifiboard.WEBREPL_CFG_PATH] = backup
-                    new[wifiboard.WEBREPL_CFG_BACKUP_PATH] = None
-                order = [wifiboard.BOOT_PATH, wifiboard.WEBREPL_CFG_PATH, wifiboard.WEBREPL_CFG_BACKUP_PATH]
+                    new[cfg_path] = backup
+                    new[backup_path] = None
+                order = [boot_path, cfg_path, backup_path]
         return [
             {"path": p, "old": old[p], "new": new[p], "context": 3}
             for p in order
@@ -2805,12 +2833,13 @@ class Session:
             )
         problems: list[str] = []
         circuitpython = (self.interpreter or "micropython") == "circuitpython"
+        paths = None if circuitpython else self._mp_paths(t)
         # No password given: a MicroPython board that already has its
-        # /webrepl_cfg.py keeps it (mcuctl#274). Otherwise the caller has to ask for one.
+        # webrepl_cfg.py keeps it (mcuctl#274). Otherwise the caller has to ask for one.
         if (
             action == "enable"
             and not password
-            and (circuitpython or self._read_text(t, wifiboard.WEBREPL_CFG_PATH) is None)
+            and (circuitpython or self._read_text(t, paths["cfg"]) is None)
         ):
             return {
                 "action": action,
@@ -2821,7 +2850,7 @@ class Session:
         if circuitpython:
             changes = self._cp_changes(t, action, password, problems)
         else:
-            changes = self._mp_changes(t, action, password, problems)
+            changes = self._mp_changes(t, action, password, problems, paths)
 
         def shown(text: Optional[str]) -> Optional[str]:
             return None if text is None else wifiboard.mask_secrets(text, password)
@@ -2832,11 +2861,7 @@ class Session:
                 wifiboard.unified_diff(shown(c["old"]), shown(c["new"]), c["path"], c["context"])
                 for c in changes
             )
-        primary = (
-            wifiboard.SETTINGS_PATH
-            if circuitpython
-            else wifiboard.BOOT_PATH
-        )
+        primary = wifiboard.SETTINGS_PATH if circuitpython else paths["boot"]
         main = next((c for c in changes if c["path"] == primary), None)
         return {
             "action": action,
@@ -2869,6 +2894,46 @@ class Session:
 
         return self.with_raw(op)
 
+    def _wifi_access_write(
+        self, t: Any, change: dict[str, Any], password: Optional[str], credentials: Optional[dict]
+    ) -> dict[str, Any]:
+        """Write (or remove) one file of a confirmed Wi-Fi access change and read it back."""
+        path, new = change["path"], change["new"]
+        if change.get("board_writes"):
+            if change.get("host_write"):
+                self._cp_write_from_host(change, password, credentials)
+            else:
+                code = wifiboard.cp_enable_code(change["board_writes"], password or "")
+                why = wifiboard.parse_cp_enable(t.exec(code))
+                if why:
+                    raise RuntimeError(why)
+            new = None
+            expected = None
+        elif change.get("host_write"):
+            host = self._circuitpy_host_path(path)
+            try:
+                if new is None:
+                    host.unlink()
+                else:
+                    host.write_bytes(new.encode("utf-8"))
+            except OSError as e:
+                raise _circuitpy_write_error(e) from e
+            expected = new
+        elif new is None:
+            t.fs_rmfile(path)
+            expected = None
+        else:
+            _put_whole(t, path, new.encode("utf-8"))
+            expected = new
+        self._sync_remote_fs(t)
+        after = self._read_text(t, path)
+        if change.get("board_writes"):
+            if after is None or not wifiboard.find_block(after):
+                raise RuntimeError(f"{path} doesn't read back with the block; check the board's filesystem")
+        elif after != expected:
+            raise RuntimeError(f"{path} doesn't read back as written; check the board's filesystem")
+        return {"path": path, "deleted": after is None, "sha256": wifiboard.sha256_text(after)}
+
     def wifi_access_apply(
         self,
         action: str,
@@ -2899,43 +2964,15 @@ class Session:
             circuitpython = (self.interpreter or "micropython") == "circuitpython"
             files: list[dict[str, Any]] = []
             for change in plan["_changes"]:
-                path, new = change["path"], change["new"]
-                if change.get("board_writes"):
-                    if change.get("host_write"):
-                        self._cp_write_from_host(change, password, credentials)
-                    else:
-                        code = wifiboard.cp_enable_code(change["board_writes"], password or "")
-                        why = wifiboard.parse_cp_enable(t.exec(code))
-                        if why:
-                            raise RuntimeError(why)
-                    new = None
-                    expected = None
-                elif change.get("host_write"):
-                    host = self._circuitpy_host_path(path)
-                    try:
-                        if new is None:
-                            host.unlink()
-                        else:
-                            host.write_bytes(new.encode("utf-8"))
-                    except OSError as e:
-                        raise _circuitpy_write_error(e) from e
-                    expected = new
-                elif new is None:
-                    t.fs_rmfile(path)
-                    expected = None
-                else:
-                    _put_whole(t, path, new.encode("utf-8"))
-                    expected = new
-                self._sync_remote_fs(t)
-                after = self._read_text(t, path)
-                if change.get("board_writes"):
-                    if after is None or not wifiboard.find_block(after):
-                        raise RuntimeError(f"{path} doesn't read back with the block; check the board's filesystem")
-                elif after != expected:
-                    raise RuntimeError(f"{path} doesn't read back as written; check the board's filesystem")
-                files.append(
-                    {"path": path, "deleted": after is None, "sha256": wifiboard.sha256_text(after)}
-                )
+                try:
+                    files.append(self._wifi_access_write(t, change, password, credentials))
+                except Exception as e:
+                    verb = "remove" if change["new"] is None and not change.get("board_writes") else "write"
+                    done = ", ".join(f["path"] for f in files)
+                    raise RuntimeError(
+                        f"couldn't {verb} {change['path']} on the board: {_exception_text(e)}"
+                        + (f" ({done} already written)" if done else " (nothing was written)")
+                    ) from e
             main = next((f for f in files if f["path"] == plan["path"]), files[0])
             result: dict[str, Any] = {
                 "ok": True,
@@ -2949,7 +2986,7 @@ class Session:
                 result["reset_needed"] = True
                 return result
             if now and action == "enable":
-                code = wifiboard.START_NOW_CODE.format(end=wifiboard.BLOCK_END)
+                code = wifiboard.START_NOW_CODE.format(boot=plan["path"], end=wifiboard.BLOCK_END)
                 out, err = t.exec_raw(code, timeout=60)
                 # Keep only the address line: the board's messages may name the network.
                 result["ip"] = wifiboard.parse_start_now(out)

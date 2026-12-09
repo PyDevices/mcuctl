@@ -1023,7 +1023,8 @@ def _emit_error_envelope(exc: BaseException) -> None:
     shape a successful command's `out()` would have produced (mcuctl#15).
     A timed-out ``run --follow`` adds "partialOutput": what the board printed
     before it stopped, on the stream the output would have gone to (mcuctl#25)."""
-    msg = str(exc)
+    # Never an empty "error": say at least what kind of failure it was (mcuctl#316).
+    msg = str(exc).strip() or f"{type(exc).__name__} with no message"
     envelope: dict[str, Any] = {"ok": False, "error": msg}
     hint = _hint_for(msg)
     if hint:

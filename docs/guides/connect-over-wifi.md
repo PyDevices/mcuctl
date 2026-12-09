@@ -21,7 +21,10 @@ Copy yours on first (`mcuctl put secrets.py /secrets.py`).
 ### MicroPython
 
 The board needs a `secrets.py` that defines `WIFI_SSID` and `WIFI_PASSWORD`,
-and the `webrepl` module. **Enable** then writes two files:
+and the `webrepl` module. **Enable** then writes two files in the folder the
+board runs `boot.py` from. That's `/` on most boards, and `/flash` (or `/sd`)
+on an STM32 board such as the Arduino Giga R1; mcuctl asks the board, and the
+change it shows you names the full paths.
 
 - `/webrepl_cfg.py` holds `PASS = "..."`, the line upstream's `webrepl_setup`
   writes. WebREPL reads its password from there, so it isn't in `boot.py`.
