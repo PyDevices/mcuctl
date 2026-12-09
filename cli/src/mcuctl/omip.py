@@ -60,8 +60,10 @@ CP_PREFIX = "cp-"
 CP_MPY_MAJORS = (10, 11)
 #: The folder in each library folder that holds a record of each package installed there.
 RECORDS = ".omip-installed"
-#: A board config installs one of these; a compiled channel lists the .mpy.
-BOARD_CONFIG_FILES = ("board_config.py", "board_config.mpy")
+#: A board's package installs one of these: its config, or its peripherals
+#: alone, as a board package several display configs build on has. A compiled
+#: channel lists the .mpy.
+BOARD_CONFIG_FILES = ("board_config.py", "board_config.mpy", "board_peripherals.py", "board_peripherals.mpy")
 #: {package: the package that stands in for it once installed}: a board config's
 #: dep on omnipython is met by omnipython-stock on stock firmware.
 STOCK = {"omnipython": "omnipython-stock"}
@@ -381,9 +383,9 @@ def look_up(plan: Plan, spec: str, version: Optional[str], indexes: list[str]):
 
 
 def is_board_config(body: dict) -> bool:
-    """Whether a package JSON is a board config's: every one installs ``board_config``.
+    """Whether a package JSON is a board's: it installs ``board_config`` or ``board_peripherals``.
 
-    A compiled channel lists it as ``board_config.mpy``.
+    A compiled channel lists them as ``.mpy`` files.
     """
     return any(path in BOARD_CONFIG_FILES for path, _ in [*body.get("hashes", ()), *body.get("urls", ())])
 
