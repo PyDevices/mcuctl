@@ -1,3 +1,8 @@
+## v0.3.1rc1 (2026-12-09)
+
+- wifi enable: write boot.py where the board runs it, /flash on STM32 (#317)
+- omip: a board's plain name brings CircuitPython's peripherals-only package (#315)
+
 ## v0.3.1.dev1 (2026-12-08)
 
 - put: a write that fails partway leaves the board's old file as it was (#313)
