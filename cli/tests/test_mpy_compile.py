@@ -137,16 +137,24 @@ class MpyCrossVersionTests(unittest.TestCase):
         self.assertIn("could not determine mpy-cross version", str(ctx.exception))
 
 
-class ReplaceRemoteBasenameTests(unittest.TestCase):
+class CompiledRemotePathTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.mod = _load_sidecar()
 
-    def test_swaps_basename_keeping_the_directory(self):
-        self.assertEqual(self.mod._replace_remote_basename("/lib/a.py", "a.mpy"), "/lib/a.mpy")
+    def test_a_py_name_becomes_mpy_keeping_the_directory(self):
+        self.assertEqual(self.mod._compiled_remote_path("/lib/a.py"), "/lib/a.mpy")
 
-    def test_bare_filename_has_no_directory_to_keep(self):
-        self.assertEqual(self.mod._replace_remote_basename("a.py", "a.mpy"), "a.mpy")
+    def test_a_bare_py_name_becomes_mpy(self):
+        self.assertEqual(self.mod._compiled_remote_path("a.py"), "a.mpy")
+
+    def test_an_mpy_name_is_kept(self):
+        self.assertEqual(self.mod._compiled_remote_path("/lib/b.mpy"), "/lib/b.mpy")
+
+    def test_any_other_name_is_refused(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod._compiled_remote_path("/lib/a.txt")
+        self.assertIn(".mpy", str(ctx.exception))
 
 
 class BoardMpyVersionTests(unittest.TestCase):
@@ -272,6 +280,53 @@ class FsWriteCompileOnUploadTests(unittest.TestCase):
         self.assertEqual(result["path"], "/a.mpy")
         self.assertTrue(result["compiled"])
 
+    def test_a_py_file_sent_to_an_mpy_name_is_compiled_there(self):
+        # mcuctl#319: the remote name decided, so source landed as /a.mpy.
+        t = mock.Mock()
+        session = self._session_with_fake_raw(t)
+        with mock.patch.object(
+            session, "_prepare_mpy_compile", return_value="mpy-cross"
+        ), mock.patch.object(
+            session, "_compile_to_mpy", return_value=("a.mpy", b"M\x06COMPILED")
+        ) as compile_:
+            result = session.fs_write(
+                "/lib/b.mpy", self.mod.base64.b64encode(b"print(1)").decode(), mpy=True, src_name="a.py"
+            )
+        compile_.assert_called_once_with("mpy-cross", "a.py", b"print(1)")
+        t.fs_writefile.assert_called_once_with("/lib/b.mpy.part", b"M\x06COMPILED", progress_callback=mock.ANY)
+        self.assertEqual(result["path"], "/lib/b.mpy")
+        self.assertTrue(result["compiled"])
+
+    def test_a_py_file_sent_to_another_py_name_lands_as_that_name_compiled(self):
+        t = mock.Mock()
+        session = self._session_with_fake_raw(t)
+        with mock.patch.object(
+            session, "_prepare_mpy_compile", return_value="mpy-cross"
+        ), mock.patch.object(session, "_compile_to_mpy", return_value=("a.mpy", b"M\x06C")):
+            result = session.fs_write(
+                "/lib/b.py", self.mod.base64.b64encode(b"print(1)").decode(), mpy=True, src_name="a.py"
+            )
+        self.assertEqual(result["path"], "/lib/b.mpy")
+
+    def test_source_is_never_written_under_an_mpy_name(self):
+        t = mock.Mock()
+        session = self._session_with_fake_raw(t)
+        with self.assertRaises(RuntimeError) as ctx:
+            session.fs_write("/a.mpy", self.mod.base64.b64encode(b"def hello():\n").decode())
+        self.assertIn("isn't compiled bytecode", str(ctx.exception))
+        t.fs_writefile.assert_not_called()
+
+    def test_an_excluded_file_sent_to_an_mpy_name_is_refused(self):
+        t = mock.Mock()
+        session = self._session_with_fake_raw(t)
+        with mock.patch.object(self.mod.config, "resolve", return_value=["boot.py", "main.py"]), self.assertRaises(
+            RuntimeError
+        ):
+            session.fs_write(
+                "/boot.mpy", self.mod.base64.b64encode(b"pass").decode(), mpy=True, src_name="boot.py"
+            )
+        t.fs_writefile.assert_not_called()
+
     def test_boot_py_is_never_compiled_even_when_mpy_is_requested(self):
         t = mock.Mock()
         session = self._session_with_fake_raw(t)
@@ -341,6 +396,30 @@ class CpLocalToRemoteCompileOnUploadTests(unittest.TestCase):
         self.assertIn("/app/lib.mpy", copied)
         self.assertIn("/app/main.py", copied)
         self.assertNotIn("/app/main.mpy", copied)
+
+    def test_a_single_file_keeps_the_remote_name_it_was_given(self):
+        import os
+        import tempfile
+
+        session = self.mod.Session()
+        session.interpreter = "micropython"
+        session._circuitpy_msc_root = lambda: None
+        session._remote_isdir = lambda t, path: False
+
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "a.py")
+            with open(src, "w") as f:
+                f.write("print(1)\n")
+            t = mock.Mock()
+            copied: list[str] = []
+            with mock.patch.object(
+                session, "_prepare_mpy_compile", return_value="mpy-cross"
+            ), mock.patch.object(
+                session, "_compile_to_mpy", return_value=("a.mpy", b"M\x06C")
+            ), mock.patch.object(self.mod.config, "resolve", return_value=["boot.py", "main.py"]):
+                session._cp_local_to_remote(t, src, "/lib/b.mpy", False, copied, [], mpy=True)
+
+        self.assertEqual(copied, ["/lib/b.mpy"])
 
 
 if __name__ == "__main__":

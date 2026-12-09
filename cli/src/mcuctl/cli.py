@@ -1220,18 +1220,37 @@ def cmd_put(ns: argparse.Namespace) -> None:
             # The board may compile to a different remote path (.py -> .mpy); the
             # source bytes on the CLI side aren't what ends up on the board, so
             # verification has to happen sidecar-side against the compiled output.
-            out(
-                client.call(
-                    "fs_write",
-                    {
-                        "path": dest,
-                        "data_b64": base64.b64encode(data).decode("ascii"),
-                        "mpy": True,
-                        "verify": verify,
-                    },
-                )
+            # The local name decides whether to compile, so a .mpy remote name
+            # gets bytecode too.
+            res = client.call(
+                "fs_write",
+                {
+                    "path": dest,
+                    "data_b64": base64.b64encode(data).decode("ascii"),
+                    "mpy": True,
+                    "verify": verify,
+                    "src_name": local.name,
+                },
             )
+            if not res.get("compiled") and str(res.get("path", dest)).endswith(".mpy") and not data.startswith(
+                (b"M", b"C")
+            ):
+                # A session from an older mcuctl ignores src_name and writes the
+                # source as it is; take it off again rather than leave a .mpy
+                # the board can't import.
+                client.call("fs_rm", {"path": res.get("path", dest)})
+                raise SystemExit(
+                    f"put --mpy: the session holding the board is from an older mcuctl and "
+                    f"didn't compile {local.name}, so {res.get('path', dest)} was removed again. "
+                    "Close that session and try again"
+                )
+            out(res)
             return
+        if dest.endswith(".mpy") and not data.startswith((b"M", b"C")):
+            raise SystemExit(
+                f"put: {local.name} isn't compiled bytecode, so it can't go to {dest}. "
+                "Add --mpy to compile it, or give the board a .py name"
+            )
         # The session checks the hash before the new file replaces the old
         # one; a CIRCUITPY drive write or an older session returns no
         # "verified", and the file is hashed after it landed instead.

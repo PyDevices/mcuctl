@@ -71,11 +71,39 @@ def should_skip_transfer_entry(name: str) -> bool:
     return lower.endswith((".pyc", ".pyo"))
 
 
-def _replace_remote_basename(remote_path: str, new_name: str) -> str:
-    """Swap the basename of a mpremote-style ('/'-separated) remote path."""
-    if "/" in remote_path:
-        return remote_path.rsplit("/", 1)[0] + "/" + new_name
-    return new_name
+def _compiled_remote_path(remote_path: str) -> str:
+    """Where a compiled ``.py`` lands: ``x.py`` becomes ``x.mpy``, ``x.mpy`` stays.
+
+    The local file decides whether to compile; the remote name only says
+    where the bytecode goes, so any other name is refused rather than given
+    bytecode it doesn't describe.
+    """
+    base = remote_path.rsplit("/", 1)[-1]
+    if base.endswith(".mpy"):
+        return remote_path
+    if base.endswith(".py"):
+        return remote_path[: -len(".py")] + ".mpy"
+    raise RuntimeError(
+        f"can't put compiled bytecode at {remote_path}: give it a name ending in .mpy "
+        "(or .py, which becomes .mpy)"
+    )
+
+
+# Compiled bytecode starts with "M" on MicroPython and "C" on CircuitPython.
+_MPY_MAGIC = (b"M", b"C")
+
+
+def _refuse_source_as_mpy(remote_path: str, data: bytes) -> None:
+    """Stop bytes that aren't compiled bytecode from landing under a ``.mpy`` name.
+
+    The board would refuse the file at import ("incompatible .mpy file"), long
+    after the put that wrote it reported success.
+    """
+    if remote_path.endswith(".mpy") and not data.startswith(_MPY_MAGIC):
+        raise RuntimeError(
+            f"refusing to write {remote_path}: the file isn't compiled bytecode. "
+            "Compile a .py with --mpy, or give the board a .py name"
+        )
 
 
 _ELF_MAGIC = b"\x7fELF"
@@ -267,6 +295,7 @@ def _put_whole(
     Returns:
         The sha256 of what landed when ``verify`` is set, else None.
     """
+    _refuse_source_as_mpy(dest, data)
     tmp = dest + ".part"
     try:
         t.fs_writefile(tmp, data, progress_callback=progress_callback)
@@ -3216,8 +3245,19 @@ print(repr(_out))
             return out_path.name, out_path.read_bytes()
 
     def fs_write(
-        self, path: str, data_b64: str, mpy: bool = False, verify: bool = False
+        self,
+        path: str,
+        data_b64: str,
+        mpy: bool = False,
+        verify: bool = False,
+        src_name: Optional[str] = None,
     ) -> dict[str, Any]:
+        """Write bytes to a board file, compiling a ``.py`` first with ``mpy``.
+
+        ``src_name`` is the local file's name. With ``mpy`` it decides whether
+        to compile, so ``put --mpy a.py /a.mpy`` compiles; without it the
+        remote name decides, as it did for callers that don't send one.
+        """
         data = base64.b64decode(data_b64)
         dest_path = path
         host = self._circuitpy_host_path(path)
@@ -3226,6 +3266,7 @@ print(repr(_out))
                 raise RuntimeError(
                     "compile-on-upload is MicroPython-only (connected interpreter is circuitpython)"
                 )
+            _refuse_source_as_mpy(path, data)
             try:
                 host.parent.mkdir(parents=True, exist_ok=True)
                 host.write_bytes(data)
@@ -3238,12 +3279,12 @@ print(repr(_out))
             self._ensure_cp_writable(t)
             compiled = False
             if mpy:
-                name = Path(dest_path).name
+                name = src_name or Path(dest_path).name
                 exclude = set(config.resolve("mpyExcludeFiles"))
                 if name.endswith(".py") and name not in exclude:
+                    dest_path = _compiled_remote_path(dest_path)
                     exe = self._prepare_mpy_compile(t)
-                    new_name, data = self._compile_to_mpy(exe, name, data)
-                    dest_path = _replace_remote_basename(dest_path, new_name)
+                    _, data = self._compile_to_mpy(exe, name, data)
                     compiled = True
             hx = _put_whole(t, dest_path, data, _progress_notifier(dest_path), verify)
             self._sync_remote_fs(t)
@@ -5471,7 +5512,7 @@ except ImportError:
             data = src_p.read_bytes()
             out_name, data = stage(src_p.name, data)
             if out_name != src_p.name:
-                final = _replace_remote_basename(final, out_name)
+                final = _compiled_remote_path(final)
             _put_whole(t, final, data, verify=verify)
             copied.append(final)
             if verify:
@@ -5975,7 +6016,11 @@ METHODS = {
     "fs_stat": lambda p: SESSION.fs_stat(p["path"]),
     "fs_read": lambda p: SESSION.fs_read(p["path"]),
     "fs_write": lambda p: SESSION.fs_write(
-        p["path"], p["data_b64"], bool(p.get("mpy", False)), bool(p.get("verify", False))
+        p["path"],
+        p["data_b64"],
+        bool(p.get("mpy", False)),
+        bool(p.get("verify", False)),
+        p.get("src_name"),
     ),
     "fs_mkdir": lambda p: SESSION.fs_mkdir(p["path"]),
     "fs_rm": lambda p: SESSION.fs_rm(p["path"]),
