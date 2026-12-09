@@ -84,6 +84,42 @@ class CmdPutTests(unittest.TestCase):
         method = client.call.call_args[0][0]
         self.assertEqual(method, "fs_write")
 
+    def _put_py(self, remote: str, reply: dict, **overrides) -> mock.Mock:
+        client = mock.Mock()
+        client.call.return_value = reply
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "mod.py"
+            src.write_text("def hello():\n    return 42\n", encoding="utf-8")
+            with mock.patch("mcuctl.cli.get_client", return_value=(client, "tcp")), mock.patch(
+                "mcuctl.cli.ensure_device"
+            ), redirect_stdout(io.StringIO()):
+                cmd_put(self._ns(str(src), remote, **overrides))
+        return client
+
+    def test_mpy_sends_the_local_name_so_an_mpy_remote_name_still_compiles(self):
+        # mcuctl#319: put --mpy mod.py /mod.mpy wrote the source as /mod.mpy.
+        client = self._put_py("/mod.mpy", {"path": "/mod.mpy", "compiled": True}, mpy=True)
+        method, params = client.call.call_args[0]
+        self.assertEqual(method, "fs_write")
+        self.assertEqual(params["src_name"], "mod.py")
+
+    def test_mpy_with_an_older_session_that_did_not_compile_removes_the_file(self):
+        with self.assertRaises(SystemExit) as ctx:
+            self._put_py("/mod.mpy", {"path": "/mod.mpy", "compiled": False}, mpy=True)
+        self.assertIn("didn't compile", str(ctx.exception))
+
+    def test_source_to_an_mpy_name_without_mpy_is_refused_before_writing(self):
+        client = mock.Mock()
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "mod.py"
+            src.write_text("A = 1\n", encoding="utf-8")
+            with mock.patch("mcuctl.cli.get_client", return_value=(client, "tcp")), mock.patch(
+                "mcuctl.cli.ensure_device"
+            ), self.assertRaises(SystemExit) as ctx:
+                cmd_put(self._ns(str(src), "/mod.mpy"))
+        self.assertIn("--mpy", str(ctx.exception))
+        client.call.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

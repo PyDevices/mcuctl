@@ -32,6 +32,8 @@ from test_webrepl import SessionCase
 
 OLD = b"old = 1\n" * 64
 NEW = bytes(range(256)) * 8
+# A .mpy name only takes bytes that start like compiled bytecode.
+NEW_MPY = b"M\x06\x00\x1f" + NEW
 
 
 class FailingBoard(PythonBoard):
@@ -267,21 +269,21 @@ class WebReplPutTests(SessionCase):
         return fake, error
 
     def test_a_dropped_link_partway_keeps_the_old_file(self):
-        data = bytes(range(256)) * 160  # 40 KB: three 16 KB steps
+        data = b"M\x06\x00\x1f" + bytes(range(256)) * 160  # 40 KB: three 16 KB steps
         fake, error = self._write({"/lib/synth.mpy": OLD}, "/lib/synth.mpy", data, drop_after=16 * 1024)
         self.assertIsNotNone(error)
         self.assertEqual(fake.files["/lib/synth.mpy"], OLD)
         self.assertFalse(any(b"'/lib/synth.mpy','wb'" in c for c in fake.commands), fake.commands)
 
     def test_a_flooded_repl_after_the_bytes_keeps_the_old_file_and_takes_the_part_off(self):
-        fake, error = self._write({"/lib/synth.mpy": OLD}, "/lib/synth.mpy", NEW, flood=b"stat(")
+        fake, error = self._write({"/lib/synth.mpy": OLD}, "/lib/synth.mpy", NEW_MPY, flood=b"stat(")
         self.assertIn("could not exec command", str(error))
         self.assertEqual(fake.files, {"/lib/synth.mpy": OLD})
 
     def test_a_put_that_lands_replaces_the_file(self):
-        fake, error = self._write({"/lib/synth.mpy": OLD}, "/lib/synth.mpy", NEW)
+        fake, error = self._write({"/lib/synth.mpy": OLD}, "/lib/synth.mpy", NEW_MPY)
         self.assertIsNone(error)
-        self.assertEqual(fake.files, {"/lib/synth.mpy": NEW})
+        self.assertEqual(fake.files, {"/lib/synth.mpy": NEW_MPY})
 
     def test_a_long_path_still_lands_through_the_file_channel(self):
         dest = "/sd/" + "d" * 70 + "/x.wav"
