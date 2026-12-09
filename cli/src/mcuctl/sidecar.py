@@ -2833,7 +2833,7 @@ class Session:
             )
         problems: list[str] = []
         circuitpython = (self.interpreter or "micropython") == "circuitpython"
-        paths = None if circuitpython else self._mp_paths(t)
+        paths: dict[str, str] = {} if circuitpython else self._mp_paths(t)
         # No password given: a MicroPython board that already has its
         # webrepl_cfg.py keeps it (mcuctl#274). Otherwise the caller has to ask for one.
         if (
@@ -2911,6 +2911,8 @@ class Session:
             expected = None
         elif change.get("host_write"):
             host = self._circuitpy_host_path(path)
+            if host is None:
+                raise RuntimeError("the board's CIRCUITPY drive isn't mounted on this computer")
             try:
                 if new is None:
                     host.unlink()
