@@ -210,6 +210,9 @@ def _omip_drive_full(exc: BaseException) -> bool:
 
     if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
         return True
+    if "(filesystem full?)" in str(exc):
+        # WebREPL's file channel ignores a failed flash write; the size check after it says so.
+        return True
     return "[Errno 28]" in str(getattr(exc, "error_output", ""))
 
 
@@ -226,22 +229,96 @@ class _OmipLog(list):
         _notify("omip_log", {"line": line})
 
 
-def _omip_land(first_removals, units, write, rename, remove, is_new, logs) -> list[str]:
+def _omip_in_order(units: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """omip's units with each package after the ones it needs, otherwise as they came."""
+    by_name = {unit["name"]: unit for unit in units}
+    ordered: list[dict[str, Any]] = []
+    placed: set[int] = set()
+
+    def place(unit: dict[str, Any]) -> None:
+        if id(unit) in placed:
+            return
+        placed.add(id(unit))
+        for name in sorted(unit.get("needs", ())):
+            if name in by_name:
+                place(by_name[name])
+        ordered.append(unit)
+
+    for unit in units:
+        place(unit)
+    return ordered
+
+
+def _omip_room_needed(unit: dict[str, Any], block: int) -> int:
+    """The bytes a unit takes on the drive, rounded up: each file to whole blocks, plus one for its entry."""
+    sizes = [len(data) for _, data in unit["writes"]]
+    if unit["record"] is not None:
+        sizes.append(len(unit["record"][1]))
+    return sum((-(-size // block) + 1) * block for size in sizes)
+
+
+def _omip_land(first_removals, units, write, rename, remove, is_new, logs, remove_folder=None, room=None, asked=()) -> list[str]:
     """Put omip's planned files on the board, a package at a time, and return the packages skipped.
 
-    A package that doesn't fit is skipped, with a message, and the files it
-    added are taken off again so the space goes to the ones after it. A file
-    it replaces lands under a temporary name first, so one that doesn't fit
-    leaves the old file as it was.
+    The packages a package needs land before it. A package that doesn't fit
+    is skipped, with a message, and the files and folders it added are taken
+    off again so the space goes to the ones after it. ``room()``, when given,
+    says the bytes free and the drive's block size, and a package that
+    clearly won't fit is skipped before a file of it is written: a drive
+    filled to the last block can take minutes to answer a write.
+
+    A package that needs one that was skipped is skipped too, before a file
+    of it is written: it couldn't run without it. And a package new to the
+    board that was only there for skipped ones, not one of ``asked`` (the
+    names of the packages asked for) nor needed by one that landed, comes
+    off again. A file it replaces lands under a temporary name first, so one
+    that doesn't fit leaves the old file as it was.
     """
     for path in first_removals:
         remove(path)
     skipped: list[str] = []
-    for unit in units:
+    landed: list[dict[str, Any]] = []
+    folders_there: set[str] = {"", "/"}
+
+    def take_off(added: list[str], new_folders: list[str]) -> None:
+        for dest in added:
+            remove(dest)
+        if remove_folder is not None:
+            for folder in reversed(new_folders):
+                remove_folder(folder)
+                folders_there.discard(folder)
+
+    for unit in _omip_in_order(units):
+        missing = sorted(name for name in unit.get("needs", ()) if name in skipped)
+        if missing:
+            skipped.append(unit["name"])
+            logs.append(f"Skipping {unit['name']}: it needs {', '.join(missing)}, which didn't fit")
+            continue
+        if room is not None and (unit["writes"] or unit["record"] is not None):
+            free, block = room()
+            need = _omip_room_needed(unit, block)
+            if need > free:
+                skipped.append(unit["name"])
+                logs.append(f"Skipping {unit['name']}: the drive is full (it needs {need // 1024} KB, {free // 1024} KB free)")
+                continue
         added: list[str] = []
+        new_folders: list[str] = []
+
+        def note_folders(dest: str, new_folders: list[str] = new_folders) -> None:
+            folder = dest.rpartition("/")[0]
+            parents: list[str] = []
+            while folder not in folders_there:
+                parents.append(folder)
+                folder = folder.rpartition("/")[0]
+            for folder in reversed(parents):
+                if is_new(folder):
+                    new_folders.append(folder)
+                folders_there.add(folder)
+
         try:
             for dest, data in unit["writes"]:
                 if is_new(dest):
+                    note_folders(dest)
                     added.append(dest)
                     write(dest, data)
                 else:
@@ -250,18 +327,40 @@ def _omip_land(first_removals, units, write, rename, remove, is_new, logs) -> li
                     rename(dest + ".part", dest)
                     added.pop()
             if unit["record"] is not None:
+                note_folders(unit["record"][0])
+                if is_new(unit["record"][0]):
+                    added.append(unit["record"][0])
                 write(*unit["record"])
         except Exception as e:
             if not _omip_drive_full(e):
                 raise
-            for dest in added:
-                remove(dest)
+            take_off(added, new_folders)
             skipped.append(unit["name"])
             logs.append(f"Skipping {unit['name']}: the drive is full")
             continue
         for path in unit["stale"]:
             remove(path)
+        landed.append({"unit": unit, "added": added, "new_folders": new_folders})
     if skipped:
+        # What was put on only for the packages that were skipped comes off again.
+        by_name = {item["unit"]["name"]: item for item in landed}
+        keep: set[str] = set()
+        wanted = [item["unit"]["name"] for item in landed if item["unit"]["name"] in asked or not item["unit"].get("new")]
+        while wanted:
+            name = wanted.pop()
+            if name in keep:
+                continue
+            keep.add(name)
+            item = by_name.get(name)
+            if item is not None:
+                wanted.extend(item["unit"].get("needs", ()))
+        for item in reversed(landed):
+            unit = item["unit"]
+            if unit["name"] in keep or not unit.get("new") or unit["record"] is None:
+                continue
+            logs.append(f"Removing {unit['name']}: it was there only for {', '.join(skipped)}")
+            take_off(item["added"], item["new_folders"])
+            skipped.append(unit["name"])
         logs.append(f"Not installed, for want of space: {', '.join(skipped)}. Free some space, or install less, and run it again")
     return skipped
 
@@ -4261,6 +4360,8 @@ print(repr(_out))
             planned_files: list[tuple[str, omip.PlannedFile]] = []
             records: list[tuple[str, str, list[str]]] = []
             seen: set[str] = set()
+            requires: dict[str, set[str]] = {}
+            names: dict[str, str] = {}
             logs = _OmipLog()
             for spec in specs:
                 name, _, version = spec.partition("@")
@@ -4269,6 +4370,7 @@ print(repr(_out))
                     str(channel), resolved_target, seen=seen, firmware=firmware,
                     interpreter=interpreter, cp_major=major, read_record=read_record,
                     mpy=board_mpy, firmware_packages=firmware_packages,
+                    requires=requires, names=names,
                 )
                 omip.walk(plan, name, version or None, indexes)
                 omip.check_needs(plan)
@@ -4279,6 +4381,7 @@ print(repr(_out))
                 planned_files.extend((plan.dest(f), f) for f in plan.files)
                 records.extend(omip.records(plan))
 
+            asked = {names.get(spec.partition("@")[0], omip.record_name(spec.partition("@")[0])) for spec in specs}
             first_removals: list[str] = []
             if circuitpython and any(dest == "/main.py" for dest, _ in planned_files):
                 code = read("/code.py")
@@ -4297,10 +4400,13 @@ print(repr(_out))
             unit_of: dict[str, dict[str, Any]] = {}
             for path, version, files in records:
                 old = read_record(path)
+                name = path.rpartition("/")[2]
                 unit = {
-                    "name": path.rpartition("/")[2],
+                    "name": name,
+                    "needs": requires.get(name, set()),
                     "writes": [],
                     "stale": [f for f in (old[1] if old else ()) if f not in files],
+                    "new": old is None,
                     "record": None if old == (version, files) else (path, omip.record_text(version, files).encode("utf-8")),
                 }
                 units.append(unit)
@@ -4343,7 +4449,20 @@ print(repr(_out))
                 def rename(src: str, dest: str) -> None:
                     t.exec(f"import os\nos.rename({src!r}, {dest!r})")
 
-                skipped = _omip_land(first_removals, units, write, rename, remove, lambda path: not present(path), logs)
+                def remove_folder(path: str) -> None:
+                    try:
+                        t.fs_rmdir(path)
+                    except Exception:
+                        pass
+
+                def room() -> tuple[int, int]:
+                    free, block = t.eval("(lambda s: (s[0] * s[3], s[0]))(__import__('os').statvfs('/'))")
+                    return int(free), int(block) or 4096
+
+                skipped = _omip_land(
+                    first_removals, units, write, rename, remove, lambda path: not present(path), logs,
+                    remove_folder, room, asked,
+                )
                 self._sync_remote_fs(t)
             else:
                 skipped = None
@@ -4357,12 +4476,12 @@ print(repr(_out))
                 "via": "serial" if drive is None else "circuitpy_msc",
                 "skipped": skipped,
                 "_drive": drive,
-                "_land": (first_removals, units),
+                "_land": (first_removals, units, asked),
             }
 
         result = self.with_raw(self._transfer(op))
         drive = result.pop("_drive")
-        first_removals, units = result.pop("_land")
+        first_removals, units, asked = result.pop("_land")
         if drive is not None:
             # Written by the computer, once the board is back at its REPL.
             logs = _OmipLog([result["output"]] if result["output"] else [])
@@ -4384,8 +4503,20 @@ print(repr(_out))
             def rename(src: str, dest: str) -> None:
                 os.replace(map_circuitpy_remote_path(drive, src), map_circuitpy_remote_path(drive, dest))
 
+            def remove_folder(path: str) -> None:
+                try:
+                    map_circuitpy_remote_path(drive, path).rmdir()
+                except OSError:
+                    pass
+
+            def room() -> tuple[int, int]:
+                # The computer's view of the drive; FAT's clusters stand in for blocks.
+                usage = shutil.disk_usage(drive)
+                return usage.free, 512
+
             result["skipped"] = _omip_land(
-                first_removals, units, write, rename, remove, lambda path: not map_circuitpy_remote_path(drive, path).exists(), logs
+                first_removals, units, write, rename, remove,
+                lambda path: not map_circuitpy_remote_path(drive, path).exists(), logs, remove_folder, room, asked,
             )
             result["output"] = "\n".join(logs)
         for spec in specs:
