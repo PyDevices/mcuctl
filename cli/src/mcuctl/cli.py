@@ -1465,7 +1465,15 @@ def cmd_exec(ns: argparse.Namespace) -> None:
     try:
         ensure_device(client, ns.device, ns.baud)
         follow = not bool(getattr(ns, "no_follow", False))
-        out(client.call("exec", {"code": ns.code, "follow": follow}))
+        params: dict[str, Any] = {"code": ns.code, "follow": follow}
+        timeout = getattr(ns, "timeout", None)
+        if timeout is not None:
+            if not follow:
+                raise ValueError("--timeout doesn't apply with --no-follow: exec returns as soon as the code starts")
+            params["timeout"] = timeout
+            if isinstance(client, TcpClient):
+                client.call_timeout = None
+        out(client.call("exec", params))
     finally:
         if mode.startswith("sidecar"):
             client.close()
@@ -2894,6 +2902,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-follow",
         action="store_true",
         help="Do not wait for raw-REPL EOF (use for long-running / UI code)",
+    )
+    ex.add_argument(
+        "--timeout",
+        type=_follow_timeout_arg,
+        metavar="SECONDS",
+        help="How long the code may print nothing before mcuctl stops waiting (default 10); 0 waits until it ends",
     )
     ex.set_defaults(func=cmd_exec)
 
