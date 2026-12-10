@@ -83,6 +83,8 @@ class FolderBoard:
         self.denied = False
         # The bytes the drive holds, or None for room enough.
         self.space = None
+        # The drive's block size, as statvfs gives it. 1 lets a write find the drive full.
+        self.block = 1
 
     def _at(self, path: str) -> Path:
         return self.root / path.lstrip("/")
@@ -118,7 +120,9 @@ class FolderBoard:
         if expr == "storage.getmount('/').readonly":
             return self.readonly
         if "statvfs" in expr:
-            return 1 << 30 if self.space is None else max(self.space - self.used(), 0)
+            free = 1 << 30 if self.space is None else max(self.space - self.used(), 0)
+            # With the block size too, for omip's check before a package is written.
+            return (free, self.block) if "s[0])" in expr else free
         return self.mpy
 
     def fs_exists(self, path):
@@ -138,6 +142,10 @@ class FolderBoard:
 
     def used(self):
         return sum(p.stat().st_size for p in self.root.rglob("*") if p.is_file())
+
+    def fs_rmdir(self, path):
+        self.writes.append("rmdir " + path)
+        self._at(path).rmdir()
 
     def fs_mkdir(self, path):
         if self.denied or (self.space is not None and self.used() >= self.space):
@@ -825,12 +833,60 @@ class CircuitPython(Base):
     def test_a_package_that_doesnt_fit_is_skipped_and_the_rest_land(self):
         self.add_sized()
         self.board.space = 2000
-        result = self.session.omip_install(["suite"])
-        self.assertEqual(sorted(self.on_board()), ["/lib/after.py", "/lib/small.py", "/lib/suite.py"])
+        result = self.session.omip_install(["small", "big", "after"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/after.py", "/lib/small.py"])
         self.assertEqual(result["skipped"], ["big"])
         self.assertIn("Skipping big: the drive is full", result["output"])
         self.assertIn("Not installed, for want of space: big.", result["output"])
-        self.assertEqual(sorted(self.records()), ["after", "small", "suite"])
+        self.assertEqual(sorted(self.records()), ["after", "small"])
+        self.assertFalse((self.board_root / "lib" / "big").exists())
+
+    def test_a_package_whose_dependency_doesnt_fit_comes_off_too(self):
+        self.add_sized()
+        self.board.space = 2000
+        result = self.session.omip_install(["suite"])
+        self.assertEqual(self.on_board(), {})
+        self.assertEqual(result["skipped"], ["big", "suite", "small", "after"])
+        self.assertIn("Skipping suite: it needs big, which didn't fit", result["output"])
+        self.assertIn("Removing small: it was there only for big, suite", result["output"])
+        self.assertEqual(self.records(), {})
+
+    def test_a_dependency_another_package_asked_for_needs_stays(self):
+        self.add_sized()
+        self.board.space = 2000
+        result = self.session.omip_install(["suite", "small"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/small.py"])
+        self.assertEqual(sorted(result["skipped"]), ["after", "big", "suite"])
+
+    def test_a_dependency_already_on_the_board_stays(self):
+        self.add_sized()
+        self.session.omip_install(["small"])
+        self.board.space = 2000
+        result = self.session.omip_install(["suite"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/small.py"])
+        self.assertEqual(sorted(result["skipped"]), ["after", "big", "suite"])
+
+    def test_a_package_that_clearly_wont_fit_is_never_written(self):
+        # A drive filled to its last block can take minutes to answer a write.
+        self.add_sized()
+        self.board.space = 2000
+        self.board.block = 512
+        result = self.session.omip_install(["big"])
+        self.assertEqual(result["skipped"], ["big"])
+        self.assertEqual(self.board.writes, [])
+        self.assertIn("Skipping big: the drive is full (it needs", result["output"])
+
+    def test_an_app_whose_dependency_doesnt_fit_leaves_no_trace(self):
+        # As app-midiengine and soundmodule did on a full 8 MB ESP32 (mcuctl#324).
+        add_package(self.ours_root, "11.x", "sound", {"sound/__init__.py": b"s" * 100, "sound/kit.sf2": b"k" * 5000})
+        add_package(self.ours_root, "11.x", "app-synth", {"main.py": b"m" * 100}, target="apps/synth", deps=[["sound", "latest"]])
+        self.board.space = 2000
+        result = self.session.omip_install(["app-synth"], target="/apps")
+        self.assertEqual(result["skipped"], ["sound", "app-synth"])
+        self.assertEqual(self.on_board(), {})
+        self.assertFalse((self.board_root / "lib" / "sound").exists())
+        self.assertFalse((self.board_root / "apps" / "synth").exists())
+        self.assertEqual(self.records(), {})
 
     def test_a_full_drive_that_refuses_a_new_folder_skips_the_package(self):
         self.add_sized()
@@ -868,8 +924,8 @@ class CircuitPython(Base):
             self.session._circuitpy_msc_root = lambda: Path(drive)
             result = self.session.omip_install(["suite"])
             landed = sorted(p.relative_to(drive).as_posix() for p in Path(drive).rglob("*.py"))
-        self.assertEqual(landed, ["lib/after.py", "lib/small.py", "lib/suite.py"])
-        self.assertEqual(result["skipped"], ["big"])
+        self.assertEqual(landed, [])
+        self.assertEqual(result["skipped"], ["big", "suite", "small", "after"])
 
     def test_through_the_drive_while_the_board_has_it_read_only(self):
         self.board.readonly = True

@@ -1924,7 +1924,13 @@ def cmd_omip(ns: argparse.Namespace) -> None:
         }
         if ns.index:
             params["index"] = ns.index
-        out(client.call("omip_install", params, on_notify=_OmipProgress()))
+        result = client.call("omip_install", params, on_notify=_OmipProgress())
+        out(result)
+        skipped = result.get("skipped") if isinstance(result, dict) else None
+        if skipped:
+            # The packages asked for aren't all there: a script must not go on as if they were.
+            print(f"mcuctl omip: not installed, for want of space: {', '.join(skipped)}", file=sys.stderr)
+            raise SystemExit(1)
     finally:
         if mode.startswith("sidecar"):
             client.close()

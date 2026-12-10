@@ -152,6 +152,11 @@ class Plan:
     versions: dict[str, tuple[str, str]] = field(default_factory=dict)
     #: The packages the firmware has frozen in, whole or in part, where that copy runs.
     frozen: list[str] = field(default_factory=list)
+    #: {package: the packages it needs}, by the names their records go by,
+    #: so a package whose dependency doesn't land can come off too.
+    requires: dict[str, set[str]] = field(default_factory=dict)
+    #: {spec: the name its record goes by}, for a spec the walk has seen.
+    names: dict[str, str] = field(default_factory=dict)
 
     @property
     def circuitpython(self) -> bool:
@@ -540,15 +545,22 @@ def check_needs(plan: Plan) -> None:
         raise OmipError(wanted + f"The newest {spec} on {where} is {have or 'of no known version'}")
 
 
-def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owner: Optional[Root] = None) -> None:
+def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owner: Optional[Root] = None) -> Optional[str]:
     """Add the files of ``spec``, and of everything it needs, to ``plan``.
 
     ``owner`` is the root whose folder ``spec``'s files land in; with none,
     ``spec`` is a root of its own.
+
+    Returns:
+        The name ``spec``'s record goes by, or None when nothing of it is
+        installed (the firmware or a stock package has it).
     """
-    if spec in plan.seen or (plan.roots and skip_for_stock(plan, spec)):
-        return
+    if spec in plan.seen:
+        return plan.names.get(spec)
+    if plan.roots and skip_for_stock(plan, spec):
+        return None
     plan.seen.add(spec)
+    asked = spec
     entry = Root()
     package = Package(record_name(spec), version or "")
     if owner is None:
@@ -560,9 +572,11 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
         url = _rewrite_url(spec, version)
         if spec.endswith((".py", ".mpy")):
             name = spec.rsplit("/", 1)[-1]
-            if not frozen_part(plan, spec, [name])[1]:
-                plan.files.append(PlannedFile(name, url, root=owner, package=package))
-            return
+            if frozen_part(plan, spec, [name])[1]:
+                return None
+            plan.files.append(PlannedFile(name, url, root=owner, package=package))
+            plan.names[spec] = package.name
+            return package.name
         if not spec.endswith(".json"):
             url = url.rstrip("/") + "/package.json"
         body = _read_json(url)
@@ -572,7 +586,7 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
     else:
         body, where = look_up(plan, spec, version, indexes)
         if body is False:
-            return
+            return None
         found = board_config_for_here(plan, spec, version, indexes, body)
         if found:
             spec, body, where = found
@@ -582,6 +596,7 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
             raise OmipError(f"Package not found: {spec} (looked on {', '.join(indexes)})")
         source = where
         indexes = [source]
+    plan.names[asked] = plan.names[spec] = package.name
     package.version = body.get("version") or package.version
     plan.versions[spec] = (package.version, source)
     folder = body.get("target")
@@ -616,25 +631,30 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
         if base and not _is_url(url):
             url = f"{base}/{url[2:] if url.startswith('./') else url}"
         plan.files.append(PlannedFile(path, _rewrite_url(url, version), known.get(path), owner, package))
+    def need(name: Optional[str]) -> None:
+        if name and name != package.name:
+            plan.requires.setdefault(package.name, set()).add(name)
+
     for dep, dep_version in body.get("deps", ()):
         if dep_version and dep_version.startswith(">="):
             # The oldest version that will do, not one to fetch: the newest is
             # looked up, and check_needs holds the copy that runs to it.
             plan.needs.append((package.name, package.version, dep, dep_version[2:]))
             dep_version = None
-        walk(plan, dep, dep_version, indexes, None if folder else owner)
+        need(walk(plan, dep, dep_version, indexes, None if folder else owner))
     for dep, dep_version in body.get("upstream", ()):
         # micropython-lib is for MicroPython: CircuitPython's own libraries come
         # from Adafruit's bundle, so only a URL means anything there.
         if plan.circuitpython and not _is_url(dep):
             plan.logs.append(f"Skipping {dep}: it's for MicroPython")
         else:
-            walk(plan, dep, dep_version, [UPSTREAM])
+            need(walk(plan, dep, dep_version, [UPSTREAM]))
     if plan.circuitpython:
         # What it needs from Adafruit's bundle in place of those.
         for dep, dep_version in body.get("circuitpython", ()):
-            walk(plan, dep, dep_version, [ADAFRUIT])
+            need(walk(plan, dep, dep_version, [ADAFRUIT]))
     else:
         # What only MicroPython takes, such as a bus driver built on ``machine``.
         for dep, dep_version in body.get("micropython", ()):
-            walk(plan, dep, dep_version, indexes, None if folder else owner)
+            need(walk(plan, dep, dep_version, indexes, None if folder else owner))
+    return package.name
