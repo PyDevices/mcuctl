@@ -1,3 +1,7 @@
+## v0.3.1rc2 (2026-12-10)
+
+- put --mpy: a .py compiles even when the board name ends in .mpy (#320)
+
 ## v0.3.1rc1 (2026-12-09)
 
 - wifi enable: write boot.py where the board runs it, /flash on STM32 (#317)
