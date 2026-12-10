@@ -18,6 +18,7 @@ user has, including Windows Python vendored into the VS Code extension.
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import os
 import re
@@ -274,6 +275,16 @@ def _accept_key(key: bytes) -> bytes:
     return base64.b64encode(hashlib.sha1(key + _WS_GUID).digest())
 
 
+#: Connect errors that mean the host wasn't found on the network yet, as when
+#: a board on Wi-Fi power save misses an address lookup; ``open`` tries again
+#: for up to ``UNREACHABLE_RETRY_SECS``.
+UNREACHABLE_ERRNOS = frozenset(
+    n for n in (getattr(errno, "EHOSTUNREACH", None), getattr(errno, "ENETUNREACH", None), 10065, 10051) if n
+)
+UNREACHABLE_RETRY_SECS = 15.0
+UNREACHABLE_RETRY_GAP_SECS = 1.0
+
+
 class WebSocketSerial:
     """The pyserial surface mpremote's ``SerialTransport`` uses, over WebREPL.
 
@@ -433,12 +444,29 @@ class WebSocketSerial:
 
     # --- connection -------------------------------------------------------
 
+    def _connect(self) -> Any:
+        """Open the TCP connection, trying again while the host can't be found.
+
+        A board on Wi-Fi power save can miss the computer's address lookup
+        (ARP) for a few seconds, and the connect then fails at once with "No
+        route to host" though the board answers a moment later. Nothing has
+        reached the board yet, so trying again is safe.
+        """
+        deadline = time.monotonic() + UNREACHABLE_RETRY_SECS
+        while True:
+            try:
+                return self._create_connection(
+                    (self._resolve_host(), self.tcp_port), timeout=self.connect_timeout
+                )
+            except OSError as e:
+                if e.errno not in UNREACHABLE_ERRNOS or time.monotonic() >= deadline:
+                    raise
+            time.sleep(UNREACHABLE_RETRY_GAP_SECS)
+
     def open(self) -> None:
         where = f"{self.host}:{self.tcp_port}"
         try:
-            self._sock = self._create_connection(
-                (self._resolve_host(), self.tcp_port), timeout=self.connect_timeout
-            )
+            self._sock = self._connect()
         except socket.timeout as e:
             raise WebReplError(
                 f"{self.port}: no answer from {where} in {self.connect_timeout:.0f} s. "

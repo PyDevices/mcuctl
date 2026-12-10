@@ -657,3 +657,62 @@ class AbandonedLoginTests(unittest.TestCase):
             # the upgrade takes ~0.4 s; 10x that is the budget for the steps after it
             ws.open()
         self.assertGreaterEqual(ws.login_timeout, 3.5)
+
+
+class UnreachableHostTests(unittest.TestCase):
+    """A board on Wi-Fi power save can miss an address lookup for a moment."""
+
+    def _ws(self, create_connection):
+        from mcuctl import webrepl
+
+        ws = WebSocketSerial("ws://192.0.2.1:8266", PASSWORD, create_connection=create_connection)
+        self.addCleanup(ws.close)
+        patch = mock.patch.multiple(webrepl, UNREACHABLE_RETRY_SECS=0.5, UNREACHABLE_RETRY_GAP_SECS=0.01)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return ws
+
+    def test_no_route_is_tried_again_until_the_board_answers(self):
+        import errno
+
+        client_end, board_end = socket.socketpair()
+        self.addCleanup(client_end.close)
+        self.addCleanup(board_end.close)
+        board = FakeBoard(board_end)
+        board.start()
+        tries = []
+
+        def create_connection(addr, timeout=None):
+            tries.append(addr)
+            if len(tries) < 3:
+                raise OSError(errno.EHOSTUNREACH, "No route to host")
+            return client_end
+
+        ws = self._ws(create_connection)
+        ws.open()
+        self.assertEqual(len(tries), 3)
+        self.assertTrue(ws.is_open if hasattr(ws, "is_open") else ws._sock is not None)
+
+    def test_no_route_for_longer_than_the_limit_is_reported(self):
+        import errno
+
+        tries = []
+
+        def create_connection(addr, timeout=None):
+            tries.append(addr)
+            raise OSError(errno.EHOSTUNREACH, "No route to host")
+
+        with self.assertRaisesRegex(Exception, "cannot reach 192.0.2.1:8266"):
+            self._ws(create_connection).open()
+        self.assertGreater(len(tries), 1)
+
+    def test_a_refused_connection_is_not_tried_again(self):
+        tries = []
+
+        def create_connection(addr, timeout=None):
+            tries.append(addr)
+            raise ConnectionRefusedError()
+
+        with self.assertRaisesRegex(Exception, "refused the connection"):
+            self._ws(create_connection).open()
+        self.assertEqual(len(tries), 1)
