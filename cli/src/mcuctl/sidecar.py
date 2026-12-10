@@ -2631,12 +2631,20 @@ class Session:
             pass
         self._start_repl_reader()
 
-    def with_raw(self, fn, soft_reset: bool = False):
-        """Pause friendly REPL, run ``fn`` in raw REPL, then restore REPL."""
+    def with_raw(self, fn, soft_reset: bool = False, resend: bool = True):
+        """Pause friendly REPL, run ``fn`` in raw REPL, then restore REPL.
+
+        A link that dies is reclaimed and ``fn`` run once more. With
+        ``resend`` false, that happens only when the link died before ``fn``
+        started: code that may already have run, such as ``machine.reset()``,
+        isn't sent a second time.
+        """
         with self._lock:
             was_repl = self._repl_mode
+            started = False
             try:
                 self._enter_raw(soft_reset=soft_reset)
+                started = True
                 return fn(self._require())
             except Exception as e:
                 if is_eof_timeout_error(e):
@@ -2651,6 +2659,11 @@ class Session:
                     raise RuntimeError(friendly_exec_timeout_message(str(e))) from e
                 if is_dead_serial_error(e) or "serial handle dead" in str(e).lower():
                     self._release_dead_transport(str(e))
+                    if started and not resend:
+                        raise RuntimeError(
+                            f"the link closed after the code was sent, so it may have run; "
+                            f"it was not sent again (a reset closes the link): {e}"
+                        ) from e
                     # One reclaim + retry for filesystem / short ops.
                     self._reclaim_session(clean=False)
                     self._enter_raw(soft_reset=soft_reset)
@@ -3578,7 +3591,7 @@ print(repr(_out))
                 text = str(out)
             return {"output": text, "followed": bool(follow)}
 
-        return self.with_raw(op, soft_reset=False)
+        return self.with_raw(op, soft_reset=False, resend=False)
 
     def eval(self, expr: str) -> dict[str, Any]:
         def op(t):
