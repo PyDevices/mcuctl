@@ -304,7 +304,7 @@ def _omip_land(first_removals, units, write, rename, remove, is_new, logs, remov
         added: list[str] = []
         new_folders: list[str] = []
 
-        def note_folders(dest: str) -> None:
+        def note_folders(dest: str, new_folders: list[str] = new_folders) -> None:
             folder = dest.rpartition("/")[0]
             parents: list[str] = []
             while folder not in folders_there:
