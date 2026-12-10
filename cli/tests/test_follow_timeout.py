@@ -483,3 +483,60 @@ class ClientAndCliEnvelopeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExecTimeoutTests(unittest.TestCase):
+    """``mcuctl exec`` on code that works quietly, such as an install (mcuctl#328).
+
+    exec used to give up after 10 quiet seconds with an error that dropped
+    what the code had printed and blamed a wedged handle, while the code went
+    on running on the board.
+    """
+
+    def _call(self, board, **params):
+        sidecar = _load_sidecar()
+        session = sidecar.Session()
+        session.transport = board
+        session.device = session.last_device = "ws://board:8266"
+        session._enter_raw = lambda soft_reset=False: None
+        self.session = session
+        with mock.patch.object(sidecar, "SESSION", session), mock.patch.object(sidecar, "_notify"):
+            return sidecar.METHODS["exec"]({"code": QUIET_SCRIPT, "follow": True, **params})
+
+    def test_quiet_code_finishes_with_a_longer_limit(self):
+        board = QuietBoard(b"start\r\n", 20, b"done\r\n")
+        self.assertEqual(self._call(board, timeout=30), {"output": "start\r\ndone\r\n", "followed": True})
+        self.assertEqual(board.timeouts, [30.0])
+
+    def test_timeout_zero_waits_until_the_code_ends(self):
+        board = QuietBoard(b"start\r\n", 3600, b"done\r\n")
+        self.assertEqual(self._call(board, timeout=0)["output"], "start\r\ndone\r\n")
+        self.assertEqual(board.timeouts, [None])
+
+    def test_stopping_early_says_so_and_keeps_the_output(self):
+        board = QuietBoard(b"start\r\n", 20, b"done\r\n")
+        with self.assertRaises(_load_sidecar().FollowTimeoutError) as ctx:
+            self._call(board)
+        msg = str(ctx.exception)
+        self.assertIn("printed nothing for 10 s, so exec stopped waiting", msg)
+        self.assertIn("may still be running on the board", msg)
+        self.assertIn("--timeout 0", msg)
+        self.assertEqual(ctx.exception.partial_output, "start\r\n")
+
+    def test_cli_sends_the_timeout(self):
+        from mcuctl import cli
+
+        client = mock.Mock(spec=["call", "close"])
+        client.call.return_value = {"output": "", "followed": True}
+        with mock.patch.object(cli, "get_client", return_value=(client, "sidecar")), mock.patch.object(
+            cli, "ensure_device"
+        ), redirect_stdout(io.StringIO()):
+            cli.main(["exec", "-d", "COM99", "--timeout", "0", "print(1)"])
+            cli.main(["exec", "-d", "COM99", "print(1)"])
+        self.assertEqual(
+            [c.args for c in client.call.call_args_list],
+            [
+                ("exec", {"code": "print(1)", "follow": True, "timeout": 0.0}),
+                ("exec", {"code": "print(1)", "follow": True}),
+            ],
+        )

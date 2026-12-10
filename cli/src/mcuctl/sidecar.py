@@ -649,6 +649,23 @@ def usb_link_dead_message(detail: str, device: Optional[str], ws: Optional[str])
     )
 
 
+def friendly_exec_quiet_message(detail: str, timeout: Optional[float]) -> str:
+    """The error for an ``exec`` that stopped waiting on code that went quiet.
+
+    The code is still running on the board, and may finish on its own; an
+    install that writes one large file can be silent for longer than the
+    limit (mcuctl#328).
+    """
+    secs = FOLLOW_TIMEOUT_SECS if timeout is None else timeout
+    return (
+        f"{detail}\n"
+        f"The code printed nothing for {secs:g} s, so exec stopped waiting; it may "
+        "still be running on the board. Give it longer with --timeout SECONDS, or "
+        "--timeout 0 to wait until it ends. To watch it, use `mcuctl monitor`; "
+        "to stop it: interrupt, soft-reset, or hard-reset."
+    )
+
+
 def friendly_exec_timeout_message(detail: str) -> str:
     return (
         f"{detail}\n"
@@ -2628,6 +2645,9 @@ class Session:
                     if dead_link:
                         message = usb_link_dead_message(str(e), self.device or self.last_device, self._known_ws())
                         raise UsbLinkDeadError(message, "", None) from e
+                    if isinstance(e, FollowTimeoutError):
+                        message = friendly_exec_quiet_message(str(e), e.timeout)
+                        raise FollowTimeoutError(message, e.partial_output, e.timeout) from e
                     raise RuntimeError(friendly_exec_timeout_message(str(e))) from e
                 if is_dead_serial_error(e) or "serial handle dead" in str(e).lower():
                     self._release_dead_transport(str(e))
@@ -3539,9 +3559,17 @@ print(repr(_out))
 
     # --- exec / control ---
 
-    def exec(self, code: str, follow: bool = True) -> dict[str, Any]:
+    def exec(
+        self, code: str, follow: bool = True, timeout: Optional[float] = FOLLOW_TIMEOUT_SECS
+    ) -> dict[str, Any]:
+        """Run ``code`` in the raw REPL and return what it printed.
+
+        With ``follow``, ``timeout`` is how long the code may print nothing
+        before exec stops waiting; ``None`` waits until it ends.
+        """
+
         def op(t):
-            out = t.exec(code) if follow else t.exec_raw_no_follow(code.encode())
+            out = exec_follow(t, code, timeout) if follow else t.exec_raw_no_follow(code.encode())
             if out is None:
                 text = ""
             elif isinstance(out, bytes):
@@ -6172,7 +6200,9 @@ METHODS = {
     "fs_cp": lambda p: SESSION.fs_cp(
         p["src"], p["dest"], bool(p.get("verify", False)), bool(p.get("mpy", False))
     ),
-    "exec": lambda p: SESSION.exec(p["code"], bool(p.get("follow", True))),
+    "exec": lambda p: SESSION.exec(
+        p["code"], bool(p.get("follow", True)), follow_timeout(p.get("timeout"))
+    ),
     "eval": lambda p: SESSION.eval(p["expr"]),
     "run_script": lambda p: SESSION.run_script(
         p["source"], bool(p.get("follow", False)), follow_timeout(p.get("timeout"))
