@@ -1,3 +1,7 @@
+## v0.3.1rc4 (2026-12-10)
+
+- omip: the firmware check no longer runs the modules it finds (#333)
+
 ## v0.3.1rc3 (2026-12-10)
 
 - WebREPL: a board that misses an address lookup is tried again (#331)
