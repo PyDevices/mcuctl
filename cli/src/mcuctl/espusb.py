@@ -35,13 +35,15 @@ night's unattended flashing. `task_state` exists so a caller can tell
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, Optional
 
 TASK_NAME = "mcuctl-restart-esp-usb"
 
@@ -59,6 +61,13 @@ INSTANCE_ID_RE = re.compile(r"^USB\\VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4}\\[0-9A
 
 MAX_REQUEST_CHARS = 200
 _TASK_WAIT_SECS = 45.0
+#: How long a caller waits for another's restart to finish before giving up.
+_LOCK_WAIT_SECS = 180.0
+#: A lock older than this was left by a caller that died holding it: a restart
+#: holds it for at most _TASK_WAIT_SECS and a few PowerShell calls.
+_LOCK_STALE_SECS = 120.0
+#: The first line of each run in the task's transcript.
+_RUN_START = "--- restart-esp-usb starting"
 
 
 class RecoveryError(RuntimeError):
@@ -119,6 +128,88 @@ def request_path() -> Path:
 def log_path() -> Path:
     """The task's transcript. Written by SYSTEM, readable here, not writable here."""
     return _win_to_local(_known_folder("ProgramFiles")) / "mcuctl" / "restart-esp-usb.log"
+
+
+def lock_path() -> Path:
+    """Held by the one caller driving the task, beside the request file.
+
+    There is one request file and one task, so two callers at once would
+    overwrite each other's request, and each would read the other's run as
+    its own (mcuctl#323). A file created exclusively works the same from
+    Windows Python and from WSL, where an flock on ``/mnt/c`` would not.
+    """
+    return request_path().with_name("restart-esp-usb.lock")
+
+
+@contextmanager
+def _one_at_a_time(path: Path, wait: float = _LOCK_WAIT_SECS) -> Iterator[None]:
+    """Hold ``path`` while this caller drives the task, waiting for any other caller first."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                age = time.time() - path.stat().st_mtime
+            except FileNotFoundError:
+                continue
+            if age > _LOCK_STALE_SECS:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                continue
+            if time.monotonic() > deadline:
+                raise RecoveryError(
+                    f"another usb-restart has held {path} for {age:.0f}s. Wait for it and run this again, "
+                    f"or delete the file if no usb-restart is running."
+                ) from None
+            time.sleep(0.25)
+            continue
+        except OSError as exc:
+            raise RecoveryError(f"could not create the lock file {path}: {exc}") from exc
+        break
+    try:
+        os.write(fd, f"{os.getpid()}\n".encode())
+        os.close(fd)
+        yield
+    finally:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _log_size() -> int:
+    try:
+        return log_path().stat().st_size
+    except (OSError, RecoveryError):
+        return 0
+
+
+def _runs_since(offset: int) -> list[list[str]]:
+    """The task's runs written to its transcript after byte ``offset``, each as its lines."""
+    try:
+        with open(log_path(), "rb") as f:
+            if f.seek(0, 2) < offset:
+                offset = 0  # the transcript was started again
+            f.seek(offset)
+            text = f.read().decode("utf-8", errors="replace")
+    except (OSError, RecoveryError):
+        return []
+    runs: list[list[str]] = []
+    for line in text.splitlines():
+        if _RUN_START in line or not runs:
+            runs.append([])
+        runs[-1].append(line)
+    return runs
+
+
+def _names(run: list[str], instance_id: str) -> bool:
+    """Whether ``run`` was a run for ``instance_id``: its ``target`` line names it."""
+    want = f"target {instance_id}".lower()
+    return any(line.lower().endswith(want) for line in run)
 
 
 # ------------------------------------------------------------------ devices
@@ -277,10 +368,13 @@ def _task_is_running() -> bool:
 def restart_device(instance_id: str, wait: float = _TASK_WAIT_SECS) -> dict[str, Any]:
     """Restart one board's USB node through the task. No elevation here.
 
-    Returns the task's exit code and the tail of its transcript. The exit codes
-    are the script's: 0 restarted, 2 no request, 3 request refused, 4 no such
-    device attached, 5 the restart itself failed, 6 the restart was accepted and
-    the node came back not OK.
+    Returns the task's exit code and its transcript of this call's run. The
+    exit codes are the script's: 0 restarted, 2 no request, 3 request
+    refused, 4 no such device attached, 5 the restart itself failed, 6 the
+    restart was accepted and the node came back not OK.
+
+    One caller drives the task at a time, so a call made while another runs
+    waits its turn, and its result is the run that named its own device.
     """
     target = validate_instance_id(instance_id)
 
@@ -289,35 +383,71 @@ def restart_device(instance_id: str, wait: float = _TASK_WAIT_SECS) -> dict[str,
         raise RecoveryError(reason)
 
     request = request_path()
-    try:
-        request.parent.mkdir(parents=True, exist_ok=True)
-        # The id goes into a file and nowhere else. It is never spliced into a
-        # command line, here or on the PowerShell side.
-        request.write_text(target + "\n", encoding="utf-8")
-    except OSError as exc:
-        raise RecoveryError(f"could not write the request file {request}: {exc}") from exc
+    with _one_at_a_time(lock_path()):
+        # A caller from before the lock may still have the task running.
+        deadline = time.monotonic() + wait
+        while _task_is_running():
+            if time.monotonic() > deadline:
+                raise RecoveryError(f"{TASK_NAME} was already running, and still was after {wait:.0f}s.")
+            time.sleep(0.5)
+        offset = _log_size()
+        try:
+            request.parent.mkdir(parents=True, exist_ok=True)
+            # The id goes into a file and nowhere else. It is never spliced into a
+            # command line, here or on the PowerShell side.
+            request.write_text(target + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise RecoveryError(f"could not write the request file {request}: {exc}") from exc
 
-    before = task_state().get("lastRun")
-    _ps(f"Start-ScheduledTask -TaskName '{TASK_NAME}'")
+        _ps(f"Start-ScheduledTask -TaskName '{TASK_NAME}'")
 
-    deadline = time.monotonic() + wait
-    while time.monotonic() < deadline:
-        if not _task_is_running():
-            break
-        time.sleep(0.5)
-    else:
-        raise RecoveryError(
-            f"{TASK_NAME} was still running after {wait:.0f}s. Read its transcript at {log_path()}."
-        )
+        # The task may not show as running yet when first asked, so a run is
+        # over once it isn't running and its transcript has grown, or it has
+        # stayed stopped for a few seconds without writing anything.
+        deadline = time.monotonic() + wait
+        idle_since: Optional[float] = None
+        while True:
+            if not _task_is_running():
+                if _log_size() > offset:
+                    break
+                idle_since = idle_since or time.monotonic()
+                if time.monotonic() - idle_since > 5.0:
+                    break
+            else:
+                idle_since = None
+            if time.monotonic() > deadline:
+                raise RecoveryError(
+                    f"{TASK_NAME} was still running after {wait:.0f}s. Read its transcript at {log_path()}."
+                )
+            time.sleep(0.5)
 
-    after = task_state()
-    result = {
+        after = task_state()
+        runs = _runs_since(offset)
+
+    mine = [run for run in runs if _names(run, target)]
+    result: dict[str, Any] = {
         "instanceId": target,
         "taskResult": after.get("lastResult"),
         "lastRun": after.get("lastRun"),
-        "ranThisTime": after.get("lastRun") != before,
-        "log": tail_log(),
+        "ranThisTime": bool(mine),
+        "log": mine[-1] if mine else [line for run in runs for line in run][-20:],
     }
+    if not mine:
+        result["ok"] = False
+        result["hint"] = (
+            "the task ran, but not for this device: another request took its place, "
+            "from a caller that doesn't wait its turn. Nothing was restarted for this one; run it again."
+            if runs
+            else "the task wrote nothing to its transcript, so this device wasn't restarted. "
+            f"Read {log_path()} and the task's history."
+        )
+        return result
+    if runs[-1] is not mine[-1]:
+        # Another run came after this one, so the task's result is that run's.
+        result["taskResult"] = None
+        result["ok"] = False
+        result["hint"] = "another restart ran after this one, so its result can't be told. Read the log above."
+        return result
     result["ok"] = result["taskResult"] == 0
     if not result["ok"]:
         result["hint"] = _EXIT_HINTS.get(

@@ -33,6 +33,9 @@ import ntpath
 import os
 import shutil
 import subprocess
+import tempfile
+import threading
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -198,6 +201,114 @@ class TaskStateTests(unittest.TestCase):
             self.assertRaises(espusb.RecoveryError),
         ):
             espusb.restart_device(TEMBED)
+
+
+class _FakeTask:
+    """The scheduled task, played in a thread: one run at a time, as Windows runs it.
+
+    A start while a run is going is ignored, as Task Scheduler ignores one for
+    a task that allows a single instance. Each run reads the request file
+    after a moment, deletes it, and writes its run to the transcript.
+    """
+
+    def __init__(self, folder: Path):
+        self.request = folder / "restart-esp-usb.target"
+        self.log = folder / "restart-esp-usb.log"
+        self.run: threading.Thread | None = None
+        self.guard = threading.Lock()
+        self.restarted: list[str] = []
+
+    def running(self) -> bool:
+        return self.run is not None and self.run.is_alive()
+
+    def ps(self, script: str, timeout: float = 60.0) -> str:
+        if script.startswith("Start-ScheduledTask"):
+            with self.guard:
+                if not self.running():
+                    self.run = threading.Thread(target=self._run)
+                    self.run.start()
+        return ""
+
+    def _run(self):
+        time.sleep(0.3)
+        lines = ["--- restart-esp-usb starting (dryRun=False, user=NT AUTHORITY\\SYSTEM) ---"]
+        target = self.request.read_text().strip()
+        self.request.unlink()
+        lines += [f"target {target}", "pnputil /restart-device ok", 'back as "USB-SERIAL CH340" status=OK', "--- restart-esp-usb done ---"]
+        time.sleep(0.3)
+        self.restarted.append(target)
+        with open(self.log, "a") as f:
+            f.writelines(f"2026-12-09T20:05:26-06:00 {line}\n" for line in lines)
+
+
+class OneCallerAtATime(unittest.TestCase):
+    """Two restarts at once each restart, and report, their own board (mcuctl#323)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.task = _FakeTask(self.folder)
+        for name, value in (
+            ("recovery_available", lambda: (True, "ready")),
+            ("request_path", lambda: self.task.request),
+            ("log_path", lambda: self.task.log),
+            ("_ps", self.task.ps),
+            ("_task_is_running", self.task.running),
+            ("task_state", lambda: {"lastResult": 0, "lastRun": "now"}),
+        ):
+            patch = mock.patch.object(espusb, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_two_at_once_each_restart_their_own_board(self):
+        results = {}
+
+        def call(instance_id):
+            results[instance_id] = espusb.restart_device(instance_id, wait=10)
+
+        threads = [threading.Thread(target=call, args=(i,)) for i in (CH343, FTDI)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(sorted(self.task.restarted), sorted([CH343, FTDI]))
+        for instance_id in (CH343, FTDI):
+            result = results[instance_id]
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(result["ranThisTime"])
+            self.assertIn(f"target {instance_id}", "\n".join(result["log"]))
+            self.assertNotIn("target", "\n".join(line for line in result["log"] if instance_id not in line))
+        self.assertFalse(espusb.lock_path().exists())
+
+    def test_a_run_for_another_board_is_not_reported_as_this_ones(self):
+        # A caller from before the lock overwrote this one's request.
+        real = self.task.ps
+
+        def ps(script, timeout=60.0):
+            if script.startswith("Start-ScheduledTask"):
+                self.task.request.write_text(FTDI + "\n")
+            return real(script, timeout)
+
+        with mock.patch.object(espusb, "_ps", ps):
+            result = espusb.restart_device(CH343, wait=10)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["ranThisTime"])
+        self.assertIn("not for this device", result["hint"])
+
+    def test_a_lock_left_by_a_caller_that_died_is_taken_over(self):
+        lock = espusb.lock_path()
+        lock.write_text("1234\n")
+        old = time.time() - espusb._LOCK_STALE_SECS - 5
+        os.utime(lock, (old, old))
+        self.assertTrue(espusb.restart_device(CH343, wait=10)["ok"])
+
+    def test_a_held_lock_makes_a_caller_wait_then_give_up(self):
+        espusb.lock_path().write_text("1234\n")
+        with mock.patch.object(espusb, "_LOCK_WAIT_SECS", 0.5), self.assertRaisesRegex(espusb.RecoveryError, "another usb-restart"):
+            with espusb._one_at_a_time(espusb.lock_path(), wait=0.5):
+                pass
+        self.assertEqual(self.task.restarted, [])
 
 
 def _powershell() -> str | None:
