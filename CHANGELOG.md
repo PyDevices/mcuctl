@@ -1,3 +1,11 @@
+## v0.3.1rc3 (2026-12-10)
+
+- WebREPL: a board that misses an address lookup is tried again (#331)
+- exec: code is sent once, even when the link drops after it (#330)
+- exec: --timeout for code that works quietly, and a plain error when it stops waiting (#329)
+- usb-restart: one call at a time, each reporting only its own board's run (#326)
+- omip: a package that can't fit leaves nothing behind, and the run fails (#325)
+
 ## v0.3.1rc2 (2026-12-10)
 
 - put --mpy: a .py compiles even when the board name ends in .mpy (#320)
