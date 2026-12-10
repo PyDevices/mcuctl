@@ -305,9 +305,11 @@ class OneCallerAtATime(unittest.TestCase):
 
     def test_a_held_lock_makes_a_caller_wait_then_give_up(self):
         espusb.lock_path().write_text("1234\n")
-        with mock.patch.object(espusb, "_LOCK_WAIT_SECS", 0.5), self.assertRaisesRegex(espusb.RecoveryError, "another usb-restart"):
-            with espusb._one_at_a_time(espusb.lock_path(), wait=0.5):
-                pass
+        with (
+            self.assertRaisesRegex(espusb.RecoveryError, "another usb-restart"),
+            espusb._one_at_a_time(espusb.lock_path(), wait=0.5),
+        ):
+            pass
         self.assertEqual(self.task.restarted, [])
 
 
