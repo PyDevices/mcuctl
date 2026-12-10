@@ -14,8 +14,14 @@ if something is broken or missing for you, open an
 - **Translations.** The browser interface and the extension in your
   language, with English as the fallback for anything not yet translated.
 - **ROMFS from the panels.** Build a ROMFS image from a folder and write it
-  to the board from the desktop app, the browser page and VS Code, as
-  `mcuctl romfs build` and `deploy` do now.
-- **Forget a Wi-Fi board in the browser page.** The desktop app and the
-  browser page get the Connect list's counterpart of VS Code's Forget a
-  Wi-Fi Board.
+  to the board from the desktop app and VS Code, as `mcuctl romfs build` and
+  `deploy` do now.
+- **Forget a Wi-Fi board in the desktop app.** The desktop app gets the
+  Connect list's counterpart of VS Code's Forget a Wi-Fi Board.
+- **mpremote's grammar.** Board paths written `:path` in every command, the
+  device named first, and shared commands taking mpremote's arguments. An old
+  form gets an error that shows the new one.
+- **The browser page points to Workbench.** It keeps mcuctl's own sign-in
+  flows and links to Workbench for working with a board.
+- **Room for ROMFS on an ESP32.** Turn a spare OTA slot, or part of the
+  filesystem, into a `romfs` partition, on firmware that supports ROMFS.
