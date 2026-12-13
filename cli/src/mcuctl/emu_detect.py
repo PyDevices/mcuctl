@@ -1015,6 +1015,14 @@ def _scan_binary_hints(blob: bytes, cfg: DetectedConfig) -> None:
                 cfg.csi_sensor = sensor
                 break
 
+    if (
+        cfg.console == "auto"
+        and cfg.chip in ("esp32p4", "esp32s31")
+        and (b"TinyUSB" in blob or b"Board CDC" in blob or b"tud_cdc_n_write" in blob)
+        and (b"uart_driver_install" in blob or b"UART0" in blob or b"uart_stdout_tx" in blob)
+    ):
+        cfg.console = "uart0"
+
 
 def inspect_firmware(
     firmware_path: Path,

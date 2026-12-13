@@ -434,6 +434,8 @@ def build_native_argv(
         argv += ["--cosim-board", detected.cosim_board_path]
     if "--efuse" not in user_flags and detected.efuse_path:
         argv += ["--efuse", detected.efuse_path]
+    if "--console" not in user_flags and detected.console and detected.console != "auto":
+        argv += ["--console", detected.console]
     if "--csi-sensor" not in user_flags and detected.csi_sensor and detected.chip == "esp32p4":
         argv += ["--csi-sensor", detected.csi_sensor]
     if "--i2c-dev" not in user_flags:

@@ -581,6 +581,64 @@ class EspEmuCoreTests(unittest.TestCase):
         self.assertIn("1:0x45", cfg_mpy.i2c_devs)
         self.assertIn("1:0x38", cfg_mpy.i2c_devs)
 
+    def test_dual_usb_phy_console_autodetection(self) -> None:
+        p4_dual = emu_detect.DetectedConfig(
+            firmware_path="p4.bin",
+            chip="esp32p4",
+            bootloader_offset=0x2000,
+            needs_padding=False,
+            flash_size_bytes=16 << 20,
+        )
+        emu_detect._scan_binary_hints(b"TinyUSB\x00uart_driver_install\x00", p4_dual)
+        self.assertEqual(p4_dual.console, "uart0")
+
+        s31_dual = emu_detect.DetectedConfig(
+            firmware_path="s31.bin",
+            chip="esp32s31",
+            bootloader_offset=0x2000,
+            needs_padding=False,
+            flash_size_bytes=16 << 20,
+        )
+        emu_detect._scan_binary_hints(b"Board CDC\x00UART0\x00", s31_dual)
+        self.assertEqual(s31_dual.console, "uart0")
+
+        s3_dual = emu_detect.DetectedConfig(
+            firmware_path="s3.bin",
+            chip="esp32s3",
+            bootloader_offset=0,
+            needs_padding=False,
+            flash_size_bytes=8 << 20,
+        )
+        emu_detect._scan_binary_hints(b"TinyUSB\x00uart_driver_install\x00", s3_dual)
+        self.assertEqual(s3_dual.console, "auto")
+
+        p4_tinyusb_only = emu_detect.DetectedConfig(
+            firmware_path="p4_cdc.bin",
+            chip="esp32p4",
+            bootloader_offset=0x2000,
+            needs_padding=False,
+            flash_size_bytes=16 << 20,
+        )
+        emu_detect._scan_binary_hints(b"TinyUSB\x00", p4_tinyusb_only)
+        self.assertEqual(p4_tinyusb_only.console, "auto")
+
+        argv_auto = esp_emu.build_native_argv(
+            Path("esp-emu"), p4_dual, Path("flash.bin"), http_port=0, webrepl_port=0
+        )
+        self.assertIn("--console", argv_auto)
+        self.assertEqual(argv_auto[argv_auto.index("--console") + 1], "uart0")
+
+        argv_override = esp_emu.build_native_argv(
+            Path("esp-emu"),
+            p4_dual,
+            Path("flash.bin"),
+            http_port=0,
+            webrepl_port=0,
+            extra_args=["--console", "usb-cdc"],
+        )
+        self.assertEqual(argv_override.count("--console"), 1)
+        self.assertEqual(argv_override[argv_override.index("--console") + 1], "usb-cdc")
+
 
 if __name__ == "__main__":
     unittest.main()
