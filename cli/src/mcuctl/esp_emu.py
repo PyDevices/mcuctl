@@ -380,6 +380,12 @@ def prepare_flash_image(
 # Command-line assembly (all esp-emu flags exposed; explicit flags always win)
 # ---------------------------------------------------------------------------
 
+def _strip_wasm_i2c_pin_opts(spec: str) -> str:
+    """Drop optional ``scl=N`` / ``sda=N`` suffixes when invoking native ``esp-emu``."""
+    parts = [p for p in spec.split(",") if not (p.startswith("scl=") or p.startswith("sda="))]
+    return ",".join(parts) if parts else spec
+
+
 def build_native_argv(
     exe: Path,
     detected: emu_detect.DetectedConfig,
@@ -432,7 +438,7 @@ def build_native_argv(
         argv += ["--csi-sensor", detected.csi_sensor]
     if "--i2c-dev" not in user_flags:
         for spec in detected.i2c_devs:
-            argv += ["--i2c-dev", spec]
+            argv += ["--i2c-dev", _strip_wasm_i2c_pin_opts(spec)]
     if "--sd" not in user_flags and sd_image is not None:
         sd_arg = str(sd_image)
         if detected.sd_spec:
@@ -804,6 +810,9 @@ def start_instance(
             "skipRom": "--skip-rom" in user_flags,
             "ephemeral": bool(ephemeral),
             "i2cDevs": i2c_devs,
+            "i2cBuses": {
+                str(k): {"scl": v[0], "sda": v[1]} for k, v in sorted(detected.i2c_buses.items())
+            },
             "sdUrl": "/api/sd.img" if sd_img else None,
             "sdOptions": sd_opts,
             "wifiSsid": _flag_value(extra, "--wifi-ssid") or detected.wifi_ssid,

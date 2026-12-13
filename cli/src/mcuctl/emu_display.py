@@ -942,8 +942,10 @@ async function pollStatus() {
   }
 }
 
-function parseI2cDevs(specs, skipAddr) {
+function parseI2cDevs(specs, skipAddr, i2cBuses) {
   const map = new Map();
+  const busEntries = Object.entries(i2cBuses || {});
+  const soleBus = busEntries.length === 1 ? busEntries[0][1] : null;
   for (const raw of (specs || [])) {
     const parts = String(raw).split(",");
     const first = parts[0] || "";
@@ -958,10 +960,18 @@ function parseI2cDevs(specs, skipAddr) {
     if (!Number.isFinite(addr) || addr < 0 || addr > 0x7f) continue;
     if (skipAddr != null && addr === skipAddr) continue;
     let fill = 0;
+    let sclPin = null;
+    let sdaPin = null;
     const regs = new Map();
     for (const opt of parts.slice(1)) {
       if (opt.startsWith("fill=")) {
         fill = parseInt(opt.slice(5), 0) & 0xff;
+      } else if (opt.startsWith("scl=")) {
+        const v = parseInt(opt.slice(4), 0);
+        if (Number.isFinite(v)) sclPin = v;
+      } else if (opt.startsWith("sda=")) {
+        const v = parseInt(opt.slice(4), 0);
+        if (Number.isFinite(v)) sdaPin = v;
       } else if (opt.startsWith("reg=")) {
         const rest = opt.slice(4);
         if (rest.includes("=")) {
@@ -970,8 +980,23 @@ function parseI2cDevs(specs, skipAddr) {
         }
       }
     }
+    if (sclPin === null || sdaPin === null) {
+      const busPins = (Number.isFinite(port) ? (i2cBuses || {})[String(port)] : null) || soleBus;
+      if (busPins) {
+        if (sclPin === null && Number.isFinite(busPins.scl)) sclPin = busPins.scl;
+        if (sdaPin === null && Number.isFinite(busPins.sda)) sdaPin = busPins.sda;
+      }
+    }
     if (!map.has(addr)) map.set(addr, []);
-    map.get(addr).push({ port: Number.isFinite(port) ? port : null, fill, regs, lastReg: 0 });
+    map.get(addr).push({
+      port: Number.isFinite(port) ? port : null,
+      sclPin,
+      sdaPin,
+      fill,
+      regs,
+      lastReg: 0,
+      peerName: null,
+    });
   }
   return map;
 }
@@ -1042,7 +1067,7 @@ async function startWasm(st) {
     const wantDsi = st.chip === "esp32p4" || st.displayKind === "dsi";
     const csiAddrs = { ov5647: 0x36, sc2336: 0x30, ov2710: 0x36, sc202cs: 0x36 };
     const skipAddr = wasmCfg.csiSensor ? csiAddrs[String(wasmCfg.csiSensor).split("@")[0].toLowerCase()] : null;
-    const i2cMap = parseI2cDevs(wasmCfg.i2cDevs, skipAddr);
+    const i2cMap = parseI2cDevs(wasmCfg.i2cDevs, skipAddr, wasmCfg.i2cBuses);
     let cosimMod = null;
     let pbv1 = null;
     let hasCosim = false;
@@ -1050,7 +1075,22 @@ async function startWasm(st) {
     let dsiDirty = false;
     let lastFramePost = 0;
 
-    if ((wantDsi || i2cMap.size > 0) && typeof emu.cosim_attach === "function") {
+    const i2cClaimSpecs = [];
+    const seenI2cClaims = new Set();
+    for (const [addr, specs] of i2cMap.entries()) {
+      for (const spec of specs) {
+        if (spec.sclPin !== null && spec.sdaPin !== null) {
+          const key = `${spec.sclPin}:${spec.sdaPin}:0x${addr.toString(16)}`;
+          if (!seenI2cClaims.has(key)) {
+            seenI2cClaims.add(key);
+            spec.peerName = `mcuctl-i2c-${spec.port ?? 0}-0x${addr.toString(16)}`;
+            i2cClaimSpecs.push({ addr, spec });
+          }
+        }
+      }
+    }
+
+    if ((wantDsi || i2cClaimSpecs.length > 0) && typeof emu.cosim_attach === "function") {
       try {
         const [pbRes, csRes] = await Promise.all([
           import("/wasm/vendor/esp_cosim_pb.js"),
@@ -1058,22 +1098,23 @@ async function startWasm(st) {
         ]);
         pbv1 = pbRes.default.esp_cosim.v1;
         cosimMod = csRes;
-        const claims = [];
-        if (wantDsi) claims.push({ dsi: { virtualChannel: 0 } });
-        for (const addr of i2cMap.keys()) {
-          claims.push({ i2c: { addr } });
-        }
-        if (claims.length > 0) {
-          emu.cosim_attach(1000);
+        emu.cosim_attach(1000);
+        const registerPeer = (peerName, claims) => {
           const regMsg = pbv1.EmulatorMessage.encode(
             pbv1.EmulatorMessage.create({
-              register: { protoVersion: 1, name: "mcuctl-display", claims },
+              register: { protoVersion: 1, name: peerName, claims },
             })
           ).finish();
-          emu.cosim_push_inbound("mcuctl-display", regMsg);
+          emu.cosim_push_inbound(peerName, regMsg);
           emu.cosim_service();
-          hasCosim = true;
+        };
+        if (wantDsi) {
+          registerPeer("mcuctl-dsi", [{ dsi: { virtualChannel: 0 } }]);
         }
+        for (const { addr, spec } of i2cClaimSpecs) {
+          registerPeer(spec.peerName, [{ i2c: { addr, sclPin: spec.sclPin, sdaPin: spec.sdaPin } }]);
+        }
+        hasCosim = true;
       } catch (e) {
         appendLog(`[cosim] ${e}\n`);
       }
@@ -1084,7 +1125,7 @@ async function startWasm(st) {
       for (;;) {
         const raw = emu.cosim_take_outbound();
         if (!raw || raw.length === 0) break;
-        const { payload } = cosimMod.unpackFrame(raw);
+        const { topic, payload } = cosimMod.unpackFrame(raw);
         let msg;
         try {
           msg = pbv1.EmulatorMessage.decode(payload);
@@ -1151,7 +1192,12 @@ async function startWasm(st) {
           const tr = req.i2c;
           const specs = i2cMap.get(tr.addr) || [];
           const busId = tr.bus ?? 0;
-          const spec = specs.find((s) => s.port === null || s.port === busId) || null;
+          const peerTarget = topic && topic.startsWith("@") ? topic.slice(1) : "";
+          const spec =
+            (peerTarget && specs.find((s) => s.peerName === peerTarget))
+            || specs.find((s) => s.port === null || s.port === busId)
+            || specs[0]
+            || null;
           const wr = tr.write || new Uint8Array(0);
           const rlen = tr.readLen || 0;
           const outData = new Uint8Array(rlen);
@@ -1177,7 +1223,8 @@ async function startWasm(st) {
               },
             })
           ).finish();
-          emu.cosim_push_inbound("mcuctl-display", replyMsg);
+          const replyPeer = peerTarget || (spec && spec.peerName) || `mcuctl-i2c-${busId}-0x${Number(tr.addr || 0).toString(16)}`;
+          emu.cosim_push_inbound(replyPeer, replyMsg);
           emu.cosim_service();
         }
       }

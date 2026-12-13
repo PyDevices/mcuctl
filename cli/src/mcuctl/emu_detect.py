@@ -78,6 +78,7 @@ class DetectedConfig:
     lcd_dc: Optional[int] = None
     csi_sensor: Optional[str] = None
     i2c_devs: list[str] = field(default_factory=list)
+    i2c_buses: dict[int, tuple[int, int]] = field(default_factory=dict)
     sd_spec: Optional[str] = None
     wifi_ssid: Optional[str] = None
     wifi_password: Optional[str] = None
@@ -109,6 +110,9 @@ class DetectedConfig:
             },
             "csiSensor": self.csi_sensor,
             "i2cDevs": list(self.i2c_devs),
+            "i2cBuses": {
+                str(k): {"scl": v[0], "sda": v[1]} for k, v in sorted(self.i2c_buses.items())
+            },
             "sdSpec": self.sd_spec,
             "wifiSsid": self.wifi_ssid,
             "hasWifiPassword": self.wifi_password is not None,
@@ -408,8 +412,277 @@ def _kwarg(call: ast.Call, *names: str) -> Optional[ast.AST]:
     return None
 
 
+def _mpy_read_uint(data: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    while True:
+        b = data[pos]
+        pos += 1
+        val = (val << 7) | (b & 0x7F)
+        if not (b & 0x80):
+            return val, pos
+
+
+def _mpy_read_obj(data: bytes, pos: int) -> tuple[Any, int]:
+    t = data[pos]
+    pos += 1
+    if t in (0, 1, 2, 3, 4):
+        return None, pos
+    ln, pos = _mpy_read_uint(data, pos)
+    if t == 10:  # tuple
+        items = []
+        for _ in range(ln):
+            item, pos = _mpy_read_obj(data, pos)
+            items.append(item)
+        return tuple(items), pos
+    buf = data[pos : pos + ln]
+    pos += ln
+    if t in (5, 6):  # str / bytes + NUL
+        pos += 1
+        return (buf.decode("utf-8", "replace") if t == 5 else bytes(buf)), pos
+    if t == 7:  # int
+        return int(buf.decode("ascii", "replace"), 10), pos
+    return None, pos
+
+
+def _mpy_prelude_opcodes_offset(bc: bytes) -> int:
+    ip = 0
+    z = bc[ip]
+    ip += 1
+    a = z & 0x3
+    k = 0
+    n = 0
+    while z & 0x80:
+        z = bc[ip]
+        ip += 1
+        a |= (z & 0x4) << n
+        k |= ((z & 0x08) >> 3) << n
+        n += 1
+    i = 0
+    c = 0
+    n2 = 0
+    while True:
+        z = bc[ip]
+        ip += 1
+        i |= ((z & 0x7E) >> 1) << (6 * n2)
+        c |= (z & 1) << n2
+        if not (z & 0x80):
+            break
+        n2 += 1
+    arg_start = ip
+    for _ in range(1 + a + k):
+        _, ip = _mpy_read_uint(bc, ip)
+    return arg_start + i + c
+
+
+def _merge_i2c_devs(found: list[tuple[int, int]], cfg: DetectedConfig) -> None:
+    csi_addr = _CSI_SENSOR_ADDRS.get((cfg.csi_sensor or "").split("@", 1)[0]) if cfg.csi_sensor else None
+    existing = set(cfg.i2c_devs)
+    for port, addr in found:
+        if csi_addr is not None and addr == csi_addr:
+            continue
+        spec = f"{port}:0x{addr:02x}"
+        if spec not in existing:
+            existing.add(spec)
+            cfg.i2c_devs.append(spec)
+
+
+def _scan_mpy_v6_bytecode(data: bytes, cfg: DetectedConfig) -> None:
+    """Extract I2C bus pins/addresses, display geometry, and SD hints from ``.mpy`` v6 bytecode."""
+    if len(data) < 6 or data[0] != 0x4D or data[1] != 6:
+        return
+    pos = 4
+    if data[2] & 0x40:
+        _, pos = _mpy_read_uint(data, pos)
+    n_qstr, pos = _mpy_read_uint(data, pos)
+    n_obj, pos = _mpy_read_uint(data, pos)
+    qstrs: list[str] = []
+    for _ in range(n_qstr):
+        ln, pos = _mpy_read_uint(data, pos)
+        if ln & 1:
+            qstrs.append("")
+        else:
+            ln >>= 1
+            qstrs.append(data[pos : pos + ln].decode("utf-8", "replace"))
+            pos += ln + 1
+    objs: list[Any] = []
+    for _ in range(n_obj):
+        obj, pos = _mpy_read_obj(data, pos)
+        objs.append(obj)
+
+    env: dict[str, Any] = {}
+    found_i2c_devs: list[tuple[int, int]] = []
+
+    def _pop(stack: list[Any]) -> Any:
+        return stack.pop() if stack else ("other", None)
+
+    def _default_port() -> int:
+        if len(cfg.i2c_buses) == 1:
+            return next(iter(cfg.i2c_buses))
+        return 0
+
+    def _walk_raw_code(cur: int) -> int:
+        kind_len, cur = _mpy_read_uint(data, cur)
+        kind = (kind_len & 3) + 2
+        has_children = (kind_len >> 2) & 1
+        fun_len = kind_len >> 3
+        bc = data[cur : cur + fun_len]
+        cur += fun_len
+        if kind != 2:
+            return cur
+        ip = _mpy_prelude_opcodes_offset(bc)
+        stack: list[Any] = []
+        while ip < len(bc):
+            op = bc[ip]
+            fmt = (0x000003A4 >> (2 * (op >> 4))) & 3
+            ip += 1
+            arg: Optional[int] = None
+            if fmt in (1, 2):
+                arg = bc[ip] & 0x7F
+                if op == 0x22 and (arg & 0x40):
+                    arg |= -1 << 7
+                while bc[ip] & 0x80:
+                    ip += 1
+                    arg = (arg << 7) | (bc[ip] & 0x7F)
+                ip += 1
+            elif fmt == 3:
+                ip += 2 if (bc[ip] & 0x80) else 1
+            if (op & 0x9E) == 0:
+                ip += 1
+
+            if 0x70 <= op < 0xB0:
+                stack.append(("int", op - 0x80))
+            elif op == 0x22 and arg is not None:
+                stack.append(("int", arg))
+            elif op == 0x23 and arg is not None and 0 <= arg < len(objs):
+                v = objs[arg]
+                stack.append(("int", v) if isinstance(v, int) and not isinstance(v, bool) else ("other", v))
+            elif op == 0x10 and arg is not None and 0 <= arg < len(qstrs):
+                stack.append(("str", qstrs[arg]))
+            elif op in (0x11, 0x12) and arg is not None and 0 <= arg < len(qstrs):
+                q = qstrs[arg]
+                stack.append(env.get(q, ("sym", q)))
+            elif op in (0x13, 0x14) and arg is not None and 0 <= arg < len(qstrs):
+                recv = _pop(stack)
+                stack.append(("method" if op == 0x14 else "attr", recv, qstrs[arg]))
+            elif op in (0x16, 0x17) and arg is not None and 0 <= arg < len(qstrs):
+                val = _pop(stack)
+                q = qstrs[arg]
+                if q and val[0] in ("int", "i2c_bus"):
+                    env[q] = val
+            elif op == 0x57:  # DUP_TOP
+                stack.append(stack[-1] if stack else ("other", None))
+            elif op == 0x59:  # POP_TOP
+                _pop(stack)
+            elif op == 0x1B:  # IMPORT_NAME (pops level, fromlist)
+                _pop(stack)
+                _pop(stack)
+                stack.append(("sym", qstrs[arg] if arg is not None and arg < len(qstrs) else ""))
+            elif op == 0x1C:  # IMPORT_FROM (leaves module on stack, pushes attr)
+                q = qstrs[arg] if arg is not None and arg < len(qstrs) else ""
+                stack.append(("sym", q))
+            elif op in (0x28, 0x2B, 0x2D) and arg is not None:  # BUILD_TUPLE/LIST/SET
+                for _ in range(arg):
+                    _pop(stack)
+                stack.append(("other", None))
+            elif op == 0x2C:  # BUILD_MAP
+                stack.append(("other", None))
+            elif op in (0x34, 0x36) and arg is not None:  # CALL_FUNCTION / CALL_METHOD
+                n_pos = arg & 0xFF
+                n_kw = (arg >> 8) & 0xFF
+                kws: dict[str, Any] = {}
+                for _ in range(n_kw):
+                    kv = _pop(stack)
+                    kn = _pop(stack)
+                    if kn[0] == "str" and kn[1]:
+                        kws[str(kn[1])] = kv
+                pos_args = [_pop(stack) for _ in range(n_pos)]
+                pos_args.reverse()
+                target = _pop(stack)
+                short = ""
+                recv = None
+                if target[0] in ("sym", "attr"):
+                    short = str(target[1] if target[0] == "sym" else target[2])
+                elif target[0] == "method":
+                    recv = target[1]
+                    short = str(target[2])
+                short_low = short.lower()
+                pushed: Any = ("other", None)
+
+                if short == "Pin" and pos_args and pos_args[0][0] == "int":
+                    pushed = ("int", pos_args[0][1])
+                elif short == "I2C":
+                    p_arg = kws.get("id") or kws.get("port") or (pos_args[0] if pos_args else None)
+                    port_id = int(p_arg[1]) if p_arg and p_arg[0] == "int" else 0
+                    scl_v = kws.get("scl")
+                    sda_v = kws.get("sda")
+                    if (
+                        port_id >= 0
+                        and scl_v and scl_v[0] == "int" and scl_v[1] >= 0
+                        and sda_v and sda_v[0] == "int" and sda_v[1] >= 0
+                    ):
+                        cfg.i2c_buses.setdefault(port_id, (int(scl_v[1]), int(sda_v[1])))
+                    pushed = ("i2c_bus", port_id)
+                else:
+                    if short_low in ("display", "fbdisplay", "busdisplay", "lvgldisplay"):
+                        w_v = kws.get("width") or kws.get("h_res")
+                        h_v = kws.get("height") or kws.get("v_res")
+                        if w_v and h_v and w_v[0] == "int" and h_v[0] == "int" and not cfg.display_width:
+                            cfg.display_width, cfg.display_height = int(w_v[1]), int(h_v[1])
+                    if short_low == "sdcard" and cfg.sd_spec is None:
+                        sl = kws.get("slot")
+                        cs = kws.get("cs")
+                        if sl and sl[0] == "int":
+                            cfg.sd_spec = f"slot={int(sl[1])}"
+                        elif cs and cs[0] == "int":
+                            cfg.sd_spec = f"cs={int(cs[1])}"
+                    if short_low in (
+                        "writeto", "writeto_mem", "readfrom", "readfrom_mem",
+                        "readfrom_into", "readfrom_mem_into",
+                    ) and pos_args and pos_args[0][0] == "int":
+                        addr = int(pos_args[0][1])
+                        if 0x08 <= addr <= 0x77 and addr != 0x50:
+                            port = int(recv[1]) if recv and recv[0] == "i2c_bus" else _default_port()
+                            found_i2c_devs.append((port, addr))
+                    addr_v = (
+                        kws.get("addr") or kws.get("address")
+                        or kws.get("i2c_addr") or kws.get("device_address")
+                    )
+                    if addr_v and addr_v[0] == "int":
+                        addr = int(addr_v[1])
+                        if 0x08 <= addr <= 0x77 and addr != 0x50:
+                            bus_v = kws.get("i2c") or kws.get("bus") or kws.get("i2c_bus") or (pos_args[0] if pos_args else None)
+                            port = int(bus_v[1]) if bus_v and bus_v[0] == "i2c_bus" else _default_port()
+                            found_i2c_devs.append((port, addr))
+                stack.append(pushed)
+            elif op in (0x35, 0x37) and arg is not None:  # CALL_*_VAR_KW
+                n_pos = arg & 0xFF
+                n_kw = (arg >> 8) & 0xFF
+                _pop(stack)
+                for _ in range(n_kw):
+                    _pop(stack)
+                    _pop(stack)
+                for _ in range(n_pos):
+                    _pop(stack)
+                _pop(stack)
+                stack.append(("other", None))
+
+        if has_children:
+            n_ch, cur = _mpy_read_uint(data, cur)
+            for _ in range(n_ch):
+                cur = _walk_raw_code(cur)
+        return cur
+
+    _walk_raw_code(pos)
+    if found_i2c_devs:
+        _merge_i2c_devs(found_i2c_devs, cfg)
+
+
 def _scan_mpy_bytes(name: str, data: bytes, cfg: DetectedConfig) -> None:
     """Extract generic bus and peripheral hints from compiled ``.mpy`` bytecode."""
+    try:
+        _scan_mpy_v6_bytecode(data, cfg)
+    except Exception:
+        pass
     low = data.lower()
     if not cfg.display_kind:
         if b"mipidsi" in low or b"dsibus" in low:
@@ -518,6 +791,36 @@ def scan_python_sources(sources: dict[str, str], cfg: DetectedConfig) -> None:
             short = fn.rsplit(".", 1)[-1]
             short_low = short.lower()
 
+            if fn == "I2C" or fn.endswith(".I2C"):
+                port_id = _int_const(
+                    node.args[0] if node.args else _kwarg(node, "id", "port"),
+                    env,
+                )
+                scl_pin = _int_const(_kwarg(node, "scl"), env)
+                sda_pin = _int_const(_kwarg(node, "sda"), env)
+                eff_port = 0 if (port_id is None and scl_pin is not None and sda_pin is not None) else port_id
+                if eff_port is not None and eff_port >= 0 and scl_pin is not None and scl_pin >= 0 and sda_pin is not None and sda_pin >= 0:
+                    cfg.i2c_buses.setdefault(eff_port, (scl_pin, sda_pin))
+
+            if (
+                short_low
+                in (
+                    "writeto",
+                    "writeto_mem",
+                    "readfrom",
+                    "readfrom_mem",
+                    "readfrom_into",
+                    "readfrom_mem_into",
+                )
+                and node.args
+            ):
+                addr = _int_const(node.args[0], env)
+                if addr is not None and 0x08 <= addr <= 0x77 and addr != 0x50:
+                    port = next(iter(cfg.i2c_buses)) if len(cfg.i2c_buses) == 1 else 0
+                    if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                        port = i2c_vars.get(node.func.value.id, port)
+                    found_i2c_devs.append((port, addr))
+
             # Display buses
             if short_low in ("mipidsi", "dsibus", "mipidsibus", "dpibus") or "mipidsi" in fn.lower():
                 if not cfg.display_kind:
@@ -615,14 +918,7 @@ def scan_python_sources(sources: dict[str, str], cfg: DetectedConfig) -> None:
         cfg.notes.append(f"camera detected in board files -> --csi-sensor {cfg.csi_sensor}")
 
     # Deduplicate I2C devices, omitting the CSI sensor's own SCCB address if active
-    csi_addr = _CSI_SENSOR_ADDRS.get((cfg.csi_sensor or "").split("@", 1)[0]) if cfg.csi_sensor else None
-    seen_i2c: set[tuple[int, int]] = set()
-    for port, addr in found_i2c_devs:
-        if csi_addr is not None and addr == csi_addr:
-            continue
-        if (port, addr) not in seen_i2c:
-            seen_i2c.add((port, addr))
-            cfg.i2c_devs.append(f"{port}:0x{addr:02x}")
+    _merge_i2c_devs(found_i2c_devs, cfg)
 
 
 # ---------------------------------------------------------------------------

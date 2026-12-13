@@ -517,6 +517,70 @@ class EspEmuCoreTests(unittest.TestCase):
             finally:
                 srv.stop()
 
+    def test_py_and_mpy_i2c_bus_pin_and_device_autodetection(self):
+        # 1) Python AST factory + writeto_mem + address kwarg extraction
+        cfg_py = emu_detect.DetectedConfig(firmware_path="fw.bin", chip="esp32p4", bootloader_offset=0x2000, needs_padding=False, flash_size_bytes=8 << 20)
+        emu_detect.scan_python_sources(
+            {
+                "/board_config.py": (
+                    "from machine import I2C, Pin\n"
+                    "SCL = 8\nSDA = 7\n"
+                    "i2c = I2C(1, scl=Pin(SCL), sda=Pin(SDA), freq=100000)\n"
+                    "i2c.writeto_mem(0x45, 0x85, b'\\x01')\n"
+                    "Touch(i2c, address=0x38)\n"
+                )
+            },
+            cfg_py,
+        )
+        self.assertEqual(cfg_py.i2c_buses, {1: (8, 7)})
+        self.assertIn("1:0x45", cfg_py.i2c_devs)
+        self.assertIn("1:0x38", cfg_py.i2c_devs)
+        self.assertEqual(esp_emu._strip_wasm_i2c_pin_opts("1:0x45,scl=8,sda=7,fill=0"), "1:0x45,fill=0")
+
+        # 2) Compiled .mpy v6 bytecode extraction (synthetic header + qstr table + bytecode)
+        qstrs = ["bc.py", "<module>", "I2C", "Pin", "scl", "sda", "i2c", "writeto_mem", "Touch", "address"]
+        def enc_uint(v: int) -> bytes:
+            out = bytearray([v & 0x7F])
+            v >>= 7
+            while v:
+                out.insert(0, 0x80 | (v & 0x7F))
+                v >>= 7
+            return bytes(out)
+
+        blob = bytearray(b"\x4d\x06\x00\x1f")
+        blob += enc_uint(len(qstrs)) + enc_uint(0)  # n_qstr, n_obj
+        for s in qstrs:
+            raw = s.encode("utf-8")
+            blob += enc_uint(len(raw) << 1) + raw + b"\x00"
+        # Bytecode:
+        # i2c = I2C(1, scl=Pin(8), sda=Pin(7)) -> 0x34 (CALL_FUNCTION) arg=(2<<8)|1 = 513
+        # i2c.writeto_mem(0x45) -> 0x36 (CALL_METHOD) arg=1
+        # Touch(i2c, address=0x38) -> 0x34 arg=(1<<8)|1 = 257
+        bc = bytes([
+            0x20, 0x02, 0x01,  # prelude (sig, info=1 byte, cell=0, simple_name=qstr 1)
+            0x12, 2,           # LOAD_GLOBAL I2C
+            0x81,              # SMALL_INT 1
+            0x10, 4,           # LOAD_CONST_STRING 'scl'
+            0x12, 3, 0x88, 0x34, 1,  # Pin(8)
+            0x10, 5,           # LOAD_CONST_STRING 'sda'
+            0x12, 3, 0x87, 0x34, 1,  # Pin(7)
+            0x34, *enc_uint(0x201),  # I2C(1, scl=8, sda=7)
+            0x17, 6,           # STORE_GLOBAL 'i2c'
+            0x12, 6, 0x14, 7,  # i2c.writeto_mem
+            0x22, 0x80, 0x45,  # SMALL_INT 0x45
+            0x36, 1, 0x59,     # CALL_METHOD(1), POP_TOP
+            0x12, 8, 0x12, 6,  # Touch, i2c
+            0x10, 9, 0x22, 0x38,  # 'address', 0x38
+            0x34, *enc_uint(0x101), 0x59,  # Touch(i2c, address=0x38), POP_TOP
+            0x51, 0x63,        # LOAD_CONST_NONE, RETURN_VALUE
+        ])
+        blob += enc_uint((len(bc) << 3) | 0) + bc
+        cfg_mpy = emu_detect.DetectedConfig(firmware_path="fw.bin", chip="esp32p4", bootloader_offset=0x2000, needs_padding=False, flash_size_bytes=8 << 20)
+        emu_detect._scan_mpy_bytes("/lib/board_config.mpy", bytes(blob), cfg_mpy)
+        self.assertEqual(cfg_mpy.i2c_buses, {1: (8, 7)})
+        self.assertIn("1:0x45", cfg_mpy.i2c_devs)
+        self.assertIn("1:0x38", cfg_mpy.i2c_devs)
+
 
 if __name__ == "__main__":
     unittest.main()
