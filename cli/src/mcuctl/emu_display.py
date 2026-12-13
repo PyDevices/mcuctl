@@ -672,13 +672,17 @@ def trigger_remote_mirror(uart_port: int) -> dict[str, Any]:
         tr = rawpaste.open_serial_transport(
             f"socket://127.0.0.1:{uart_port}", 115200, paced=lambda: False, lines_low=False
         )
-        tr.enter_raw_repl(soft_reset=False, timeout_overall=6)
+        tr.use_raw_paste = False
+        tr.enter_raw_repl(soft_reset=False, timeout_overall=10)
         out = tr.exec(
             "import board_config, displaydev.remotedisplay as _rd\n"
             "_d = getattr(board_config, 'display_drv', None)\n"
             "if _d is None:\n"
             "    raise RuntimeError('board_config has no display_drv')\n"
-            "_rd.mirror(_d)\n"
+            "try:\n"
+            "    _rd.mirror(_d, port=80, password=None, advertise=False)\n"
+            "except TypeError:\n"
+            "    _rd.mirror(_d)\n"
             "print('MIRROR_OK')\n"
         )
         tr.exit_raw_repl()

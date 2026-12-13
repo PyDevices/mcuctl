@@ -68,12 +68,15 @@ const MIRROR_SNIPPET = [
   "_d = getattr(board_config, 'display_drv', None)",
   "if _d is None:",
   "    raise RuntimeError('board_config has no display_drv')",
-  "_rd.mirror(_d)",
+  "try:",
+  "    _rd.mirror(_d, port=80, password=None, advertise=False)",
+  "except TypeError:",
+  "    _rd.mirror(_d)",
   "print('MIRROR_OK')",
 ].join("\n");
 
-async function mirrorConnectedBoard(): Promise<void> {
-  if (!board.connected) {
+async function mirrorConnectedBoard(force = false): Promise<void> {
+  if (!force && !board.connected) {
     toast("Connect to the emulator REPL first before mirroring", "warning");
     return;
   }
@@ -95,7 +98,7 @@ const emuDisplay = new EmuDisplayHost(
     emuDisplayToggle.classList.toggle("is-active", open);
     requestAnimationFrame(() => repl.fit());
   },
-  () => void mirrorConnectedBoard()
+  () => void mirrorConnectedBoard(true)
 );
 el("workspace").append(emuDisplay.pane);
 emuDisplayToggle.addEventListener("click", () => {
@@ -269,7 +272,7 @@ async function startEmuFlow(): Promise<void> {
     }
     rememberDevice(inst.device);
     if (inst.wantMirror) {
-      await mirrorConnectedBoard();
+      await mirrorConnectedBoard(true);
     }
     toast(`ESP32 emulator ready: ${inst.device} (${inst.chip})`);
   } catch (e: any) {

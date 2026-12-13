@@ -1484,9 +1484,11 @@ class Session:
 
         if sim.is_sim_device(device):
             return sim.open_transport(device, _notify)
+        is_wasm_emu = False
         if esp_emu.is_emu_device(device):
             inst = esp_emu.instance_for_device(device)
-            if inst and inst.get("engine") == "wasm" and inst.get("displayPort"):
+            is_wasm_emu = bool(inst and inst.get("engine") == "wasm")
+            if is_wasm_emu and inst and inst.get("displayPort"):
                 import urllib.request
 
                 wait_url = f"http://127.0.0.1:{int(inst['displayPort'])}/api/wait-ready?timeout=25"
@@ -1496,6 +1498,9 @@ class Session:
                 except Exception:
                     pass
             device = esp_emu.resolve_emu_device(device)
+        else:
+            inst = esp_emu.instance_for_device(device)
+            is_wasm_emu = bool(inst and inst.get("engine") == "wasm")
         if ble.is_ble_device(device):
             password = self._webrepl_password or config.resolve("blePassword") or config.resolve(
                 "webreplPassword"
@@ -1518,12 +1523,17 @@ class Session:
         # USB can garble a paste that runs ahead of it (rawpaste.py, mcuctl#50).
         # A USB-UART bridge opens with DTR and RTS low, so opening the port
         # doesn't reset the board (mcuctl#98).
-        return rawpaste.open_serial_transport(
+        tr = rawpaste.open_serial_transport(
             device,
             baud,
-            paced=lambda: (self.interpreter or "") == "circuitpython",
+            paced=(lambda: False)
+            if is_wasm_emu
+            else (lambda: (self.interpreter or "") == "circuitpython"),
             lines_low=port_is_uart_bridge(device),
         )
+        if is_wasm_emu:
+            tr.use_raw_paste = False
+        return tr
 
     def connect(
         self,
