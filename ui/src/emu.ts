@@ -99,6 +99,8 @@ export function emuLauncherDialog(rpc: Rpc): Promise<EmuInstance | null> {
     let boards: CatalogBoard[] = [];
     let files: FirmwareFile[] = [];
     let pickedFile: File | null = null;
+    let catalogSeq = 0;
+    let filesSeq = 0;
 
     const fromOmni = h("input", { type: "radio", name: "mp-emu-src", checked: true });
     const fromMp = h("input", { type: "radio", name: "mp-emu-src" });
@@ -187,6 +189,7 @@ export function emuLauncherDialog(rpc: Rpc): Promise<EmuInstance | null> {
     };
 
     const loadBoardFiles = async () => {
+      const seq = ++filesSeq;
       const query = boardInput.value.trim();
       const match =
         boards.find((b) => b.board === query || b.label === query) ||
@@ -204,6 +207,9 @@ export function emuLauncherDialog(rpc: Rpc): Promise<EmuInstance | null> {
           board: match.board,
           source: currentSource(),
         });
+        if (seq !== filesSeq) {
+          return;
+        }
         files = (res.files || []).filter((f) => f.kind === "bin" && (!f.role || f.role === "flash"));
         const variants = Array.from(new Set(files.map((f) => f.variant || "")));
         for (const v of variants) {
@@ -222,19 +228,32 @@ export function emuLauncherDialog(rpc: Rpc): Promise<EmuInstance | null> {
         fillVersions();
         status.textContent = files.length ? "" : "No flashable .bin builds found for this board.";
       } catch (e: any) {
+        if (seq !== filesSeq) {
+          return;
+        }
         status.textContent = `Could not load board files: ${e?.message || e}`;
       }
-      syncVisibility();
+      if (seq === filesSeq) {
+        syncVisibility();
+      }
     };
 
     const loadCatalog = async () => {
+      const seq = ++catalogSeq;
+      ++filesSeq;
       boardInput.placeholder = "Loading ESP32 boards…";
       boardList.replaceChildren();
+      variantSelect.replaceChildren();
+      versionSelect.replaceChildren();
       boards = [];
+      files = [];
       try {
         const res: { ports?: CatalogPort[] } = await rpc.call("firmware_catalog", {
           source: currentSource(),
         });
+        if (seq !== catalogSeq) {
+          return;
+        }
         const esp = (res.ports || []).find((p) => p.port === "esp32");
         boards = esp?.boards || [];
         for (const b of boards) {
@@ -246,9 +265,14 @@ export function emuLauncherDialog(rpc: Rpc): Promise<EmuInstance | null> {
           void loadBoardFiles();
         }
       } catch (e: any) {
+        if (seq !== catalogSeq) {
+          return;
+        }
         status.textContent = `Could not load catalog: ${e?.message || e}`;
       }
-      syncVisibility();
+      if (seq === catalogSeq) {
+        syncVisibility();
+      }
     };
 
     fromOmni.addEventListener("change", () => {

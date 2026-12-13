@@ -1314,7 +1314,7 @@ async function startWasm(st) {
           ws.send(enc.encode(outAll));
         }
       }
-      if (!readySent && performance.now() - bootTime > 4500) {
+      if (!readySent && performance.now() - bootTime > 15000) {
         markReady();
       }
       if (readySent && !wasmCfg.ephemeral && performance.now() - lastSave > 4000) {
