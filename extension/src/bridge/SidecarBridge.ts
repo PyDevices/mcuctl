@@ -55,6 +55,16 @@ export function isBleDevice(device: string | undefined): boolean {
   return !!device && /^ble:\/\//i.test(device.trim());
 }
 
+/** An ESP32 hardware emulator instance (emu://NAME). */
+export function isEmuDevice(device: string | undefined): boolean {
+  return !!device && /^emu:\/\//i.test(device.trim());
+}
+
+/** A MicroPython-WASM simulator (sim://NAME). */
+export function isSimDevice(device: string | undefined): boolean {
+  return !!device && /^sim:\/\//i.test(device.trim());
+}
+
 /** Reached over the air (Wi-Fi or Bluetooth): a password may be needed, and there is no COM port. */
 export function isRemoteDevice(device: string | undefined): boolean {
   return isWifiDevice(device) || isBleDevice(device);

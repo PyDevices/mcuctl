@@ -37,10 +37,11 @@ from . import (
     boards,
     config,
     debris,
-    emu,
+    esp_emu,
     mdns,
     package_search,
     rawpaste,
+    sim,
     ssdp,
     webrepl,
     wifiboard,
@@ -810,6 +811,8 @@ def port_is_uart_bridge(device: Optional[str]) -> bool:
     """
     if not device:
         return False
+    if "://" in device:
+        return False
     try:
         import serial.tools.list_ports
 
@@ -832,6 +835,8 @@ def port_can_be_esp_download(device: Optional[str]) -> bool:
     or when we can't tell."""
     if not device:
         return True
+    if device.strip().lower().startswith("socket://"):
+        return False
     try:
         import serial.tools.list_ports
 
@@ -851,6 +856,8 @@ def port_is_native_cdc(device: Optional[str]) -> bool:
     hardware and keep answering whatever the interpreter is doing.
     """
     if not device:
+        return False
+    if "://" in device:
         return False
     try:
         import serial.tools.list_ports
@@ -1449,8 +1456,10 @@ class Session:
             return (pri, x["device"] or "")
 
         ports.sort(key=_port_key)
-        if os.environ.get(EMULATOR_ENV) == "1":
-            ports.insert(0, emu.port_entry())
+        for row in reversed(esp_emu.port_entries()):
+            ports.insert(0, row)
+        if os.environ.get(SIMULATOR_ENV) == "1" or os.environ.get(EMULATOR_ENV) == "1":
+            ports.insert(0, sim.port_entry())
         return ports
 
     @property
@@ -1473,8 +1482,10 @@ class Session:
         """mpremote transport for ``device``: a serial port, ws:// WebREPL or ble://."""
         import time
 
-        if emu.is_emu_device(device):
-            return emu.open_transport(device, _notify)
+        if sim.is_sim_device(device):
+            return sim.open_transport(device, _notify)
+        if esp_emu.is_emu_device(device):
+            device = esp_emu.resolve_emu_device(device)
         if ble.is_ble_device(device):
             password = self._webrepl_password or config.resolve("blePassword") or config.resolve(
                 "webreplPassword"
@@ -3987,6 +3998,18 @@ print(repr(_out))
             device = self.device
             console_dtr = self._console_dtr_for(device, interpreter)
             self._stop_repl_reader()
+            emu_reset = esp_emu.hard_reset_device(device)
+            if emu_reset is not None and emu_reset.get("ok"):
+                self._force_close_transport(graceful=False)
+                return {
+                    "ok": True,
+                    "device": device,
+                    "runs_main": True,
+                    "interpreter": interpreter,
+                    "console_dtr": False,
+                    "main_skipped": False,
+                    "note": "emulator hard-reset via control channel",
+                }
             try:
                 self._take_control_resilient(t, clean=False, timeout_overall=15.0)
             except Exception:
@@ -6074,10 +6097,17 @@ except ImportError:
         retry for ``wait`` seconds."""
         import time
 
+        if esp_emu.is_emu_device(device):
+            device = esp_emu.resolve_emu_device(device)
         deadline = time.monotonic() + wait if wait else None
         while True:
-            ser = self._tee_serial_factory()
-            ser.port = device
+            if "://" in device:
+                import serial
+
+                ser = serial.serial_for_url(device, do_not_open=True)
+            else:
+                ser = self._tee_serial_factory()
+                ser.port = device
             ser.baudrate = baud
             ser.timeout = 0.2
             # Avoid DTR/RTS toggles that reset some ESP boards.
@@ -6308,10 +6338,20 @@ METHODS = {
     "repl_start": lambda _p: SESSION.repl_start(),
     "repl_stop": lambda _p: SESSION.repl_stop(),
     "repl_write": lambda p: SESSION.repl_write(p["data_b64"]),
+    "emu_status": lambda p: esp_emu.handle_rpc("emu_status", p),
+    "emu_install": lambda p: esp_emu.handle_rpc("emu_install", p),
+    "emu_inspect": lambda p: esp_emu.handle_rpc("emu_inspect", p),
+    "emu_list": lambda p: esp_emu.handle_rpc("emu_list", p),
+    "emu_start": lambda p: esp_emu.handle_rpc("emu_start", p),
+    "emu_stop": lambda p: esp_emu.handle_rpc("emu_stop", p),
+    "emu_control": lambda p: esp_emu.handle_rpc("emu_control", p),
+    "emu_screen": lambda p: esp_emu.handle_rpc("emu_screen", p),
+    "emu_mirror": lambda p: esp_emu.handle_rpc("emu_mirror", p),
 }
 
 
-#: Set by the desktop app, which has an emulator to offer.
+#: Set by the desktop app, which has a MicroPython-WASM simulator to offer.
+SIMULATOR_ENV = "MCUCTL_SIMULATOR"
 EMULATOR_ENV = "MCUCTL_EMULATOR"
 
 
@@ -6367,7 +6407,7 @@ def _requests() -> Any:
         for line in sys.stdin:
             if line.startswith('{"emu_'):
                 try:
-                    emu.deliver(json.loads(line))
+                    sim.deliver(json.loads(line))
                 except ValueError:
                     pass
                 continue

@@ -495,8 +495,13 @@ a.mp-btn {
   color: var(--text-main);
   font-family: var(--font-sans);
 }
+.mp-dialog:modal {
+  overscroll-behavior: contain;
+}
 .mp-dialog::backdrop {
   background: rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 .mp-dialog-title {
   margin: 0 0 12px;
@@ -1035,4 +1040,59 @@ a.mp-btn {
 .mp-plot-actions .mp-btn {
   padding: 3px 10px;
   font-size: 12px;
+}
+
+.mp-emu-options {
+  margin: 10px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+.mp-emu-options summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+.mp-emu-dock {
+  display: flex;
+  flex-direction: column;
+  width: min(520px, 44vw);
+  min-width: 320px;
+  border-left: 1px solid var(--border-color);
+  background: var(--bg-panel);
+}
+.mp-emu-dock[hidden] {
+  display: none;
+}
+.mp-emu-dock-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-color);
+  background: var(--bg-panel-subtle);
+}
+.mp-emu-dock-title {
+  flex: 1;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mp-emu-dock-frame {
+  flex: 1;
+  width: 100%;
+  border: 0;
+  background: #0c0e12;
+}
+@media (max-width: 880px) {
+  .mp-emu-dock {
+    width: 100%;
+    height: 60vh;
+    border-left: none;
+    border-top: 1px solid var(--border-color);
+  }
 }

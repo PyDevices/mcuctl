@@ -210,6 +210,10 @@ def _local_method(method: str, params: dict[str, Any]) -> Any:
         return {"ok": boards.forget(uid)}
     if method in ("usb_devices", "usb_restart"):
         return _usb_restart(method, params)
+    if method.startswith("emu_"):
+        from . import esp_emu
+
+        return esp_emu.handle_rpc(method, params)
     raise KeyError(method)
 
 
@@ -241,6 +245,15 @@ LOCAL_METHODS = frozenset(
         "wifi_board_forget",
         "usb_devices",
         "usb_restart",
+        "emu_status",
+        "emu_install",
+        "emu_inspect",
+        "emu_list",
+        "emu_start",
+        "emu_stop",
+        "emu_control",
+        "emu_screen",
+        "emu_mirror",
     }
 )
 
@@ -403,6 +416,13 @@ class SidecarRelay:
                 entry = self._pending.pop(msg["id"], None)
             if entry is not None:
                 ws, client_id, method, keep = entry
+                if msg.get("type") == "result" and method == "list_ports" and isinstance(msg.get("result"), list):
+                    from . import esp_emu
+
+                    have = {str(p.get("device") or "") for p in msg["result"] if isinstance(p, dict)}
+                    for row in reversed(esp_emu.port_entries()):
+                        if row["device"] not in have:
+                            msg["result"].insert(0, row)
                 if msg.get("type") == "result" and method in (
                     "connect",
                     "wifi_status",
@@ -523,8 +543,15 @@ class SidecarRelay:
             method = str(msg.get("method") or "")
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
             if method in LOCAL_METHODS:
-                if method.startswith("usb_"):
-                    # PowerShell and the restart take seconds: off the reader.
+                if method == "emu_start" and params.get("useUpload"):
+                    upload = self.flasher._uploads.get(ws)
+                    if upload is None or not upload.complete:
+                        self._answer_locally_error(ws, msg["id"], "no uploaded or fetched firmware image ready")
+                        return
+                    params = dict(params)
+                    params["firmware"] = str(upload.path)
+                if method.startswith(("usb_", "emu_")):
+                    # PowerShell, downloads, and emulator startup take seconds: off the reader.
                     threading.Thread(
                         target=self._answer_locally, args=(ws, msg["id"], method, params), daemon=True
                     ).start()
@@ -547,6 +574,12 @@ class SidecarRelay:
             msg["id"] = server_id
             line = json.dumps(msg)
         self._write(line)
+
+    def _answer_locally_error(self, ws: WebSocket, req_id: Any, message: str) -> None:
+        try:
+            ws.send_text(json.dumps({"type": "error", "id": req_id, "error": message}))
+        except OSError:
+            self.unsubscribe(ws)
 
     def _answer_locally(self, ws: WebSocket, req_id: Any, method: str, params: dict) -> None:
         try:

@@ -670,6 +670,14 @@
       ],
     },
     {
+      // ESP32 Hardware Emulator
+      items: [
+        { command: "mcuctl.startEmu", title: "Start ESP32 Emulator…" },
+        { command: "mcuctl.showEmuDisplay", title: "Show Emulator Display" },
+        { command: "mcuctl.stopEmu", title: "Stop ESP32 Emulator" },
+      ],
+    },
+    {
       // Wi-Fi (WebREPL and Web Workflow)
       items: [
         { command: "mcuctl.enableWifiAccess", title: "Enable Wi-Fi Access…", needsConnected: true },

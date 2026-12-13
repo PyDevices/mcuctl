@@ -56,10 +56,11 @@ browser, which is the only difference between the two.
 The host is restarted if it dies, and on Windows it runs in a Job Object, so
 closing the app never leaves a Python behind.
 
-The simulated board is [`emulator/`](emulator/): a window running the WebAssembly runtime,
-which the host reaches as an `emu://` port ([`cli/src/mcuctl/emu.py`](../cli/src/mcuctl/emu.py)).
+The MicroPython-WASM simulator is [`emulator/`](emulator/): a window running the WebAssembly runtime,
+which the host reaches as a `sim://` port ([`cli/src/mcuctl/sim.py`](../cli/src/mcuctl/sim.py)).
 [`emulator/node-emu.mjs`](emulator/node-emu.mjs) runs the same board core under Node, for trying the
-`emu://` path without the app.
+`sim://` path without the app. ESP32 hardware emulation (`emu://`) runs `esp-emu` (or `esp-emu-wasm`
++ `esp-emu-relay` on Windows) and opens its live display in a separate window.
 
 Desktop's version is the repo's: `tauri.conf.json` reads it from
 [`package.json`](package.json), which [`scripts/check_versions.py`](../scripts/check_versions.py) keeps equal to the root

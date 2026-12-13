@@ -33,7 +33,12 @@ export function rememberDevice(device: string): void {
   }
 }
 
-type Choice = { device: string } | { typeAddress: true } | { scanWifi: true } | { scanBle: true };
+type Choice =
+  | { device: string }
+  | { typeAddress: true }
+  | { scanWifi: true }
+  | { scanBle: true }
+  | { startEmu: true };
 
 export async function pickDevice(rpc: Rpc): Promise<string | null> {
   const choice = await openDialog<Choice>("Connect to a board", (body, finish) => {
@@ -66,14 +71,25 @@ export async function pickDevice(rpc: Rpc): Promise<string | null> {
       } catch {
         /* an older server; serial still works */
       }
+      const isSim = (p: Port) => p.device.startsWith("sim://");
       const isEmu = (p: Port) => p.device.startsWith("emu://");
+      const simulators = ports.filter(isSim);
       const emulators = ports.filter(isEmu);
-      const usable = ports.filter((p) => p.repl !== false && !isEmu(p));
-      note.textContent = usable.length || boards.length || emulators.length ? "" : "No USB serial ports found. Plug a board in and press Refresh.";
-      if (emulators.length) {
-        list.append(h("div", { class: "mp-device-group" }, "Emulator"));
-        for (const p of emulators) {
-          list.append(row("Emulator", "MicroPython in a window", () => finish({ device: p.device }), p.device === last));
+      const usable = ports.filter((p) => p.repl !== false && !isSim(p) && !isEmu(p));
+      note.textContent =
+        usable.length || boards.length || simulators.length || emulators.length
+          ? ""
+          : "No USB serial ports found. Plug a board in, start an ESP32 emulator, or press Refresh.";
+      list.append(h("div", { class: "mp-device-group" }, "ESP32 Emulator"));
+      for (const p of emulators) {
+        const detail = p.description || p.product || "ESP32 hardware emulator";
+        list.append(row(p.device, detail, () => finish({ device: p.device }), p.device === last));
+      }
+      list.append(row("Start ESP32 Emulator…", "boot any ESP32 firmware in esp-emu", () => finish({ startEmu: true })));
+      if (simulators.length) {
+        list.append(h("div", { class: "mp-device-group" }, "Simulator"));
+        for (const p of simulators) {
+          list.append(row("Simulator", "MicroPython in a window", () => finish({ device: p.device }), p.device === last));
         }
       }
       if (usable.length) {
@@ -112,6 +128,9 @@ export async function pickDevice(rpc: Rpc): Promise<string | null> {
   }
   if ("scanBle" in choice) {
     return pickBleBoard(rpc);
+  }
+  if ("startEmu" in choice) {
+    return "__start_emu__";
   }
   return choice.device;
 }

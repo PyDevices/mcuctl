@@ -3,18 +3,18 @@
 # SPDX-License-Identifier: MIT
 
 """
-The desktop app's emulator as a board: ``emu://``.
+The desktop app's MicroPython-WASM simulator as a board: ``sim://``.
 
-The emulator is MicroPython compiled to WebAssembly, running in its own
+The simulator is MicroPython compiled to WebAssembly, running in its own
 window of the desktop app. To the sidecar it is a board on a serial line:
-``EmuSerial`` has the pyserial surface mpremote's ``SerialTransport`` uses,
+``SimSerial`` has the pyserial surface mpremote's ``SerialTransport`` uses,
 and the bytes travel as messages instead of over a wire.
 
-    sidecar -> emulator   notify {"method": "emu_out", "params": {"b64": ...}}
-    emulator -> sidecar   a stdin line {"emu_in": "<base64>"}
+    sidecar -> simulator  notify {"method": "emu_out", "params": {"b64": ...}}
+    simulator -> sidecar  a stdin line {"emu_in": "<base64>"}
 
 The sidecar's own loop runs one request at a time, and a request (an
-upload, say) blocks waiting for the emulator's reply. So emulator lines
+upload, say) blocks waiting for the simulator's reply. So simulator lines
 never queue behind requests: the sidecar's stdin reader hands them to
 ``deliver()`` the moment they arrive.
 
@@ -33,34 +33,37 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
-PREFIX = "emu://"
-DEFAULT_DEVICE = "emu://emulator"
+PREFIX = "sim://"
+DEFAULT_DEVICE = "sim://simulator"
 START_TIMEOUT = 30.0
 
 
-class EmuError(OSError):
+class SimError(OSError):
     pass
 
 
-def _closed(port: str, why: str) -> EmuError:
+EmuError = SimError
+
+
+def _closed(port: str, why: str) -> SimError:
     # "port is closed" is what the sidecar looks for to drop a dead board.
-    return EmuError(f"{port}: port is closed ({why})")
+    return SimError(f"{port}: port is closed ({why})")
 
 
-def is_emu_device(device: Optional[str]) -> bool:
+def is_sim_device(device: Optional[str]) -> bool:
     return bool(device) and str(device).startswith(PREFIX)
 
 
 def port_entry() -> dict[str, Any]:
-    """The emulator's row in list_ports, shaped like a serial port's."""
+    """The simulator's row in list_ports, shaped like a serial port's."""
     return {
         "device": DEFAULT_DEVICE,
         "serial_number": None,
         "vid": None,
         "pid": None,
         "manufacturer": "PyDevices",
-        "product": "Emulator",
-        "description": "Emulator (MicroPython in a window)",
+        "product": "Simulator",
+        "description": "Simulator (MicroPython in a window)",
         "interface": None,
         "hwid": None,
         "repl": True,

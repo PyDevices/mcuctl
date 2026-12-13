@@ -883,7 +883,11 @@ _device_hint: Optional[str] = None
 
 
 def _is_linux_device(device: Optional[str]) -> bool:
-    return bool(device) and str(device).startswith("/dev/")
+    if not device:
+        return False
+    dev = str(device).strip()
+    low = dev.lower()
+    return dev.startswith("/dev/") or low.startswith(("socket://", "rfc2217://", "emu://"))
 
 
 def resolve_python(device: Optional[str] = None) -> str:
@@ -1063,12 +1067,17 @@ def cmd_status(_: argparse.Namespace) -> None:
 
 
 def cmd_ports(_: argparse.Namespace) -> None:
+    from . import esp_emu
+
     client, _ = get_client()
     try:
         ports = client.call("list_ports")
     finally:
         client.close()
-    out(ports + _linux_ports(ports))
+    combined = ports + _linux_ports(ports)
+    have = {p.get("device") for p in combined}
+    extra_emu = [p for p in esp_emu.port_entries() if p["device"] not in have]
+    out(extra_emu + combined)
 
 
 def _linux_ports(listed: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2541,6 +2550,100 @@ def _enter_esp_rom(device: str, baud: int) -> str:
     return device  # not reached: _die raises
 
 
+def cmd_emu(ns: argparse.Namespace) -> None:
+    """Manage ESP32 hardware emulator instances (``esp-emu`` + ``esp-emu-relay``)."""
+    import webbrowser
+
+    from . import emu_detect, emu_install, esp_emu
+
+    sub = getattr(ns, "emu_cmd", "")
+    extra = list(getattr(ns, "emu_extra", None) or [])
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+
+    if sub == "install":
+        res = emu_install.ensure_installed(
+            version=ns.version,
+            relay_version=ns.relay_version,
+            force=ns.force,
+            include_wasm=ns.wasm,
+            on_log=lambda m: print(f"mcuctl emu: {m}", file=sys.stderr),
+        )
+        out(res)
+        return
+    if sub == "status":
+        out({**emu_install.status(), "instances": esp_emu.list_instances(include_stopped=True)})
+        return
+    if sub == "list":
+        out({"instances": esp_emu.list_instances(include_stopped=ns.all)})
+        return
+    if sub == "inspect":
+        det = emu_detect.inspect_firmware(
+            Path(ns.firmware),
+            chip_override=ns.chip,
+            elf_override=Path(ns.elf) if ns.elf else None,
+        )
+        out(det.to_public_dict())
+        return
+    if sub == "help":
+        exe = emu_install.find_esp_emu()
+        if exe is None and emu_install.native_emu_supported():
+            emu_install.ensure_installed(
+                ["esp-emu"], on_log=lambda m: print(f"mcuctl emu: {m}", file=sys.stderr)
+            )
+            exe = emu_install.find_esp_emu()
+        if exe is None:
+            print(
+                "Native esp-emu is not published for this platform; mcuctl uses esp-emu-wasm + esp-emu-relay.\n"
+                "See https://github.com/espressif/esp-emulator/blob/main/docs/guides/CLI.md for options."
+            )
+            return
+        r = subprocess.run([str(exe), "--help"])
+        raise SystemExit(r.returncode)
+    if sub == "start":
+        st = esp_emu.start_instance(
+            Path(ns.firmware),
+            name=ns.name,
+            engine=ns.engine,
+            fresh=ns.fresh,
+            ephemeral=ns.ephemeral,
+            sd_dir=Path(ns.sd_dir) if ns.sd_dir else None,
+            hosted_slave=Path(ns.hosted_slave) if ns.hosted_slave else None,
+            auto_mirror=ns.mirror,
+            extra_args=extra,
+            on_log=lambda m: print(f"mcuctl emu: {m}", file=sys.stderr),
+        )
+        if getattr(ns, "open_display", False) and st.get("displayUrl"):
+            webbrowser.open(str(st["displayUrl"]))
+        out(st)
+        return
+    if sub == "run":
+        rc = esp_emu.run_foreground(
+            Path(ns.firmware),
+            name=ns.name,
+            fresh=ns.fresh,
+            ephemeral=ns.ephemeral,
+            sd_dir=Path(ns.sd_dir) if ns.sd_dir else None,
+            hosted_slave=Path(ns.hosted_slave) if ns.hosted_slave else None,
+            extra_args=extra,
+            on_log=lambda m: print(f"mcuctl emu: {m}", file=sys.stderr),
+        )
+        raise SystemExit(rc)
+    if sub == "stop":
+        out(esp_emu.stop_instance(ns.name, stop_all=ns.all))
+        return
+    if sub == "control":
+        cmd_tokens = list(ns.command or []) + extra
+        if not cmd_tokens:
+            _die("emu control needs a command (e.g. `mcuctl emu control reset`)")
+        out(esp_emu.control_instance(" ".join(cmd_tokens), name=ns.name))
+        return
+    if sub == "screen":
+        out(esp_emu.capture_screenshot(Path(ns.out), name=ns.name))
+        return
+    _die(f"unknown emu subcommand: {sub!r}")
+
+
 def cmd_firmware(ns: argparse.Namespace) -> None:
     sub = ns.fw_cmd
     if sub == "list":
@@ -3364,7 +3467,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fwp.add_argument("image", help="Firmware .bin (firmware.bin or a whole-flash image)")
     fwp.add_argument("--compare", default="", help="Second image to diff against")
-    fwp.add_argument("--device", default="", help="Also read and diff this board's table")
+    fwp.add_argument("-d", "--device", default="", help="Also read and diff this board's table")
     fwp.add_argument("--offset", default="",
                      help="Where the image is written (default: from its header, else 0x0)")
     fwp.set_defaults(func=cmd_firmware)
@@ -3502,6 +3605,90 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--from-start", action="store_true")
     w.set_defaults(func=cmd_watch)
 
+    em = sub.add_parser(
+        "emu",
+        allow_abbrev=False,
+        help="Run and manage ESP32 hardware emulators (esp-emu + esp-emu-relay)",
+        description=(
+            "Auto-installs esp-emu / esp-emu-relay / WASM parts, autodetects chip, "
+            "flash layout, ELF, PSRAM, camera and peripherals from a firmware .bin, "
+            "and passes all additional esp-emu options through verbatim. "
+            "Run `mcuctl emu help` to see every esp-emu option."
+        ),
+    )
+    emsub = em.add_subparsers(dest="emu_cmd", required=True)
+
+    emi = emsub.add_parser("install", help="Download and verify esp-emu, relay, WASM and virtual parts")
+    emi.add_argument("--version", default="", help="Pin esp-emu release version (default: latest)")
+    emi.add_argument("--relay-version", dest="relay_version", default="", help="Pin esp-emu-relay version")
+    emi.add_argument("--wasm", action="store_true", help="Also install WASM bundle on native platforms")
+    emi.add_argument("--force", action="store_true", help="Re-download even if already installed")
+    emi.set_defaults(func=cmd_emu)
+
+    emsub.add_parser("status", help="Show installed emulator components and instances").set_defaults(
+        func=cmd_emu
+    )
+
+    eml = emsub.add_parser("list", help="List running ESP32 emulator instances")
+    eml.add_argument("--all", action="store_true", help="Include stopped instances")
+    eml.set_defaults(func=cmd_emu)
+
+    emx = emsub.add_parser("inspect", help="Inspect a firmware .bin and print autodetected settings")
+    emx.add_argument("firmware", help="Path to ESP32 firmware .bin")
+    emx.add_argument("--chip", default="", help="Override detected chip family")
+    emx.add_argument("--elf", default="", help="Override sibling .elf path")
+    emx.set_defaults(func=cmd_emu)
+
+    ems = emsub.add_parser(
+        "start",
+        allow_abbrev=False,
+        help="Start a background ESP32 emulator (passes all extra flags to esp-emu)",
+    )
+    ems.add_argument("firmware", help="Path to ESP32 firmware .bin (never modified in place)")
+    ems.add_argument("--name", default="default", help="Instance name (reached as emu://<name>)")
+    ems.add_argument("--fresh", action="store_true", help="Reset working flash copy from source .bin")
+    ems.add_argument("--ephemeral", action="store_true", help="Do not persist flash/NVS via --save-state")
+    ems.add_argument("--engine", choices=("auto", "native", "wasm"), default="auto", help="Execution engine")
+    ems.add_argument("--sd-dir", dest="sd_dir", default="", help="Pack a directory into a FAT32 SD card image")
+    ems.add_argument("--hosted-slave", dest="hosted_slave", default="", help="ESP32-C6/C5 ESP-Hosted slave .bin for P4")
+    ems.add_argument("--mirror", action="store_true", help="Start displaydev.remotedisplay.mirror() after boot")
+    ems.add_argument("--open", dest="open_display", action="store_true", help="Open the live display page in a browser")
+    ems.set_defaults(func=cmd_emu)
+
+    emr = emsub.add_parser(
+        "run",
+        allow_abbrev=False,
+        help="Run esp-emu attached to this terminal (passes all extra flags to esp-emu)",
+    )
+    emr.add_argument("firmware", help="Path to ESP32 firmware .bin (never modified in place)")
+    emr.add_argument("--name", default="default", help="Instance name for persistent working flash")
+    emr.add_argument("--fresh", action="store_true", help="Reset working flash copy from source .bin")
+    emr.add_argument("--ephemeral", action="store_true", help="Do not persist flash/NVS via --save-state")
+    emr.add_argument("--sd-dir", dest="sd_dir", default="", help="Pack a directory into a FAT32 SD card image")
+    emr.add_argument("--hosted-slave", dest="hosted_slave", default="", help="ESP32-C6/C5 ESP-Hosted slave .bin for P4")
+    emr.set_defaults(func=cmd_emu)
+
+    emstop = emsub.add_parser("stop", help="Stop a running ESP32 emulator instance")
+    emstop.add_argument("name", nargs="?", default="", help="Instance name (default: sole/default running)")
+    emstop.add_argument("--all", action="store_true", help="Stop all running instances")
+    emstop.set_defaults(func=cmd_emu)
+
+    emctl = emsub.add_parser(
+        "control",
+        allow_abbrev=False,
+        help="Send a command over esp-emu's --control-tcp channel",
+    )
+    emctl.add_argument("--name", default="", help="Instance name (default: sole/default running)")
+    emctl.add_argument("command", nargs="*", help="Control command (e.g. reset, erase-flash, part list)")
+    emctl.set_defaults(func=cmd_emu)
+
+    emscr = emsub.add_parser("screen", help="Capture the emulator's current display to a PNG file")
+    emscr.add_argument("out", help="Output PNG path")
+    emscr.add_argument("--name", default="", help="Instance name (default: sole/default running)")
+    emscr.set_defaults(func=cmd_emu)
+
+    emsub.add_parser("help", help="Show esp-emu's full upstream --help options").set_defaults(func=cmd_emu)
+
     wr = sub.add_parser(
         "watch-repl",
         parents=[device_opts],
@@ -3512,13 +3699,44 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+_EMU_SUBCOMMANDS = frozenset(
+    {"install", "status", "list", "inspect", "start", "run", "stop", "control", "screen", "help"}
+)
+
+
+def _normalize_emu_argv(raw_argv: list[str]) -> tuple[list[str], bool]:
+    """Allow ``mcuctl emu <fw.bin> ...`` shorthand and pass-through flags for ``start``/``run``/``control``."""
+    args = list(raw_argv)
+    # Find the top-level subcommand index (skipping global flags like --json/--text).
+    idx = 0
+    while idx < len(args) and args[idx].startswith("-"):
+        idx += 1
+    if idx >= len(args) or args[idx] != "emu":
+        return args, False
+    if idx + 1 < len(args):
+        nxt = args[idx + 1]
+        if not nxt.startswith("-") and nxt not in _EMU_SUBCOMMANDS:
+            args.insert(idx + 1, "start")
+        sub = args[idx + 1]
+        if sub in ("start", "run", "control"):
+            return args, True
+    return args, False
+
+
 def main(argv: Optional[list[str]] = None) -> None:
     from .config import adopt_legacy_state_dir
 
     adopt_legacy_state_dir()
     adopt_legacy_state_dir(HOME_MCUCTL.parent)
     parser = build_parser()
-    ns = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    norm_argv, allow_passthrough = _normalize_emu_argv(raw_argv)
+    if allow_passthrough:
+        ns, extra = parser.parse_known_args(norm_argv)
+        ns.emu_extra = extra
+    else:
+        ns = parser.parse_args(norm_argv)
+        ns.emu_extra = []
     if getattr(ns, "cmd", None) == "connect":
         ns.device = ns.device_pos
     elif not hasattr(ns, "device"):

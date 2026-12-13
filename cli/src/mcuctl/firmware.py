@@ -975,11 +975,26 @@ def _wslpath_w(p: str) -> str:
     return p
 
 
+def is_socket_url(device: Optional[str]) -> bool:
+    """True for pyserial's raw TCP ``socket://`` URL (no modem-control lines)."""
+    return bool(device) and str(device).strip().lower().startswith("socket://")
+
+
+def is_serial_url(device: Optional[str]) -> bool:
+    """True for a pyserial TCP UART URL (``socket://`` or ``rfc2217://``)."""
+    low = str(device or "").strip().lower()
+    return low.startswith(("socket://", "rfc2217://"))
+
+
 def _windows_esptool(device: str) -> bool:
     """Whether esptool runs on the Windows side: under WSL, for a COM port.
-    A /dev/tty device (a board attached to WSL with usbipd) is Linux's own,
-    so the Linux esptool opens it and reads Linux paths."""
-    return HOST == "wsl" and not str(device or "").startswith("/dev/")
+    A /dev/tty device (a board attached to WSL with usbipd), a pyserial TCP
+    URL (socket://, rfc2217://) or a local ESP32 emulator (emu://) stays in the
+    Linux esptool, which opens it directly and reads Linux paths."""
+    dev = str(device or "").strip()
+    if dev.startswith("/dev/") or is_serial_url(dev) or dev.lower().startswith("emu://"):
+        return False
+    return HOST == "wsl"
 
 
 def _esptool_cmd(ns: argparse.Namespace) -> list[str]:
@@ -1024,7 +1039,7 @@ def _port_usb_id(ns: argparse.Namespace) -> Optional[tuple[int, int]]:
     this interpreter's pyserial.
     """
     device = getattr(ns, "device", "") or ""
-    if not device:
+    if not device or is_serial_url(device) or device.lower().startswith("emu://"):
         return None
     rows = None
     cmd = _esptool_cmd(ns)
@@ -1221,6 +1236,8 @@ def _read_device_partition_table(
     out_arg = _wslpath_w(str(tmp)) if _windows_esptool(device) else str(tmp)
     if s2_rom_usb:
         tries = [["--no-stub", "--before", "no-reset"]]
+    elif is_socket_url(device):
+        tries = [["--before", "no-reset"]]
     else:
         tries = [["--before", "default-reset"], ["--before", "no-reset"]]
     for before in tries:
@@ -1378,10 +1395,16 @@ def _flash_reset_modes(ns: argparse.Namespace, s2_rom_usb: bool) -> tuple[str, s
     its USB too, so the host sees it leave and its firmware arrive. The RTS
     reset that ``hard-reset`` sends leaves the host holding the ROM's dead port
     (mcuctl#70).
+
+    A raw TCP ``socket://`` endpoint has no DTR/RTS modem lines, so both
+    defaults are ``no-reset`` unless overridden.
     """
-    defaults = (
-        ("no-reset", "watchdog-reset") if s2_rom_usb else ("default-reset", "hard-reset")
-    )
+    if s2_rom_usb:
+        defaults = ("no-reset", "watchdog-reset")
+    elif is_socket_url(getattr(ns, "device", "")):
+        defaults = ("no-reset", "no-reset")
+    else:
+        defaults = ("default-reset", "hard-reset")
     before = _esptool_reset_mode(getattr(ns, "before", "") or "", defaults[0])
     after = _esptool_reset_mode(getattr(ns, "after", "") or "", defaults[1])
     return before, after
@@ -1421,6 +1444,33 @@ def flash_esp32(ns: argparse.Namespace, mp: Optional[Path], artifact: Path) -> N
         emit_result(False, error=wrong_image)
         return
     fw = str(artifact)
+    device = str(ns.device or "")
+    if device.strip().lower().startswith("emu://"):
+        from . import esp_emu
+
+        inst = esp_emu.instance_for_device(device)
+        if inst is not None and int(inst.get("controlPort") or 0):
+            # Flash directly into the running emulator via --control-tcp and reset.
+            ctrl_port = int(inst["controlPort"])
+            from . import emu_display
+
+            if getattr(ns, "erase", False):
+                emit_log("[mcuctl] erasing emulator flash via control channel…")
+                rep = emu_display.send_control(ctrl_port, "erase-flash")
+                if rep.startswith("err"):
+                    emit_result(False, error=f"emulator erase-flash failed: {rep}")
+                    return
+            emit_log(f"[mcuctl] writing {artifact.name} at {offset} via emulator control channel…")
+            rep = emu_display.send_control(ctrl_port, f"write-region {offset} {fw}")
+            if rep.startswith("err"):
+                emit_result(False, error=f"emulator write-region failed: {rep}")
+                return
+            emu_display.send_control(ctrl_port, "reset")
+            emit_result(True, device=device, offset=offset, artifact=str(artifact))
+            log_activity("firmware_flash", f"esp32 {ns.board} -> {device}", {"offset": offset})
+            return
+        device = esp_emu.resolve_emu_device(device)
+        ns.device = device
     if _windows_esptool(ns.device):
         fw = _wslpath_w(fw)
     cmd = _esptool_cmd(ns)
@@ -2064,8 +2114,37 @@ def do_ptable(ns: argparse.Namespace) -> None:
             )
 
     if ns.device:
-        base = _esptool_cmd(ns) + ["-b", str(ns.baud or 460800), "-p", ns.device]
-        got = _read_device_partition_table(base, len(blob), _is_s2_rom_usb(ns))
+        dev = str(ns.device)
+        got: Optional[bytes] = None
+        if dev.strip().lower().startswith("emu://"):
+            import tempfile
+
+            from . import emu_display, esp_emu
+
+            inst = esp_emu.instance_for_device(dev)
+            ctrl_port = int((inst or {}).get("controlPort") or 0)
+            if ctrl_port:
+                tmp = Path(tempfile.gettempdir()) / f"mcuctl_emu_pt_{os.getpid()}.bin"
+                try:
+                    reply = emu_display.send_control(
+                        ctrl_port,
+                        f"read-region {hex(_PARTITION_TABLE_OFFSET)} {hex(len(blob))} {tmp}",
+                        timeout=10.0,
+                    )
+                    if reply.lower().startswith("ok") and tmp.is_file():
+                        got = tmp.read_bytes()
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+            if got is None:
+                dev = esp_emu.resolve_emu_device(dev)
+        if got is None:
+            base = _esptool_cmd(ns) + ["-b", str(ns.baud or 460800), "-p", dev]
+            got = _read_device_partition_table(base, len(blob), _is_s2_rom_usb(ns))
         if got is None:
             result["deviceError"] = "could not read the device's table"
         else:
@@ -2502,7 +2581,7 @@ def _esptool_capture(ns: argparse.Namespace, sub_args: list[str], timeout: int =
         return 1, str(e)
 
 
-def _detect_probe_args(s2_rom_usb: bool) -> list[str]:
+def _detect_probe_args(s2_rom_usb: bool, socket_url: bool = False) -> list[str]:
     """esptool options for detect's runs.
 
     Normally each run hard-resets afterwards. esptool's default download-mode
@@ -2515,9 +2594,14 @@ def _detect_probe_args(s2_rom_usb: bool) -> list[str]:
     port, and that port no longer answers. So nothing resets it, the ROM
     answers without the stub, and it is still in download mode for the flash
     that usually follows.
+
+    A raw TCP ``socket://`` endpoint has no DTR/RTS modem lines, so it skips
+    both resets too.
     """
     if s2_rom_usb:
         return ["--no-stub", "--before", "no-reset", "--after", "no-reset"]
+    if socket_url:
+        return ["--before", "no-reset", "--after", "no-reset"]
     return ["--before", "default-reset", "--after", "hard-reset"]
 
 
@@ -2526,6 +2610,26 @@ def do_detect(ns: argparse.Namespace) -> None:
     if not device:
         print_json({"ok": False, "error": "No device specified for detect."})
         return
+    if str(device).strip().lower().startswith("emu://"):
+        from . import esp_emu
+
+        inst = esp_emu.instance_for_device(str(device))
+        if inst is not None:
+            print_json(
+                {
+                    "ok": True,
+                    "espressif": True,
+                    "device": device,
+                    "chip": inst.get("chip"),
+                    "family": inst.get("chip"),
+                    "emulator": True,
+                    "flashMb": (inst.get("detected") or {}).get("flashSizeMb"),
+                    "match": {"port": "esp32", "confidence": "family-only", "notes": ["ESP32 emulator"]},
+                }
+            )
+            return
+        device = esp_emu.resolve_emu_device(str(device))
+        ns.device = device
 
     mp_hints: dict = {}
     if ns.mp_hints:
@@ -2540,7 +2644,7 @@ def do_detect(ns: argparse.Namespace) -> None:
         if _is_mp_tree(mp):
             tree = build_tree(mp)
 
-    probe = _detect_probe_args(_is_s2_rom_usb(ns))
+    probe = _detect_probe_args(_is_s2_rom_usb(ns), socket_url=is_socket_url(device))
     rc, fout = _esptool_capture(ns, probe + ["flash-id"])
     flash = parse_esptool_flash_id(fout)
     sec = {"available": False, "secureBoot": "", "flashEncryption": ""}
