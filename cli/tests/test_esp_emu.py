@@ -639,6 +639,11 @@ class EspEmuCoreTests(unittest.TestCase):
         self.assertEqual(argv_override.count("--console"), 1)
         self.assertEqual(argv_override[argv_override.index("--console") + 1], "usb-cdc")
 
+    def test_wasm_viewer_paces_uart_rx(self) -> None:
+        html = emu_display._VIEWER_HTML
+        self.assertIn("uartRxQueue", html)
+        self.assertIn("feedUartRx", html)
+
 
 if __name__ == "__main__":
     unittest.main()

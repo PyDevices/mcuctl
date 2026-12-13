@@ -1268,10 +1268,23 @@ async function startWasm(st) {
     const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${wsProto}//${location.host}/ws/uart`);
     ws.binaryType = "arraybuffer";
+    const uartRxQueue = [];
+    let rxCyclesSinceFeed = 50000;
+    const feedUartRx = () => {
+      if (!uartRxQueue.length || typeof emu.uart_input !== "function") return;
+      const head = uartRxQueue[0];
+      const end = Math.min(head.off + 32, head.buf.length);
+      emu.uart_input(head.buf.subarray(head.off, end));
+      head.off = end;
+      if (head.off >= head.buf.length) {
+        uartRxQueue.shift();
+      }
+      rxCyclesSinceFeed = 0;
+    };
     ws.onmessage = (ev) => {
       const bytes = new Uint8Array(ev.data);
-      if (typeof emu.uart_input === "function") {
-        emu.uart_input(bytes);
+      if (bytes.length > 0) {
+        uartRxQueue.push({ buf: bytes, off: 0 });
       }
     };
 
@@ -1301,6 +1314,8 @@ async function startWasm(st) {
 
     let running = true;
     window.__wasmReset = () => {
+      uartRxQueue.length = 0;
+      rxCyclesSinceFeed = 50000;
       if (typeof emu.restart === "function") {
         emu.restart();
         appendLog("\r\n[reset]\r\n");
@@ -1319,7 +1334,11 @@ async function startWasm(st) {
       let outAll = "";
       try {
         while (running) {
+          if (uartRxQueue.length && rxCyclesSinceFeed >= 50000) {
+            feedUartRx();
+          }
           const out = emu.run_batch(batch);
+          rxCyclesSinceFeed += batch;
           if (out && out.length) {
             outAll += out;
           }
