@@ -63,13 +63,40 @@ repl.onOutput((bytes) => plotter.feed(bytes));
 plotToggle.addEventListener("click", () => plotter.toggle());
 plotter.restore();
 
+const MIRROR_SNIPPET = [
+  "import board_config, displaydev.remotedisplay as _rd",
+  "_d = getattr(board_config, 'display_drv', None)",
+  "if _d is None:",
+  "    raise RuntimeError('board_config has no display_drv')",
+  "_rd.mirror(_d)",
+  "print('MIRROR_OK')",
+].join("\n");
+
+async function mirrorConnectedBoard(): Promise<void> {
+  if (!board.connected) {
+    toast("Connect to the emulator REPL first before mirroring", "warning");
+    return;
+  }
+  try {
+    const res: { output?: string } = await rpc.call("exec", { code: MIRROR_SNIPPET, follow: true });
+    if (String(res.output || "").includes("MIRROR_OK")) {
+      toast("RemoteDisplay mirror started on /display/");
+    }
+  } catch (e: any) {
+    toast(`RemoteDisplay mirror failed: ${e?.message || e}`, "warning");
+  }
+}
+
 // Live ESP32 hardware emulator display (docked in browser UI; Tauri window in desktop app).
 const emuDisplayToggle = el<HTMLButtonElement>("emu-display-toggle");
-const emuDisplay = new EmuDisplayHost((open) => {
-  emuDisplayToggle.setAttribute("aria-pressed", String(open));
-  emuDisplayToggle.classList.toggle("is-active", open);
-  requestAnimationFrame(() => repl.fit());
-});
+const emuDisplay = new EmuDisplayHost(
+  (open) => {
+    emuDisplayToggle.setAttribute("aria-pressed", String(open));
+    emuDisplayToggle.classList.toggle("is-active", open);
+    requestAnimationFrame(() => repl.fit());
+  },
+  () => void mirrorConnectedBoard()
+);
 el("workspace").append(emuDisplay.pane);
 emuDisplayToggle.addEventListener("click", () => {
   if (emuDisplay.open) {
@@ -221,10 +248,29 @@ async function startEmuFlow(): Promise<void> {
   }
   emuDisplayToggle.hidden = false;
   await emuDisplay.show(inst);
-  panelStatus(`Connecting to ${inst.device}…`, "active");
+  panelStatus(`Waiting for ${inst.device} (${inst.chip})…`, "active");
   try {
-    await connectTo(inst.device);
+    let lastErr: any;
+    const attempts = inst.engine === "wasm" ? 3 : 1;
+    for (let i = 0; i < attempts; i++) {
+      try {
+        await connectTo(inst.device);
+        lastErr = null;
+        break;
+      } catch (e: any) {
+        lastErr = e;
+        if (i + 1 < attempts) {
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      }
+    }
+    if (lastErr) {
+      throw lastErr;
+    }
     rememberDevice(inst.device);
+    if (inst.wantMirror) {
+      await mirrorConnectedBoard();
+    }
     toast(`ESP32 emulator ready: ${inst.device} (${inst.chip})`);
   } catch (e: any) {
     toast(`Emulator started (${inst.device}), REPL connect: ${e?.message || e}`, "warning");

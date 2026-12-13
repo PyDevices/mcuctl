@@ -531,6 +531,10 @@ class WasmUartBridge:
             self._tcp_client = None
             self._tcp_sock = None
 
+    def has_client(self) -> bool:
+        with self._lock:
+            return self._tcp_client is not None
+
     def attach_ws(self, send_bytes_cb: Any) -> None:
         with self._lock:
             self._ws_send = send_bytes_cb
@@ -668,7 +672,7 @@ def trigger_remote_mirror(uart_port: int) -> dict[str, Any]:
         tr = rawpaste.open_serial_transport(
             f"socket://127.0.0.1:{uart_port}", 115200, paced=lambda: False, lines_low=False
         )
-        tr.enter_raw_repl(soft_reset=False, timeout_overall=8)
+        tr.enter_raw_repl(soft_reset=False, timeout_overall=6)
         out = tr.exec(
             "import board_config, displaydev.remotedisplay as _rd\n"
             "_d = getattr(board_config, 'display_drv', None)\n"
@@ -688,6 +692,14 @@ def trigger_remote_mirror(uart_port: int) -> dict[str, Any]:
                 tr.close()
             except Exception:
                 pass
+
+
+def _png_dimensions(png_bytes: bytes) -> tuple[int, int]:
+    """Return ``(width, height)`` from a PNG IHDR chunk, or ``(0, 0)``."""
+    if len(png_bytes) >= 24 and png_bytes[:8] == b"\x89PNG\r\n\x1a\n" and png_bytes[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", png_bytes[16:24])
+        return int(w), int(h)
+    return 0, 0
 
 
 # ---------------------------------------------------------------------------
@@ -775,6 +787,9 @@ let lastSeq = 0;
 let remoteLoaded = false;
 let currentMode = "auto";
 let latestStatus = null;
+let lastResetSeq = 0;
+let lastFlushSeq = 0;
+let wasmFlushNow = null;
 
 modeSelect.addEventListener("change", () => {
   currentMode = modeSelect.value;
@@ -784,6 +799,7 @@ modeSelect.addEventListener("change", () => {
 $("reset-btn").addEventListener("click", async () => {
   if (window.__wasmReset) {
     window.__wasmReset();
+    statusText.textContent = "Reset complete";
     return;
   }
   await fetch("/api/reset", { method: "POST" });
@@ -791,6 +807,17 @@ $("reset-btn").addEventListener("click", async () => {
 });
 
 $("shot-btn").addEventListener("click", () => {
+  if (window.__wasmLocalCanvas && canvas.width > 0 && canvas.height > 0) {
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${(latestStatus && latestStatus.name) || "esp-emu"}.png`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    }, "image/png");
+    return;
+  }
   const a = document.createElement("a");
   a.href = `/api/frame.png?ts=${Date.now()}`;
   a.download = `${(latestStatus && latestStatus.name) || "esp-emu"}.png`;
@@ -803,7 +830,11 @@ $("mirror-btn").addEventListener("click", async () => {
   try {
     const r = await fetch("/api/mirror", { method: "POST" });
     const data = await r.json();
-    statusText.textContent = data.ok ? "Mirror active on /display/" : `Mirror: ${data.error || "failed"}`;
+    if (data.queued) {
+      statusText.textContent = "Mirror requested via connected REPL…";
+    } else {
+      statusText.textContent = data.ok ? "Mirror active on /display/" : `Mirror: ${data.error || "failed"}`;
+    }
   } catch (e) {
     statusText.textContent = `Mirror error: ${e}`;
   } finally {
@@ -813,7 +844,7 @@ $("mirror-btn").addEventListener("click", async () => {
 
 function applyLayer() {
   if (!latestStatus) return;
-  const hwAvail = !!(latestStatus.hwFrame && latestStatus.hwFrame.available);
+  const hwAvail = !!(window.__wasmHasFrame || (latestStatus.hwFrame && latestStatus.hwFrame.available));
   const remAvail = !!(latestStatus.remoteDisplay && latestStatus.remoteDisplay.available);
   let pick = "none";
   if (currentMode === "hw" && hwAvail) pick = "hw";
@@ -834,6 +865,7 @@ function applyLayer() {
 }
 
 async function pollFrame() {
+  if (window.__wasmLocalCanvas) return;
   if (!latestStatus || !latestStatus.hwFrame || !latestStatus.hwFrame.available) return;
   const seq = latestStatus.hwFrame.seq || 0;
   if (seq <= lastSeq) return;
@@ -858,6 +890,18 @@ async function pollStatus() {
     if (!resp.ok) return;
     const st = await resp.json();
     latestStatus = st;
+    if (lastResetSeq === 0 && typeof st.wasmResetSeq === "number") {
+      lastResetSeq = st.wasmResetSeq;
+    } else if (typeof st.wasmResetSeq === "number" && st.wasmResetSeq > lastResetSeq) {
+      lastResetSeq = st.wasmResetSeq;
+      if (window.__wasmReset) window.__wasmReset();
+    }
+    if (lastFlushSeq === 0 && typeof st.flushFlashSeq === "number") {
+      lastFlushSeq = st.flushFlashSeq;
+    } else if (typeof st.flushFlashSeq === "number" && st.flushFlashSeq > lastFlushSeq) {
+      lastFlushSeq = st.flushFlashSeq;
+      if (wasmFlushNow) void wasmFlushNow();
+    }
     $("inst-title").textContent = `emu://${st.name}`;
     $("chip-badge").textContent = st.chip || "esp32";
     $("engine-badge").textContent = st.engine || "native";
@@ -894,6 +938,40 @@ async function pollStatus() {
   }
 }
 
+function parseI2cDevs(specs, skipAddr) {
+  const map = new Map();
+  for (const raw of (specs || [])) {
+    const parts = String(raw).split(",");
+    const first = parts[0] || "";
+    let port = null;
+    let addrStr = first;
+    if (first.includes(":")) {
+      const [pStr, aStr] = first.split(":", 2);
+      port = parseInt(pStr, 10);
+      addrStr = aStr;
+    }
+    const addr = parseInt(addrStr, 0);
+    if (!Number.isFinite(addr) || addr < 0 || addr > 0x7f) continue;
+    if (skipAddr != null && addr === skipAddr) continue;
+    let fill = 0;
+    const regs = new Map();
+    for (const opt of parts.slice(1)) {
+      if (opt.startsWith("fill=")) {
+        fill = parseInt(opt.slice(5), 0) & 0xff;
+      } else if (opt.startsWith("reg=")) {
+        const rest = opt.slice(4);
+        if (rest.includes("=")) {
+          const [rk, rv] = rest.split("=", 2);
+          regs.set(parseInt(rk, 0) & 0xff, parseInt(rv, 0) & 0xff);
+        }
+      }
+    }
+    if (!map.has(addr)) map.set(addr, []);
+    map.get(addr).push({ port: Number.isFinite(port) ? port : null, fill, regs, lastReg: 0 });
+  }
+  return map;
+}
+
 async function startWasm(st) {
   wasmLog.style.display = "block";
   const appendLog = (txt) => {
@@ -910,11 +988,37 @@ async function startWasm(st) {
     await mod.default("/wasm/pkg/esp_emu_bg.wasm");
     const emu = new mod.WasmEmulator(st.chip);
     const wasmCfg = st.wasm || {};
+
+    if (wasmCfg.relayUrl && typeof emu.net_set_relay === "function") {
+      try { emu.net_set_relay(wasmCfg.relayUrl); } catch (e) { appendLog(`[relay] ${e}\n`); }
+    }
+    if (wasmCfg.wifiSsid) {
+      const pw = wasmCfg.wifiPassword || "";
+      if ((wasmCfg.wifiAuth || wasmCfg.wifiSaePwe) && typeof emu.set_wifi_auth === "function") {
+        try {
+          emu.set_wifi_auth(wasmCfg.wifiSsid, pw, wasmCfg.wifiAuth || "wpa2-wpa3", wasmCfg.wifiSaePwe || "both");
+        } catch (e) { appendLog(`[wifi] ${e}\n`); }
+      } else if (typeof emu.set_wifi_config === "function") {
+        try { emu.set_wifi_config(wasmCfg.wifiSsid, pw); } catch (e) { appendLog(`[wifi] ${e}\n`); }
+      }
+    }
+    if (typeof emu.has_default_rom === "function" && emu.has_default_rom()) {
+      emu.load_default_rom();
+    }
+    if (wasmCfg.hasEfuse && typeof emu.load_efuse === "function") {
+      const efResp = await fetch("/api/efuse.bin");
+      if (efResp.ok) {
+        try { emu.load_efuse(new Uint8Array(await efResp.arrayBuffer())); } catch (e) { appendLog(`[efuse] ${e}\n`); }
+      }
+    }
     if (wasmCfg.psramBytes && typeof emu.set_psram_size === "function") {
       try { emu.set_psram_size(wasmCfg.psramBytes); } catch (e) { appendLog(`[psram] ${e}\n`); }
     }
     if (wasmCfg.csiSensor && typeof emu.set_csi_sensor === "function") {
       try { emu.set_csi_sensor(wasmCfg.csiSensor); } catch (e) { appendLog(`[csi] ${e}\n`); }
+    }
+    if (wasmCfg.csiFps && typeof emu.set_csi_fps === "function") {
+      try { emu.set_csi_fps(wasmCfg.csiFps); } catch {}
     }
     if (wasmCfg.console && typeof emu.set_console === "function") {
       try { emu.set_console(wasmCfg.console); } catch {}
@@ -926,12 +1030,175 @@ async function startWasm(st) {
         try { emu.sd_attach(sdBytes, wasmCfg.sdOptions || ""); } catch (e) { appendLog(`[sd] ${e}\n`); }
       }
     }
-    if (wasmCfg.wifiSsid && typeof emu.set_wifi_credentials === "function") {
-      try { emu.set_wifi_credentials(wasmCfg.wifiSsid, wasmCfg.wifiPassword || ""); } catch {}
+    if (typeof emu.set_boot_from_rom === "function") {
+      emu.set_boot_from_rom(!wasmCfg.skipRom);
     }
-    if (wasmCfg.relayUrl && typeof emu.net_set_relay === "function") {
-      try { emu.net_set_relay(wasmCfg.relayUrl); } catch (e) { appendLog(`[relay] ${e}\n`); }
+
+    // Attach lightweight browser co-simulation for MIPI-DSI & --i2c-dev when needed.
+    const wantDsi = st.chip === "esp32p4" || st.displayKind === "dsi";
+    const csiAddrs = { ov5647: 0x36, sc2336: 0x30, ov2710: 0x36, sc202cs: 0x36 };
+    const skipAddr = wasmCfg.csiSensor ? csiAddrs[String(wasmCfg.csiSensor).split("@")[0].toLowerCase()] : null;
+    const i2cMap = parseI2cDevs(wasmCfg.i2cDevs, skipAddr);
+    let cosimMod = null;
+    let pbv1 = null;
+    let hasCosim = false;
+    let dsiW = 0, dsiH = 0, dsiFmt = 0, dsiRgb = null, dsiImg = null;
+    let dsiDirty = false;
+    let lastFramePost = 0;
+
+    if ((wantDsi || i2cMap.size > 0) && typeof emu.cosim_attach === "function") {
+      try {
+        const [pbRes, csRes] = await Promise.all([
+          import("/wasm/vendor/esp_cosim_pb.js"),
+          import("/wasm/cosim.js"),
+        ]);
+        pbv1 = pbRes.default.esp_cosim.v1;
+        cosimMod = csRes;
+        const claims = [];
+        if (wantDsi) claims.push({ dsi: { virtualChannel: 0 } });
+        for (const addr of i2cMap.keys()) {
+          claims.push({ i2c: { addr } });
+        }
+        if (claims.length > 0) {
+          emu.cosim_attach(1000);
+          const regMsg = pbv1.EmulatorMessage.encode(
+            pbv1.EmulatorMessage.create({
+              register: { protoVersion: 1, name: "mcuctl-display", claims },
+            })
+          ).finish();
+          emu.cosim_push_inbound("mcuctl-display", regMsg);
+          emu.cosim_service();
+          hasCosim = true;
+        }
+      } catch (e) {
+        appendLog(`[cosim] ${e}\n`);
+      }
     }
+
+    const drainCosim = () => {
+      if (!hasCosim) return;
+      for (;;) {
+        const raw = emu.cosim_take_outbound();
+        if (!raw || raw.length === 0) break;
+        const { payload } = cosimMod.unpackFrame(raw);
+        let msg;
+        try {
+          msg = pbv1.EmulatorMessage.decode(payload);
+        } catch {
+          continue;
+        }
+        if (msg.registerAck && !msg.registerAck.accepted) {
+          appendLog(`[cosim refused] ${msg.registerAck.rejectReason}\n`);
+          continue;
+        }
+        if (msg.dsiEvent) {
+          const ev = msg.dsiEvent;
+          if (ev.format) {
+            const w = ev.format.width || 0;
+            const h = ev.format.height || 0;
+            const f = ev.format.format || 0;
+            if (w > 0 && h > 0 && (f === 1 || f === 2) && (w !== dsiW || h !== dsiH || f !== dsiFmt)) {
+              dsiW = w;
+              dsiH = h;
+              dsiFmt = f;
+              if (canvas.width !== w || canvas.height !== h) {
+                canvas.width = w;
+                canvas.height = h;
+              }
+              dsiImg = ctx.createImageData(w, h);
+              dsiRgb = dsiImg.data;
+              window.__wasmLocalCanvas = true;
+            }
+          }
+          if (ev.rows && dsiRgb && dsiW > 0) {
+            const y0 = ev.rows.y || 0;
+            const px = ev.rows.pixels || new Uint8Array(0);
+            const bpp = dsiFmt === 2 ? 3 : 2;
+            const nPix = Math.floor(px.length / bpp);
+            let dst = y0 * dsiW * 4;
+            if (bpp === 2) {
+              for (let i = 0; i < nPix && dst + 3 < dsiRgb.length; i++) {
+                const v = px[i * 2] | (px[i * 2 + 1] << 8);
+                const r = (v >> 11) & 0x1f;
+                const g = (v >> 5) & 0x3f;
+                const b = v & 0x1f;
+                dsiRgb[dst++] = (r << 3) | (r >> 2);
+                dsiRgb[dst++] = (g << 2) | (g >> 4);
+                dsiRgb[dst++] = (b << 3) | (b >> 2);
+                dsiRgb[dst++] = 255;
+              }
+            } else {
+              for (let i = 0; i < nPix && dst + 3 < dsiRgb.length; i++) {
+                dsiRgb[dst++] = px[i * 3 + 2];
+                dsiRgb[dst++] = px[i * 3 + 1];
+                dsiRgb[dst++] = px[i * 3];
+                dsiRgb[dst++] = 255;
+              }
+            }
+            dsiDirty = true;
+            if (!window.__wasmHasFrame) {
+              window.__wasmHasFrame = true;
+              applyLayer();
+            }
+          }
+        }
+        if (msg.busRequest && msg.busRequest.i2c) {
+          const req = msg.busRequest;
+          const tr = req.i2c;
+          const specs = i2cMap.get(tr.addr) || [];
+          const busId = tr.bus ?? 0;
+          const spec = specs.find((s) => s.port === null || s.port === busId) || null;
+          const wr = tr.write || new Uint8Array(0);
+          const rlen = tr.readLen || 0;
+          const outData = new Uint8Array(rlen);
+          if (spec) {
+            if (wr.length > 0) {
+              spec.lastReg = wr[0];
+              for (let k = 1; k < wr.length; k++) {
+                spec.regs.set((spec.lastReg + k - 1) & 0xff, wr[k]);
+              }
+            }
+            for (let k = 0; k < rlen; k++) {
+              const rAddr = (spec.lastReg + k) & 0xff;
+              outData[k] = spec.regs.has(rAddr) ? spec.regs.get(rAddr) : spec.fill;
+            }
+          }
+          const replyMsg = pbv1.EmulatorMessage.encode(
+            pbv1.EmulatorMessage.create({
+              busReply: {
+                correlationId: req.correlationId,
+                ack: !!spec,
+                data: outData,
+                op: pbv1.BusOp.BUS_OP_I2C,
+              },
+            })
+          ).finish();
+          emu.cosim_push_inbound("mcuctl-display", replyMsg);
+          emu.cosim_service();
+        }
+      }
+      if (dsiDirty && dsiImg) {
+        ctx.putImageData(dsiImg, 0, 0);
+        const now = performance.now();
+        if (now - lastFramePost > 500) {
+          lastFramePost = now;
+          dsiDirty = false;
+          canvas.toBlob((blob) => {
+            if (!blob) return;
+            void fetch("/api/wasm-frame", {
+              method: "POST",
+              headers: {
+                "Content-Type": "image/png",
+                "X-Frame-Width": String(dsiW),
+                "X-Frame-Height": String(dsiH),
+              },
+              body: blob,
+            }).catch(() => {});
+          }, "image/png");
+        }
+      }
+    };
+
     window.__wasmState = "Loading firmware image…";
     const fwResp = await fetch("/api/firmware.bin");
     const fwBytes = new Uint8Array(await fwResp.arrayBuffer());
@@ -942,50 +1209,130 @@ async function startWasm(st) {
         try { emu.load_app_elf(new Uint8Array(await elfResp.arrayBuffer())); } catch {}
       }
     }
+    if (hasCosim) {
+      drainCosim();
+    }
 
     // Bridge UART0 <-> loopback TCP port via WebSocket
     const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${wsProto}//${location.host}/ws/uart`);
     ws.binaryType = "arraybuffer";
-    const dec = new TextDecoder();
     ws.onmessage = (ev) => {
       const bytes = new Uint8Array(ev.data);
-      if (typeof emu.uart_write === "function") {
-        emu.uart_write(bytes);
-      } else if (typeof emu.send_uart === "function") {
-        emu.send_uart(dec.decode(bytes));
+      if (typeof emu.uart_input === "function") {
+        emu.uart_input(bytes);
       }
     };
 
+    let readySent = false;
+    let uartTail = "";
+    const bootTime = performance.now();
+    const markReady = () => {
+      if (readySent) return;
+      readySent = true;
+      void fetch("/api/wasm-ready", { method: "POST" }).catch(() => {});
+    };
+
+    const saveFlash = async (keepalive = false) => {
+      if (wasmCfg.ephemeral || typeof emu.flash_state !== "function") return;
+      try {
+        const snap = emu.flash_state();
+        await fetch("/api/save-flash", {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: snap,
+          keepalive,
+        });
+      } catch {}
+    };
+    wasmFlushNow = () => saveFlash(false);
+    window.addEventListener("pagehide", () => { void saveFlash(true); });
+
+    let running = true;
     window.__wasmReset = () => {
-      if (typeof emu.restart === "function") emu.restart();
+      if (typeof emu.restart === "function") {
+        emu.restart();
+        appendLog("\r\n[reset]\r\n");
+      }
     };
     window.__wasmState = "WASM emulator running";
     const enc = new TextEncoder();
+    const batch = hasCosim ? 5000 : 50000;
+    const yieldCh = new MessageChannel();
+    let lastSave = performance.now();
+
     const step = () => {
+      if (!running) return;
+      const t0 = performance.now();
+      let delay = 0;
+      let outAll = "";
       try {
-        const out = emu.run_batch(50000);
-        if (out && out.length) {
-          const text = typeof out === "string" ? out : dec.decode(out);
-          appendLog(text);
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(typeof out === "string" ? enc.encode(out) : out);
+        while (running) {
+          const out = emu.run_batch(batch);
+          if (out && out.length) {
+            outAll += out;
           }
-        }
-        if (typeof emu.needs_restart === "function" && emu.needs_restart()) {
-          emu.restart();
+          if (hasCosim) {
+            drainCosim();
+          }
+          if (typeof emu.needs_restart === "function" && emu.needs_restart()) {
+            emu.restart();
+            break;
+          }
+          if (typeof emu.faulted === "function" && emu.faulted()) {
+            const rep = typeof emu.fault_report === "function" ? emu.fault_report() : "CPU fault";
+            appendLog(`\n[wasm fault] ${rep}\n`);
+            window.__wasmState = `WASM fault: ${rep}`;
+            running = false;
+            markReady();
+            break;
+          }
+          if (typeof emu.throttle_delay_ms === "function") {
+            const drift = emu.throttle_delay_ms(performance.now());
+            if (drift > 0) {
+              delay = Math.min(drift, wasmCfg.relayUrl ? 5 : 20);
+              break;
+            }
+          }
+          if (performance.now() - t0 > 12) break;
         }
       } catch (e) {
         appendLog(`\n[wasm error] ${e}\n`);
         window.__wasmState = `WASM stopped: ${e}`;
+        running = false;
+        markReady();
         return;
       }
-      setTimeout(step, 4);
+
+      if (outAll.length) {
+        appendLog(outAll);
+        uartTail = (uartTail + outAll).slice(-512);
+        if (!readySent && (uartTail.includes(">>>") || uartTail.includes("Type \"help()\""))) {
+          markReady();
+        }
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(enc.encode(outAll));
+        }
+      }
+      if (!readySent && performance.now() - bootTime > 4500) {
+        markReady();
+      }
+      if (readySent && !wasmCfg.ephemeral && performance.now() - lastSave > 4000) {
+        lastSave = performance.now();
+        void saveFlash(false);
+      }
+
+      if (running) {
+        if (delay > 0) setTimeout(step, delay);
+        else yieldCh.port2.postMessage(0);
+      }
     };
+    yieldCh.port1.onmessage = step;
     step();
   } catch (e) {
     appendLog(`[wasm init failed] ${e}\n`);
     window.__wasmState = `WASM failed: ${e}`;
+    void fetch("/api/wasm-ready", { method: "POST" }).catch(() => {});
   }
 }
 
@@ -1115,6 +1462,7 @@ class EmuDisplayServer:
         lcd_dc: Optional[int] = None,
         flash_path: Optional[Path] = None,
         elf_path: Optional[Path] = None,
+        efuse_path: Optional[Path] = None,
         sd_path: Optional[Path] = None,
         wasm_www: Optional[Path] = None,
         wasm_config: Optional[dict[str, Any]] = None,
@@ -1131,6 +1479,7 @@ class EmuDisplayServer:
         self.display_kind = display_kind
         self.flash_path = flash_path
         self.elf_path = elf_path
+        self.efuse_path = efuse_path
         self.sd_path = sd_path
         self.wasm_www = wasm_www
         self.wasm_config = dict(wasm_config or {})
@@ -1148,20 +1497,46 @@ class EmuDisplayServer:
         )
         self.uart_bridge = WasmUartBridge(uart_port) if (engine == "wasm" and uart_port) else None
 
+        self._wasm_ready_event = threading.Event()
+        if engine != "wasm":
+            self._wasm_ready_event.set()
+        self._wasm_frame_lock = threading.Lock()
+        self._wasm_frame_png: bytes = b""
+        self._wasm_frame_w = 0
+        self._wasm_frame_h = 0
+        self._wasm_frame_seq = 0
+        self._wasm_reset_seq = 0
+        self._flush_flash_seq = 0
+        self._flash_saved_event = threading.Event()
+        self._pending_action: Optional[str] = None
+        self._action_seq = 0
+
         self._remote_ok = False
         self._remote_checked = 0.0
         self._server: Optional[_ThreadingServer] = None
         self._thread: Optional[threading.Thread] = None
 
     def remote_available(self) -> bool:
+        if self.engine == "wasm" and not self._wasm_ready_event.is_set():
+            return False
         now = time.monotonic()
-        if now - self._remote_checked >= 1.5:
+        if now - self._remote_checked >= 3.0:
             self._remote_checked = now
             self._remote_ok = probe_remote_display(self.http_port)
         return self._remote_ok
 
     def status_payload(self) -> dict[str, Any]:
-        hw = self.capture.info() if self.capture else {"available": False, "source": None, "width": 0, "height": 0, "seq": 0}
+        if self.capture is not None:
+            hw = self.capture.info()
+        else:
+            with self._wasm_frame_lock:
+                hw = {
+                    "available": self._wasm_frame_seq > 0 and self._wasm_frame_w > 0 and self._wasm_frame_h > 0,
+                    "source": "wasm-cosim" if self._wasm_frame_seq > 0 else None,
+                    "width": self._wasm_frame_w,
+                    "height": self._wasm_frame_h,
+                    "seq": self._wasm_frame_seq,
+                }
         rem_ok = self.remote_available()
         return {
             "name": self.name,
@@ -1174,6 +1549,11 @@ class EmuDisplayServer:
             "webreplPort": self.webrepl_port,
             "displayPort": self.display_port,
             "displayKind": self.display_kind or None,
+            "wasmReady": self._wasm_ready_event.is_set(),
+            "wasmResetSeq": self._wasm_reset_seq,
+            "flushFlashSeq": self._flush_flash_seq,
+            "pendingAction": self._pending_action,
+            "actionSeq": self._action_seq,
             "hwFrame": hw,
             "remoteDisplay": {
                 "available": rem_ok,
@@ -1205,6 +1585,8 @@ class EmuDisplayServer:
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                if self.path.startswith("/api/"):
+                    self.send_header("Access-Control-Allow-Origin", "*")
                 if extra:
                     for k, v in extra.items():
                         self.send_header(k, v)
@@ -1213,6 +1595,13 @@ class EmuDisplayServer:
 
             def _send_json(self, code: int, obj: Any) -> None:
                 self._send_bytes(code, json.dumps(obj).encode("utf-8"), "application/json")
+
+            def do_OPTIONS(self) -> None:  # noqa: N802
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.end_headers()
 
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urllib.parse.urlsplit(self.path)
@@ -1238,11 +1627,29 @@ class EmuDisplayServer:
                 if path == "/api/status":
                     self._send_json(200, owner.status_payload())
                     return
+                if path == "/api/wait-ready":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    try:
+                        timeout = min(max(float(qs.get("timeout", ["25"])[0]), 0.1), 60.0)
+                    except ValueError:
+                        timeout = 25.0
+                    ready = owner._wasm_ready_event.wait(timeout)
+                    self._send_json(200, {"ready": ready})
+                    return
                 if path == "/api/frame.png":
                     if owner.capture is not None:
                         seq, png = owner.capture.latest_png()
                         if png:
                             self._send_bytes(200, png, "image/png", {"X-Frame-Seq": str(seq)})
+                            return
+                    with owner._wasm_frame_lock:
+                        if owner._wasm_frame_png:
+                            self._send_bytes(
+                                200,
+                                owner._wasm_frame_png,
+                                "image/png",
+                                {"X-Frame-Seq": str(owner._wasm_frame_seq)},
+                            )
                             return
                     self._send_bytes(204, b"", "image/png")
                     return
@@ -1251,6 +1658,9 @@ class EmuDisplayServer:
                     return
                 if path == "/api/firmware.elf" and owner.elf_path and owner.elf_path.is_file():
                     self._send_file(owner.elf_path, "application/octet-stream")
+                    return
+                if path == "/api/efuse.bin" and owner.efuse_path and owner.efuse_path.is_file():
+                    self._send_file(owner.efuse_path, "application/octet-stream")
                     return
                 if path == "/api/sd.img" and owner.sd_path and owner.sd_path.is_file():
                     self._send_file(owner.sd_path, "application/octet-stream")
@@ -1277,17 +1687,68 @@ class EmuDisplayServer:
                 path = parsed.path
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length > 0 else b""
+                if path == "/api/wasm-ready":
+                    owner._wasm_ready_event.set()
+                    self._send_json(200, {"ok": True})
+                    return
+                if path == "/api/wasm-frame":
+                    w, h = _png_dimensions(raw)
+                    if not (w and h):
+                        try:
+                            w = int(self.headers.get("X-Frame-Width") or 0)
+                            h = int(self.headers.get("X-Frame-Height") or 0)
+                        except ValueError:
+                            w = h = 0
+                    if raw.startswith(b"\x89PNG") and w > 0 and h > 0:
+                        with owner._wasm_frame_lock:
+                            owner._wasm_frame_png = raw
+                            owner._wasm_frame_w = w
+                            owner._wasm_frame_h = h
+                            owner._wasm_frame_seq += 1
+                            seq = owner._wasm_frame_seq
+                        self._send_json(200, {"ok": True, "seq": seq})
+                    else:
+                        self._send_json(400, {"ok": False, "error": "invalid PNG frame"})
+                    return
+                if path == "/api/save-flash":
+                    if owner.flash_path is not None and raw:
+                        tmp = owner.flash_path.with_name(owner.flash_path.name + ".tmp")
+                        tmp.write_bytes(raw)
+                        os.replace(tmp, owner.flash_path)
+                        owner._flash_saved_event.set()
+                        self._send_json(200, {"ok": True, "bytes": len(raw)})
+                    else:
+                        self._send_json(400, {"ok": False, "error": "no writable flash path"})
+                    return
+                if path == "/api/flush-flash":
+                    flushed = False
+                    if owner.engine == "wasm" and owner._wasm_ready_event.is_set() and owner.flash_path is not None:
+                        owner._flash_saved_event.clear()
+                        owner._flush_flash_seq += 1
+                        flushed = owner._flash_saved_event.wait(1.5)
+                    self._send_json(200, {"ok": True, "flushed": flushed})
+                    return
+                if path == "/api/ack-action":
+                    owner._pending_action = None
+                    self._send_json(200, {"ok": True})
+                    return
                 if path == "/api/reset":
                     try:
                         body = json.loads(raw.decode("utf-8")) if raw else {}
                     except Exception:
                         body = {}
-                    cmd = "reset --soft" if body.get("soft") else "reset"
-                    try:
-                        reply = send_control(owner.control_port, cmd)
-                        self._send_json(200, {"ok": True, "reply": reply})
-                    except Exception as e:
-                        self._send_json(500, {"ok": False, "error": str(e)})
+                    if owner.control_port:
+                        cmd = "reset --soft" if body.get("soft") else "reset"
+                        try:
+                            reply = send_control(owner.control_port, cmd)
+                            self._send_json(200, {"ok": True, "reply": reply})
+                        except Exception as e:
+                            self._send_json(500, {"ok": False, "error": str(e)})
+                    elif owner.engine == "wasm":
+                        owner._wasm_reset_seq += 1
+                        self._send_json(200, {"ok": True, "reply": "wasm reset queued", "seq": owner._wasm_reset_seq})
+                    else:
+                        self._send_json(400, {"ok": False, "error": "no reset channel"})
                     return
                 if path == "/api/control":
                     try:
@@ -1301,7 +1762,17 @@ class EmuDisplayServer:
                         self._send_json(400, {"ok": False, "error": str(e)})
                     return
                 if path == "/api/mirror":
+                    if owner.uart_bridge is not None and owner.uart_bridge.has_client():
+                        owner._pending_action = "mirror"
+                        owner._action_seq += 1
+                        self._send_json(200, {"ok": True, "queued": True})
+                        return
                     res = trigger_remote_mirror(owner.uart_port)
+                    if not res.get("ok") and owner.engine == "native":
+                        owner._pending_action = "mirror"
+                        owner._action_seq += 1
+                        self._send_json(200, {"ok": True, "queued": True})
+                        return
                     self._send_json(200 if res.get("ok") else 500, res)
                     return
                 if path.startswith("/remote/") and owner.http_port:
@@ -1437,6 +1908,7 @@ def run_display_daemon(config_json: Path) -> None:
         lcd_dc=cfg.get("lcdDc"),
         flash_path=Path(cfg["flashPath"]) if cfg.get("flashPath") else None,
         elf_path=Path(cfg["elfPath"]) if cfg.get("elfPath") else None,
+        efuse_path=Path(cfg["efusePath"]) if cfg.get("efusePath") else None,
         sd_path=Path(cfg["sdPath"]) if cfg.get("sdPath") else None,
         wasm_www=Path(cfg["wasmWww"]) if cfg.get("wasmWww") else None,
         wasm_config=cfg.get("wasmConfig"),

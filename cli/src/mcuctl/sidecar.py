@@ -1485,6 +1485,16 @@ class Session:
         if sim.is_sim_device(device):
             return sim.open_transport(device, _notify)
         if esp_emu.is_emu_device(device):
+            inst = esp_emu.instance_for_device(device)
+            if inst and inst.get("engine") == "wasm" and inst.get("displayPort"):
+                import urllib.request
+
+                wait_url = f"http://127.0.0.1:{int(inst['displayPort'])}/api/wait-ready?timeout=25"
+                try:
+                    with urllib.request.urlopen(wait_url, timeout=27):
+                        pass
+                except Exception:
+                    pass
             device = esp_emu.resolve_emu_device(device)
         if ble.is_ble_device(device):
             password = self._webrepl_password or config.resolve("blePassword") or config.resolve(
@@ -6098,6 +6108,16 @@ except ImportError:
         import time
 
         if esp_emu.is_emu_device(device):
+            inst = esp_emu.instance_for_device(device)
+            if inst and inst.get("engine") == "wasm" and inst.get("displayPort"):
+                import urllib.request
+
+                wait_url = f"http://127.0.0.1:{int(inst['displayPort'])}/api/wait-ready?timeout=25"
+                try:
+                    with urllib.request.urlopen(wait_url, timeout=27):
+                        pass
+                except Exception:
+                    pass
             device = esp_emu.resolve_emu_device(device)
         deadline = time.monotonic() + wait if wait else None
         while True:

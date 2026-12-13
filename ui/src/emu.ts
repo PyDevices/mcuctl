@@ -27,6 +27,7 @@ export interface EmuInstance {
   httpPort?: number;
   webreplPort?: number;
   running?: boolean;
+  wantMirror?: boolean;
 }
 
 interface CatalogBoard {
@@ -279,7 +280,7 @@ export function emuLauncherDialog(rpc: Rpc): Promise<EmuInstance | null> {
           name: nameInput.value.trim() || "default",
           engine: engineSelect.value,
           fresh: freshCheck.checked,
-          mirror: mirrorCheck.checked,
+          mirror: false,
           extra_args: splitShellArgs(extraInput.value),
         };
         if (fromFile.checked && pickedFile) {
@@ -308,6 +309,7 @@ export function emuLauncherDialog(rpc: Rpc): Promise<EmuInstance | null> {
         }
         status.textContent = "Starting ESP32 emulator…";
         const inst = (await rpc.call("emu_start", params)) as EmuInstance;
+        inst.wantMirror = mirrorCheck.checked;
         finish(inst);
       } catch (e: any) {
         status.textContent = `Start failed: ${e?.message || e}`;
@@ -347,9 +349,13 @@ export class EmuDisplayHost {
   private readonly iframe: HTMLIFrameElement;
   private current: EmuInstance | null = null;
   private onToggle: (open: boolean) => void;
+  private onMirrorRequest?: (inst: EmuInstance) => void;
+  private actionTimer: number | null = null;
+  private lastActionSeq = 0;
 
-  constructor(onToggle: (open: boolean) => void) {
+  constructor(onToggle: (open: boolean) => void, onMirrorRequest?: (inst: EmuInstance) => void) {
     this.onToggle = onToggle;
+    this.onMirrorRequest = onMirrorRequest;
     this.titleEl = h("span", { class: "mp-emu-dock-title" }, "ESP32 Display");
     this.popoutLink = h("a", {
       class: "mp-btn",
@@ -387,6 +393,7 @@ export class EmuDisplayHost {
       return;
     }
     this.current = inst;
+    this.startActionPoll(inst);
     const tauri = (globalThis as any).__TAURI__;
     if (inDesktopApp && tauri?.core?.invoke) {
       try {
@@ -409,12 +416,45 @@ export class EmuDisplayHost {
     this.onToggle(true);
   }
 
+  private startActionPoll(inst: EmuInstance): void {
+    this.stopActionPoll();
+    const base = (inst.displayUrl || "").replace(/\/$/, "");
+    if (!base) {
+      return;
+    }
+    this.actionTimer = window.setInterval(async () => {
+      try {
+        const resp = await fetch(`${base}/api/status`);
+        if (!resp.ok) {
+          return;
+        }
+        const st = await resp.json();
+        const seq = Number(st.actionSeq || 0);
+        if (st.pendingAction === "mirror" && seq > this.lastActionSeq) {
+          this.lastActionSeq = seq;
+          await fetch(`${base}/api/ack-action`, { method: "POST" });
+          this.onMirrorRequest?.(inst);
+        }
+      } catch {
+        /* display server may have stopped */
+      }
+    }, 1200);
+  }
+
+  private stopActionPoll(): void {
+    if (this.actionTimer !== null) {
+      window.clearInterval(this.actionTimer);
+      this.actionTimer = null;
+    }
+  }
+
   hide(): void {
     this.pane.hidden = true;
     this.onToggle(false);
   }
 
   clear(): void {
+    this.stopActionPoll();
     this.current = null;
     this.iframe.src = "about:blank";
     this.hide();

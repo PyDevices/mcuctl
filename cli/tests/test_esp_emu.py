@@ -446,6 +446,77 @@ class EspEmuCoreTests(unittest.TestCase):
             self.assertEqual(out[0]["deviceDifferences"], [])
             self.assertEqual(len(out[0]["deviceRows"]), 2)
 
+    def test_wasm_display_server_ready_frame_flash_reset_and_mirror_queue(self):
+        with tempfile.TemporaryDirectory() as td:
+            flash_p = Path(td) / "flash.bin"
+            flash_p.write_bytes(b"\xff" * 4096)
+            srv = emu_display.EmuDisplayServer(
+                name="wtest",
+                chip="esp32p4",
+                engine="wasm",
+                display_port=0,
+                uart_port=esp_emu._alloc_port(),
+                flash_path=flash_p,
+            )
+            port = srv.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Initially wasmReady is false
+                with urllib.request.urlopen(f"{base}/api/status", timeout=2) as r:
+                    self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), "*")
+                    st0 = json.loads(r.read().decode("utf-8"))
+                self.assertFalse(st0["wasmReady"])
+
+                # Mark WASM ready and verify wait-ready answers immediately
+                req = urllib.request.Request(f"{base}/api/wasm-ready", data=b"{}", method="POST")
+                with urllib.request.urlopen(req, timeout=2) as r:
+                    self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
+                with urllib.request.urlopen(f"{base}/api/wait-ready?timeout=1", timeout=2) as r:
+                    self.assertTrue(json.loads(r.read().decode("utf-8"))["ready"])
+
+                # Upload WASM PNG frame -> /api/frame.png and status.hwFrame
+                png = emu_display.encode_png_rgb(4, 2, b"\xff\x00\x00" * 8)
+                req = urllib.request.Request(
+                    f"{base}/api/wasm-frame",
+                    data=png,
+                    method="POST",
+                    headers={"Content-Type": "image/png"},
+                )
+                with urllib.request.urlopen(req, timeout=2) as r:
+                    self.assertEqual(json.loads(r.read().decode("utf-8"))["seq"], 1)
+                with urllib.request.urlopen(f"{base}/api/frame.png", timeout=2) as r:
+                    self.assertEqual(r.read(), png)
+
+                # Reset in WASM mode increments wasmResetSeq
+                req = urllib.request.Request(f"{base}/api/reset", data=b"{}", method="POST")
+                with urllib.request.urlopen(req, timeout=2) as r:
+                    self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
+                with urllib.request.urlopen(f"{base}/api/status", timeout=2) as r:
+                    st1 = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(st1["hwFrame"]["available"])
+                self.assertEqual(st1["hwFrame"]["width"], 4)
+                self.assertEqual(st1["wasmResetSeq"], 1)
+
+                # Flash persistence upload updates flash.bin cleanly
+                req = urllib.request.Request(f"{base}/api/save-flash", data=b"ABC123", method="POST")
+                with urllib.request.urlopen(req, timeout=2) as r:
+                    self.assertEqual(json.loads(r.read().decode("utf-8"))["bytes"], 6)
+                self.assertEqual(flash_p.read_bytes(), b"ABC123")
+
+                # Mirror queues when UART bridge already has a client
+                with mock.patch.object(srv.uart_bridge, "has_client", return_value=True):
+                    req = urllib.request.Request(f"{base}/api/mirror", data=b"{}", method="POST")
+                    with urllib.request.urlopen(req, timeout=2) as r:
+                        self.assertTrue(json.loads(r.read().decode("utf-8"))["queued"])
+                with urllib.request.urlopen(f"{base}/api/status", timeout=2) as r:
+                    st2 = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(st2["pendingAction"], "mirror")
+                req = urllib.request.Request(f"{base}/api/ack-action", data=b"{}", method="POST")
+                with urllib.request.urlopen(req, timeout=2) as r:
+                    self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
+            finally:
+                srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

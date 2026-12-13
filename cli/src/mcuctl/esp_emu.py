@@ -138,6 +138,21 @@ def _flag_value(args: list[str], flag: str) -> Optional[str]:
     return None
 
 
+def _flag_values(args: list[str], flag: str) -> list[str]:
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == flag and i + 1 < len(args):
+            out.append(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith(flag + "="):
+            out.append(tok.split("=", 1)[1])
+        i += 1
+    return out
+
+
 def _redact_argv(argv: list[str]) -> list[str]:
     out: list[str] = []
     redact_next = False
@@ -752,19 +767,51 @@ def start_instance(
         _wait_tcp(relay_port, timeout=5.0, proc=relay_proc)
         redacted_argv = _redact_argv(relay_argv)
 
+        user_flags = _extract_flags(extra)
         psram_str = _flag_value(extra, "--psram-size") or detected.psram_size or ""
+        sd_opts = detected.sd_spec or ""
+        if sd_img is None:
+            raw_sd = _flag_value(extra, "--sd")
+            if raw_sd:
+                sd_parts = raw_sd.split(",")
+                cand_sd = Path(sd_parts[0]).expanduser().resolve()
+                if cand_sd.is_file():
+                    sd_img = cand_sd
+                    if len(sd_parts) > 1:
+                        sd_opts = ",".join(sd_parts[1:])
+        efuse_override = _flag_value(extra, "--efuse")
+        efuse_path = (
+            str(Path(efuse_override).expanduser().resolve()) if efuse_override else detected.efuse_path
+        )
+        i2c_devs = list(detected.i2c_devs)
+        for spec in _flag_values(extra, "--i2c-dev"):
+            if spec not in i2c_devs:
+                i2c_devs.append(spec)
+        csi_fps_raw = _flag_value(extra, "--csi-fps")
+        try:
+            csi_fps = int(csi_fps_raw) if csi_fps_raw else None
+        except ValueError:
+            csi_fps = None
+
         wasm_cfg: dict[str, Any] = {
             "relayUrl": f"ws://127.0.0.1:{relay_port}/?token={relay_token}",
             "psramBytes": _PSRAM_BYTES.get(psram_str.upper(), 0) if psram_str else 0,
             "csiSensor": _flag_value(extra, "--csi-sensor") or detected.csi_sensor,
+            "csiFps": csi_fps,
             "console": _flag_value(extra, "--console") or detected.console,
             "hasElf": bool(detected.elf_path),
+            "hasEfuse": bool(efuse_path),
+            "skipRom": "--skip-rom" in user_flags,
+            "ephemeral": bool(ephemeral),
+            "i2cDevs": i2c_devs,
             "sdUrl": "/api/sd.img" if sd_img else None,
-            "sdOptions": detected.sd_spec or "",
+            "sdOptions": sd_opts,
             "wifiSsid": _flag_value(extra, "--wifi-ssid") or detected.wifi_ssid,
             "wifiPassword": _flag_value(extra, "--wifi-password")
-            if "--wifi-password" in _extract_flags(extra)
+            if "--wifi-password" in user_flags
             else detected.wifi_password,
+            "wifiAuth": _flag_value(extra, "--wifi-auth"),
+            "wifiSaePwe": _flag_value(extra, "--wifi-sae-pwe"),
         }
         display_cfg = {
             "name": inst_name,
@@ -777,8 +824,11 @@ def start_instance(
             "httpPort": http_port,
             "webreplPort": webrepl_port,
             "displayKind": detected.display_kind,
+            "lcdCs": detected.lcd_cs,
+            "lcdDc": detected.lcd_dc,
             "flashPath": str(flash_bin),
             "elfPath": detected.elf_path,
+            "efusePath": efuse_path,
             "sdPath": str(sd_img) if sd_img else None,
             "wasmWww": str(wasm_www),
             "wasmConfig": wasm_cfg,
@@ -853,6 +903,19 @@ def stop_instance(name: str = "", *, stop_all: bool = False) -> dict[str, Any]:
 
     for inst in targets:
         inst_name = str(inst.get("name") or DEFAULT_INSTANCE)
+        disp_port = int(inst.get("displayPort") or 0)
+        if inst.get("engine") == "wasm" and disp_port:
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{disp_port}/api/flush-flash",
+                    data=b"{}",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=2.0):
+                    pass
+            except Exception:
+                pass
         # Terminate esp-emu first with SIGTERM so --save-state flushes flash/NVS.
         for key in ("pid", "slavePid", "relayPid", "displayPid"):
             pid = int(inst.get(key) or 0)
@@ -883,15 +946,26 @@ def control_instance(command: str, name: str = "") -> dict[str, Any]:
 
 
 def hard_reset_device(device: Optional[str]) -> Optional[dict[str, Any]]:
-    """If ``device`` belongs to a native running emulator, hard-reset it via ``--control-tcp``."""
+    """Hard-reset a running emulator via ``--control-tcp`` or the WASM display server."""
     inst = instance_for_device(device)
     if inst is None:
         return None
     ctrl_port = int(inst.get("controlPort") or 0)
-    if not ctrl_port:
-        return None
-    reply = emu_display.send_control(ctrl_port, "reset")
-    return {"ok": not reply.startswith("err"), "name": inst["name"], "reply": reply}
+    if ctrl_port:
+        reply = emu_display.send_control(ctrl_port, "reset")
+        return {"ok": not reply.startswith("err"), "name": inst["name"], "reply": reply}
+    disp_port = int(inst.get("displayPort") or 0)
+    if disp_port and inst.get("engine") == "wasm":
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{disp_port}/api/reset",
+            data=b"{}",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return {"ok": bool(data.get("ok")), "name": inst["name"], "reply": str(data.get("reply") or "reset")}
+    return None
 
 
 def capture_screenshot(out_path: Path, name: str = "", timeout: float = 10.0) -> dict[str, Any]:
