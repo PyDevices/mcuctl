@@ -1108,6 +1108,16 @@ def _scan_binary_hints(blob: bytes, cfg: DetectedConfig) -> None:
     ):
         cfg.console = "uart0"
 
+    if cfg.console == "auto" and cfg.chip != "esp32":
+        # Both tests name text only the interpreter itself has, since a frozen
+        # library in one can mention the other.
+        if b"Adafruit CircuitPython " in blob:
+            cfg.console = "usb-cdc" if b"usb_cdc" in blob else "usb-jtag"
+        elif b"MicroPython v" in blob and b"REPL UART" not in blob:
+            # machine.UART refuses to take the REPL's UART, with a message naming it,
+            # only in builds that have one.
+            cfg.console = "usb-cdc" if b"Board CDC" in blob else "usb-jtag"
+
 
 def inspect_firmware(
     firmware_path: Path,

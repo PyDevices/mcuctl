@@ -496,8 +496,8 @@ class HardwareDisplayCapture:
 # UART TCP <-> WebSocket bridge (used when running esp-emu-wasm on Windows)
 # ---------------------------------------------------------------------------
 
-class WasmUartBridge:
-    """Loopback TCP UART server bridged to the WASM emulator page over WebSocket."""
+class UartBridge:
+    """Loopback TCP serial port whose other end is the WASM page or a USB console."""
 
     def __init__(self, uart_port: int) -> None:
         self.uart_port = uart_port
@@ -614,6 +614,40 @@ class WasmUartBridge:
                     client.close()
                 except OSError:
                     pass
+
+
+class StdioConsole:
+    """Serves the emulator's stdin and stdout as the instance's serial port.
+
+    ``esp-emu --uart-tcp`` carries UART0 alone. A console on USB Serial/JTAG or USB
+    CDC is only on the emulator's stdin and stdout, which are FIFOs here.
+    """
+
+    def __init__(self, bridge: UartBridge, stdin_fifo: Path, stdout_fifo: Path, log_path: Path) -> None:
+        self._bridge = bridge
+        # Opened for both directions, so neither end sees EOF while the other is closed.
+        self._stdin = os.open(stdin_fifo, os.O_RDWR)
+        self._stdout = os.open(stdout_fifo, os.O_RDWR)
+        self._log_path = log_path
+
+    def start(self) -> None:
+        self._bridge.attach_ws(self._write)
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _write(self, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(self._stdin, view) :]
+
+    def _pump(self) -> None:
+        with open(self._log_path, "ab", buffering=0) as log:
+            while True:
+                try:
+                    data = os.read(self._stdout, 4096)
+                except OSError:
+                    return
+                log.write(data)
+                self._bridge.push_from_wasm(data)
 
 
 # ---------------------------------------------------------------------------
@@ -1593,6 +1627,9 @@ class EmuDisplayServer:
         sd_path: Optional[Path] = None,
         wasm_www: Optional[Path] = None,
         wasm_config: Optional[dict[str, Any]] = None,
+        stdin_fifo: Optional[Path] = None,
+        stdout_fifo: Optional[Path] = None,
+        console_log: Optional[Path] = None,
     ) -> None:
         self.name = name
         self.chip = chip
@@ -1622,7 +1659,14 @@ class EmuDisplayServer:
             if cosim_port
             else None
         )
-        self.uart_bridge = WasmUartBridge(uart_port) if (engine == "wasm" and uart_port) else None
+        self.stdio_console: Optional[StdioConsole] = None
+        stdio = stdin_fifo is not None and stdout_fifo is not None and console_log is not None
+        self.uart_bridge = (
+            UartBridge(uart_port) if uart_port and (engine == "wasm" or stdio) else None
+        )
+        if stdio and self.uart_bridge is not None:
+            assert stdin_fifo and stdout_fifo and console_log
+            self.stdio_console = StdioConsole(self.uart_bridge, stdin_fifo, stdout_fifo, console_log)
 
         self._wasm_ready_event = threading.Event()
         if engine != "wasm":
@@ -1695,6 +1739,8 @@ class EmuDisplayServer:
             self.capture.start()
         if self.uart_bridge is not None:
             self.uart_bridge.start()
+        if self.stdio_console is not None:
+            self.stdio_console.start()
 
         owner = self
 
@@ -2039,6 +2085,9 @@ def run_display_daemon(config_json: Path) -> None:
         sd_path=Path(cfg["sdPath"]) if cfg.get("sdPath") else None,
         wasm_www=Path(cfg["wasmWww"]) if cfg.get("wasmWww") else None,
         wasm_config=cfg.get("wasmConfig"),
+        stdin_fifo=Path(cfg["stdinFifo"]) if cfg.get("stdinFifo") else None,
+        stdout_fifo=Path(cfg["stdoutFifo"]) if cfg.get("stdoutFifo") else None,
+        console_log=Path(cfg["consoleLog"]) if cfg.get("consoleLog") else None,
     )
     srv.start()
     parent_pid = int(cfg.get("watchPid") or 0)

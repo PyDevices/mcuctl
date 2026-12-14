@@ -505,7 +505,38 @@ def _build_slave_argv(
     return argv
 
 
-def _spawn_detached(argv: list[str], log_path: Path, env: Optional[dict[str, str]] = None) -> subprocess.Popen:
+def _uses_usb_console(detected: emu_detect.DetectedConfig, extra_args: list[str]) -> bool:
+    """True when the console is one ``--uart-tcp`` can't carry, so stdin and stdout must."""
+    if _extract_flags(extra_args) & {"--uart-tcp", "--exit-on", "--inject", "--inject-on"}:
+        return False
+    return (_flag_value(extra_args, "--console") or detected.console) in ("usb-jtag", "usb-cdc")
+
+
+def _make_console_fifos(inst_path: Path) -> tuple[Path, Path]:
+    """Create fresh FIFOs for an emulator's stdin and stdout."""
+    if not hasattr(os, "mkfifo"):
+        raise EmuError(
+            "this firmware's console is on USB, which needs FIFOs this system doesn't have; "
+            "use `mcuctl emu run` to open it in this terminal"
+        )
+    fifos = (inst_path / "console.in", inst_path / "console.out")
+    for fifo in fifos:
+        fifo.unlink(missing_ok=True)
+        os.mkfifo(fifo, 0o600)
+    return fifos
+
+
+def _spawn_detached(
+    argv: list[str],
+    log_path: Path,
+    env: Optional[dict[str, str]] = None,
+    fifos: Optional[tuple[Path, Path]] = None,
+) -> subprocess.Popen:
+    """Start ``argv`` in its own session, logging to ``log_path``.
+
+    With ``fifos`` the process reads its stdin from the first and writes its stdout
+    to the second; only stderr goes to the log.
+    """
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "ab") as log_fh:
         kwargs: dict[str, Any] = {
@@ -521,7 +552,16 @@ def _spawn_detached(argv: list[str], log_path: Path, env: Optional[dict[str, str
             )
         else:
             kwargs["start_new_session"] = True
-        return subprocess.Popen(argv, **kwargs)
+        if fifos is None:
+            return subprocess.Popen(argv, **kwargs)
+        # Opened for both directions, so the open doesn't wait for the other end.
+        fds = [os.open(fifo, os.O_RDWR) for fifo in fifos]
+        try:
+            kwargs.update(stdin=fds[0], stdout=fds[1], stderr=log_fh)
+            return subprocess.Popen(argv, **kwargs)
+        finally:
+            for fd in fds:
+                os.close(fd)
 
 
 def _terminate_pid(pid: int, grace: float = 5.0) -> None:
@@ -711,11 +751,13 @@ def start_instance(
                     raise EmuError(f"ESP-Hosted slave exited early:\n{tail}")
                 time.sleep(0.1)
 
+        usb_console = _uses_usb_console(detected, extra)
+        fifos = _make_console_fifos(inst_path) if usb_console else None
         argv = build_native_argv(
             emu_exe,
             detected,
             flash_bin,
-            uart_port=uart_port,
+            uart_port=0 if usb_console else uart_port,
             control_port=control_port,
             cosim_port=cosim_port,
             http_port=http_port,
@@ -727,7 +769,7 @@ def start_instance(
         )
         redacted_argv = _redact_argv(argv)
         console_log = inst_path / "console.log"
-        proc = _spawn_detached(argv, console_log)
+        proc = _spawn_detached(argv, console_log, fifos=fifos)
         emu_pid = proc.pid
 
         probe_port = control_port or uart_port
@@ -752,6 +794,9 @@ def start_instance(
             "flashPath": str(flash_bin),
             "elfPath": detected.elf_path,
             "sdPath": str(sd_img) if sd_img else None,
+            "stdinFifo": str(fifos[0]) if fifos else None,
+            "stdoutFifo": str(fifos[1]) if fifos else None,
+            "consoleLog": str(console_log) if fifos else None,
             "watchPid": emu_pid,
         }
     else:

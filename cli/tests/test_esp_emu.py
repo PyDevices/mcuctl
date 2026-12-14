@@ -10,7 +10,9 @@ import hashlib
 import io
 import json
 import os
+import socket
 import struct
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -739,6 +741,63 @@ class EspEmuCoreTests(unittest.TestCase):
         self.assertEqual(cfg_mpy.i2c_buses, {1: (8, 7)})
         self.assertIn("1:0x45", cfg_mpy.i2c_devs)
         self.assertIn("1:0x38", cfg_mpy.i2c_devs)
+
+    def test_usb_only_console_detected_from_the_interpreter(self) -> None:
+        def console(chip: str, blob: bytes) -> str:
+            cfg = emu_detect.DetectedConfig(
+                firmware_path="fw.bin", chip=chip, bootloader_offset=0, needs_padding=False, flash_size_bytes=8 << 20
+            )
+            emu_detect._scan_binary_hints(blob, cfg)
+            return cfg.console
+
+        mp = b"MicroPython v1.30.0\x00"
+        cp = b"Adafruit CircuitPython 11.0.0\x00"
+        self.assertEqual(console("esp32c5", mp), "usb-jtag")
+        self.assertEqual(console("esp32c5", mp + b"UART(%d) is the REPL UART\x00"), "auto")
+        self.assertEqual(console("esp32s3", mp + b"Board CDC\x00"), "usb-cdc")
+        self.assertEqual(console("esp32s3", cp + b"usb_cdc\x00"), "usb-cdc")
+        self.assertEqual(console("esp32p4", cp), "usb-jtag")
+        # The original ESP32 has no USB, and naming CircuitPython doesn't make it one.
+        self.assertEqual(console("esp32", cp), "auto")
+        self.assertEqual(console("esp32c3", mp + b"REPL UART\x00CircuitPython\x00"), "auto")
+
+    def test_usb_console_taken_off_uart_tcp(self) -> None:
+        cfg = emu_detect.DetectedConfig(
+            firmware_path="fw.bin", chip="esp32c5", bootloader_offset=0x2000, needs_padding=False, flash_size_bytes=8 << 20
+        )
+        self.assertFalse(esp_emu._uses_usb_console(cfg, []))
+        self.assertTrue(esp_emu._uses_usb_console(cfg, ["--console", "usb-jtag"]))
+        cfg.console = "usb-cdc"
+        self.assertTrue(esp_emu._uses_usb_console(cfg, []))
+        self.assertFalse(esp_emu._uses_usb_console(cfg, ["--console=uart0"]))
+        self.assertFalse(esp_emu._uses_usb_console(cfg, ["--uart-tcp", "5555"]))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
+    def test_usb_console_is_served_on_the_uart_port(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fifos = esp_emu._make_console_fifos(Path(td))
+            log = Path(td) / "console.log"
+            echo = "import os\nos.write(1, b'boot\\n')\nwhile True: os.write(1, os.read(0, 99).upper())"
+            proc = esp_emu._spawn_detached([sys.executable, "-c", echo], log, fifos=fifos)
+            port = esp_emu._alloc_port()
+            srv = emu_display.EmuDisplayServer(
+                name="usb", chip="esp32c5", engine="native", display_port=0, uart_port=port,
+                stdin_fifo=fifos[0], stdout_fifo=fifos[1], console_log=log,
+            )
+            srv.start()
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+                    s.sendall(b"hello")
+                    got = b""
+                    while b"HELLO" not in got:
+                        chunk = s.recv(99)
+                        self.assertTrue(chunk, got)
+                        got += chunk
+                self.assertEqual(log.read_bytes(), b"boot\nHELLO")
+            finally:
+                proc.kill()
+                proc.wait()
+                srv.stop()
 
     def test_dual_usb_phy_console_autodetection(self) -> None:
         p4_dual = emu_detect.DetectedConfig(
