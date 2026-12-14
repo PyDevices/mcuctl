@@ -53,6 +53,13 @@ _FLASH_SIZE_CODE_BYTES = {
 }
 
 
+#: First word of the descriptor that follows an app's first segment header.
+_APP_DESC_MAGIC = b"\x32\x54\xcd\xab"
+
+#: End of the first entry in the partition table at flash 0x8000.
+_PARTITION_TABLE_END = 0x8020
+
+
 @dataclass
 class DetectedConfig:
     """Autodetected simulator parameters for a firmware image."""
@@ -944,6 +951,73 @@ def _parse_header_at(head: bytes, offset: int) -> tuple[str, int]:
     return chip, flash_bytes
 
 
+def _read_at(fw: Path, offset: int, size: int) -> bytes:
+    with open(fw, "rb") as f:
+        f.seek(offset)
+        return f.read(size)
+
+
+def _app_image_end(fw: Path, start: int, file_size: int) -> int:
+    """File offset where the app image at ``start`` ends, or -1 if there is none.
+
+    The result is past ``file_size`` when the file stops partway through the app.
+    """
+    head = _read_at(fw, start, 24)
+    if head[:1] != b"\xe9":
+        return -1
+    if len(head) < 24:
+        return start + 24
+    pos = start + 24
+    for _ in range(head[1]):
+        seg = _read_at(fw, pos, 8)
+        if len(seg) < 8:
+            return max(pos + 8, file_size + 1)
+        pos += 8 + int.from_bytes(seg[4:8], "little")
+    # One checksum byte ends a 16-byte block; an appended SHA-256 may follow.
+    end = start + ((pos - start) // 16 + 1) * 16
+    return end + (32 if head[23] == 1 else 0)
+
+
+def _check_bootable(
+    fw: Path, file_size: int, image_origin: int, partitions: list[dict[str, Any]]
+) -> None:
+    """Reject an image that names a chip but can't boot.
+
+    Raises:
+        ValueError: If the file is an app on its own, stops short of its partition
+            table or its app, or holds no app in any app partition.
+    """
+    if _read_at(fw, 0x20, 4) == _APP_DESC_MAGIC:
+        raise ValueError(
+            f"{fw.name} is an app image on its own, with no bootloader or partition table; "
+            "use the full firmware image for the board"
+        )
+    if file_size + image_origin < _PARTITION_TABLE_END:
+        raise ValueError(
+            f"{fw.name} is cut short: it ends at {file_size + image_origin:#x} in flash, "
+            "before the end of the partition table"
+        )
+    apps = [
+        int(row.get("offset", 0))
+        for row in partitions
+        if str(row.get("type", "")).lower() in ("app", "0")
+    ]
+    found = False
+    for offset in apps:
+        start = offset - image_origin
+        end = _app_image_end(fw, start, file_size) if 0 <= start < file_size else -1
+        if end > file_size:
+            raise ValueError(
+                f"{fw.name} is cut short: its app at {offset:#x} needs {end - file_size} more bytes"
+            )
+        found = found or end >= 0
+    if apps and not found:
+        raise ValueError(
+            f"{fw.name} has no app at {', '.join(hex(a) for a in apps)}, where its partition "
+            "table expects one; the file may be cut short"
+        )
+
+
 def _find_sibling_elf(fw: Path) -> Optional[Path]:
     parent = fw.parent
     for cand in (
@@ -1036,8 +1110,8 @@ def inspect_firmware(
     the bootloader) and raw flashable images whose bootloader starts at byte 0.
 
     Raises:
-        ValueError: If the file cannot be read, is not an ESP32 image, or targets
-            an unsupported chip.
+        ValueError: If the file cannot be read, is not an ESP32 image, is cut
+            short, or targets an unsupported chip.
     """
     fw = Path(firmware_path).expanduser().resolve()
     if not fw.is_file():
@@ -1094,6 +1168,7 @@ def inspect_firmware(
     image_origin = bootloader_offset if needs_padding else 0
     pt_blob = firmware.partition_table_from_image(fw, image_origin)
     partitions = firmware.parse_partition_table(pt_blob) if pt_blob else []
+    _check_bootable(fw, file_size, image_origin, partitions)
 
     max_extent = file_size + (bootloader_offset if needs_padding else 0)
     max_part_end = 0

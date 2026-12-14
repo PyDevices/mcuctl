@@ -34,6 +34,28 @@ def _fake_esp_header(chip_id: int, flash_size_code: int = 4) -> bytes:
     return bytes(hdr)
 
 
+def _fake_app(chip_id: int, payload: bytes = b"", elf: bytes = b"") -> bytes:
+    """Build a one-segment app image whose descriptor records the SHA-256 of ``elf``."""
+    hdr = bytearray(_fake_esp_header(chip_id))
+    hdr[1] = 1
+    desc = bytearray(256)
+    desc[0:4] = b"\x32\x54\xcd\xab"
+    desc[144:176] = hashlib.sha256(elf).digest() if elf else bytes(32)
+    body = bytes(desc) + payload
+    image = bytes(hdr) + struct.pack("<II", 0x3C000020, len(body)) + body
+    return image + bytes(16 - len(image) % 16)
+
+
+def _fake_firmware(chip_id: int, payload: bytes = b"", elf: bytes = b"") -> bytes:
+    """Build a raw flash image: bootloader header, partition table and a factory app at 0x10000."""
+    off = int(firmware.esp32_flash_offset_for_family(firmware._MCU_BY_IMAGE_CHIP_ID[chip_id]), 16)
+    buf = bytearray(b"\xff" * (0x10000 - off))
+    buf[0:24] = _fake_esp_header(chip_id)
+    pt_at = 0x8000 - off
+    buf[pt_at : pt_at + 32] = _fake_partition_entry(0, 0, 0x10000, 0x200000, "factory")
+    return bytes(buf) + _fake_app(chip_id, payload, elf)
+
+
 def _fake_partition_entry(ptype: int, subtype: int, offset: int, size: int, name: str) -> bytes:
     b = bytearray(32)
     b[0:2] = b"\xaa\x50"
@@ -238,6 +260,7 @@ class EmuDetectTests(unittest.TestCase):
                 buf[0:24] = _fake_esp_header(chip_ids[chip], flash_size_code=3)  # 8MB
                 pt_at = 0x8000 - off
                 buf[pt_at : pt_at + 32] = _fake_partition_entry(0, 0, 0x10000, 0x200000, "factory")
+                buf = buf[: 0x10000 - off] + _fake_app(chip_ids[chip])
                 raw_bin.write_bytes(buf)
 
                 det = emu_detect.inspect_firmware(raw_bin)
@@ -274,6 +297,27 @@ class EmuDetectTests(unittest.TestCase):
             cosim.write_text(json.dumps({"parts": {"btn": {"module": "pushbutton.wasm"}}}), "utf-8")
             det2 = emu_detect.inspect_firmware(fw)
             self.assertEqual(det2.cosim_board_path, str(cosim.resolve()))
+
+    def test_images_that_cannot_boot_are_refused(self):
+        chip_ids = {v: k for k, v in firmware._MCU_BY_IMAGE_CHIP_ID.items()}
+        for chip in ("esp32s3", "esp32", "esp32p4"):
+            good = _fake_firmware(chip_ids[chip], b"x" * 40000)
+            app_at = 0x10000 - int(firmware.esp32_flash_offset_for_family(chip), 16)
+            cases = {
+                "before the partition table": (good[:0x3000], "before the end of the partition table"),
+                "before the app": (good[:app_at], "no app at 0x10000"),
+                "inside the app": (good[:-30000], r"app at 0x10000 needs \d+ more bytes"),
+                "an app on its own": (good[app_at:], "app image on its own"),
+            }
+            with tempfile.TemporaryDirectory() as td:
+                fw = Path(td) / "fw.bin"
+                fw.write_bytes(good)
+                self.assertEqual(emu_detect.inspect_firmware(fw).chip, chip)
+                for label, (blob, message) in cases.items():
+                    with self.subTest(chip=chip, cut=label):
+                        fw.write_bytes(blob)
+                        with self.assertRaisesRegex(ValueError, message):
+                            emu_detect.inspect_firmware(fw)
 
     def test_generic_ast_scanner_extracts_display_camera_i2c_sd_and_wifi_without_leaking_pw(self):
         cfg = emu_detect.DetectedConfig(
@@ -482,7 +526,8 @@ class EspEmuCoreTests(unittest.TestCase):
             buf = bytearray(b"\xff" * 0x30000)
             buf[0x2000 : 0x2000 + len(hdr)] = hdr
             buf[0x8000 : 0x8000 + len(pt)] = pt
-            buf[0x10000 : 0x10000 + 20] = b"esp_hosted_sdio_drv\x00"
+            app = _fake_app(0x0012, b"esp_hosted_sdio_drv\x00")
+            buf[0x10000 : 0x10000 + len(app)] = app
             p4_fw.write_bytes(bytes(buf))
             det = emu_detect.inspect_firmware(p4_fw)
             self.assertTrue(det.uses_esp_hosted)
@@ -493,6 +538,8 @@ class EspEmuCoreTests(unittest.TestCase):
             buf2 = bytearray(b"\xff" * 0x30000)
             buf2[0x2000 : 0x2000 + len(hdr2)] = hdr2
             buf2[0x8000 : 0x8000 + len(pt)] = pt
+            app2 = _fake_app(0x0020)
+            buf2[0x10000 : 0x10000 + len(app2)] = app2
             s31_fw.write_bytes(bytes(buf2))
             det2 = emu_detect.inspect_firmware(s31_fw)
             self.assertFalse(det2.uses_esp_hosted)
