@@ -38,9 +38,13 @@ the computer is busy, give it longer with `--timeout`.
 ## What it can tell you
 
 Use it to find out whether an image boots, whether its modules import, whether
-a program runs to the end, and whether a screen is drawn as you meant. Memory
-sizes, frozen modules, file storage, hashing and encryption give the same
-answers as the board.
+a program runs to the end, and whether a screen is drawn as you meant. Frozen
+modules, file storage, hashing and encryption give the same answers as the
+board. So do memory sizes, once the external RAM matches.
+
+An image that uses external RAM doesn't say how much its board has, so `start`
+assumes 32 MB on a P4, 16 MB on an S31 and 8 MB on any other chip. If your board
+differs, say so: `mcuctl emu start firmware.bin --psram-size 2M`.
 
 Use a board for the rest:
 

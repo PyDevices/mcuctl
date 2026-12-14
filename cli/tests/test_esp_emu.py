@@ -357,11 +357,11 @@ class EmuDetectTests(unittest.TestCase):
         chip_ids = {v: k for k, v in firmware._MCU_BY_IMAGE_CHIP_ID.items()}
         with tempfile.TemporaryDirectory() as td:
             fw = Path(td) / "fw.bin"
-            for chip in ("esp32s3", "esp32c5"):
+            for chip, want in (("esp32s3", "8M"), ("esp32c5", "8M"), ("esp32s31", "16M"), ("esp32p4", "32M")):
                 for size in (1000, 4 * 1024 * 1024):
                     with self.subTest(chip=chip, size=size):
                         fw.write_bytes(_fake_firmware(chip_ids[chip], b"esp_psram" + bytes(size)))
-                        self.assertEqual(emu_detect.inspect_firmware(fw).psram_size, "8M")
+                        self.assertEqual(emu_detect.inspect_firmware(fw).psram_size, want)
 
     def test_generic_ast_scanner_extracts_display_camera_i2c_sd_and_wifi_without_leaking_pw(self):
         cfg = emu_detect.DetectedConfig(

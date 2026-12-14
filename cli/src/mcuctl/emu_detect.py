@@ -1120,14 +1120,10 @@ def _scan_binary_hints(blob: bytes, cfg: DetectedConfig) -> None:
 
     if cfg.chip in PSRAM_CHIPS and cfg.psram_size is None:
         has_psram = b"esp_psram" in blob or b"spiram" in blob or b"SPIRAM" in blob
-        has_xip = b"xip_psram" in blob or b"XIP_FROM_PSRAM" in blob or b"mmu_psram" in blob
         if has_psram:
-            if cfg.chip in ("esp32p4", "esp32s31"):
-                cfg.psram_size = "32M" if (has_xip or len(blob) > 3 * 1024 * 1024) else "16M"
-            elif cfg.chip in ("esp32", "esp32s3", "esp32c5"):
-                # An image doesn't record its board's size. 8 MB is the common fit;
-                # --psram-size names another.
-                cfg.psram_size = "8M"
+            # An image doesn't record its board's size. This is the common fit for
+            # each chip; --psram-size names another.
+            cfg.psram_size = {"esp32p4": "32M", "esp32s31": "16M"}.get(cfg.chip, "8M")
 
     if not cfg.display_kind and (
         b"esp_lcd_new_panel_dpi" in blob or b"mipidsi" in blob
