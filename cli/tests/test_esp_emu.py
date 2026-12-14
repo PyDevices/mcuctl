@@ -1063,9 +1063,9 @@ class FramebufferCaptureTest(unittest.TestCase):
             self.assertTrue(out.read_bytes().startswith(b"\x89PNG"))
 
     def test_says_why_there_is_no_picture(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(esp_emu.EmuError, "no module named 'board_config'"):
-                self.capture(Path(tmp) / "x.png", error="no module named 'board_config'")
+        missing = "no module named 'board_config'"
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(esp_emu.EmuError, missing):
+            self.capture(Path(tmp) / "x.png", error=missing)
 
 
 if __name__ == "__main__":
