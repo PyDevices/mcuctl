@@ -13,6 +13,7 @@ artifacts on disk — with no hard-coded board names or per-board tables.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import struct
 from dataclasses import dataclass, field
@@ -1018,18 +1019,28 @@ def _check_bootable(
         )
 
 
-def _find_sibling_elf(fw: Path) -> Optional[Path]:
+def _app_elf_sha256(fw: Path, app_start: int) -> Optional[bytes]:
+    """SHA-256 of the ELF the app at ``app_start`` was made from, or None if not recorded."""
+    desc = _read_at(fw, app_start + 0x20, 176)
+    if len(desc) < 176 or desc[:4] != _APP_DESC_MAGIC or not any(desc[144:]):
+        return None
+    return desc[144:]
+
+
+def _find_sibling_elf(fw: Path, wanted_sha256: Optional[bytes]) -> Optional[Path]:
+    """The ELF beside ``fw`` that it was built from, or None.
+
+    When the app records its ELF's digest only that ELF is returned. Without
+    one, a file with the firmware's own name or a build's usual name is taken.
+    """
     parent = fw.parent
-    for cand in (
-        fw.with_suffix(".elf"),
-        parent / "micropython.elf",
-        parent / "firmware.elf",
-    ):
-        if cand.is_file():
+    named = [fw.with_suffix(".elf"), parent / "micropython.elf", parent / "firmware.elf"]
+    if wanted_sha256 is None:
+        return next((p for p in named if p.is_file()), None)
+    others = sorted(p for p in parent.glob("*.elf") if p not in named)
+    for cand in [*named, *(others if len(others) == 1 else [])]:
+        if cand.is_file() and hashlib.sha256(cand.read_bytes()).digest() == wanted_sha256:
             return cand
-    elfs = sorted(p for p in parent.glob("*.elf") if p.is_file())
-    if len(elfs) == 1:
-        return elfs[0]
     return None
 
 
@@ -1201,7 +1212,13 @@ def inspect_firmware(
             vfs_offset = aligned
             vfs_size = flash_size_bytes - aligned
 
-    elf = elf_override.expanduser().resolve() if elf_override else _find_sibling_elf(fw)
+    if elf_override:
+        elf: Optional[Path] = elf_override.expanduser().resolve()
+    else:
+        in_file = app_offset >= image_origin and app_offset > 0
+        elf = _find_sibling_elf(
+            fw, _app_elf_sha256(fw, app_offset - image_origin) if in_file else None
+        )
     cosim_board = _find_sibling_cosim_board(fw)
     efuse = _find_sibling_efuse(fw)
 

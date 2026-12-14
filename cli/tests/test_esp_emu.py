@@ -319,6 +319,22 @@ class EmuDetectTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, message):
                             emu_detect.inspect_firmware(fw)
 
+    def test_sibling_elf_must_be_the_one_the_app_was_built_from(self):
+        chip_ids = {v: k for k, v in firmware._MCU_BY_IMAGE_CHIP_ID.items()}
+        ours, other = b"\x7fELF ours", b"\x7fELF other esp_psram"
+        with tempfile.TemporaryDirectory() as td:
+            fw = Path(td) / "board.bin"
+            fw.write_bytes(_fake_firmware(chip_ids["esp32s3"], elf=ours))
+            stray = Path(td) / "another-board.elf"
+            stray.write_bytes(other)
+            (Path(td) / "firmware.elf").write_bytes(other)
+            det = emu_detect.inspect_firmware(fw)
+            self.assertIsNone(det.elf_path)
+            self.assertIsNone(det.psram_size)
+
+            stray.write_bytes(ours)
+            self.assertEqual(emu_detect.inspect_firmware(fw).elf_path, str(stray.resolve()))
+
     def test_generic_ast_scanner_extracts_display_camera_i2c_sd_and_wifi_without_leaking_pw(self):
         cfg = emu_detect.DetectedConfig(
             firmware_path="/tmp/fw.bin",
