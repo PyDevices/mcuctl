@@ -1065,6 +1065,16 @@ a.mp-btn {
 .mp-emu-dock[hidden] {
   display: none;
 }
+/* Make room for the dock: the other columns keep fixed shares until it opens. */
+@media (min-width: 881px) {
+  .mp-workspace:has(> .mp-emu-dock:not([hidden])) > .mp-main-pane {
+    flex-shrink: 1 !important;
+    min-width: 370px;
+  }
+  .mp-workspace:has(> .mp-emu-dock:not([hidden])) > .mp-editor-pane {
+    min-width: 180px;
+  }
+}
 .mp-emu-dock-bar {
   display: flex;
   align-items: center;
