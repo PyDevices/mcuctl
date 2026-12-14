@@ -52,7 +52,7 @@ def _fake_firmware(chip_id: int, payload: bytes = b"", elf: bytes = b"") -> byte
     buf = bytearray(b"\xff" * (0x10000 - off))
     buf[0:24] = _fake_esp_header(chip_id)
     pt_at = 0x8000 - off
-    buf[pt_at : pt_at + 32] = _fake_partition_entry(0, 0, 0x10000, 0x200000, "factory")
+    buf[pt_at : pt_at + 32] = _fake_partition_entry(0, 0, 0x10000, 0x600000, "factory")
     return bytes(buf) + _fake_app(chip_id, payload, elf)
 
 
@@ -334,6 +334,16 @@ class EmuDetectTests(unittest.TestCase):
 
             stray.write_bytes(ours)
             self.assertEqual(emu_detect.inspect_firmware(fw).elf_path, str(stray.resolve()))
+
+    def test_psram_default_does_not_grow_with_the_image(self):
+        chip_ids = {v: k for k, v in firmware._MCU_BY_IMAGE_CHIP_ID.items()}
+        with tempfile.TemporaryDirectory() as td:
+            fw = Path(td) / "fw.bin"
+            for chip in ("esp32s3", "esp32c5"):
+                for size in (1000, 4 * 1024 * 1024):
+                    with self.subTest(chip=chip, size=size):
+                        fw.write_bytes(_fake_firmware(chip_ids[chip], b"esp_psram" + bytes(size)))
+                        self.assertEqual(emu_detect.inspect_firmware(fw).psram_size, "8M")
 
     def test_generic_ast_scanner_extracts_display_camera_i2c_sd_and_wifi_without_leaking_pw(self):
         cfg = emu_detect.DetectedConfig(
