@@ -265,6 +265,10 @@ class EmuFat32Tests(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<I", raw, 512)[0], 0x41615252)
             self.assertEqual(struct.unpack_from("<I", raw, 512 + 484)[0], 0x61417272)
             self.assertEqual(struct.unpack_from("<I", raw, 512 + 508)[0], 0xAA550000)
+            # The root folder starts with the label the boot sector names
+            fat_bytes = struct.unpack_from("<I", raw, 36)[0] * 512
+            root = 32 * 512 + 2 * fat_bytes
+            self.assertEqual(raw[root : root + 12], raw[71:82] + b"\x08")
             # LFN UTF-16LE fragment present
             self.assertIn("yolo11n_co".encode("utf-16le")[:10], raw)
 
@@ -1323,6 +1327,22 @@ class DisplayServerAccessTests(unittest.TestCase):
             self.assertEqual(esp_emu.read_flash("emu://w", 0x0FFF, 6), b"\xffAPP!\xff")
             with self.assertRaisesRegex(esp_emu.EmuError, "don't fit"):
                 esp_emu.write_flash("emu://w", 0x8FFE, image)
+
+    def test_a_body_length_that_is_no_size_gets_an_answer(self) -> None:
+        for length in ("-1", "many"):
+            resp, _ = self._ask("POST", "/api/reset", Origin="https://evil.example", Content_Length=length)
+            self.assertEqual(resp.status, 403)
+
+    def test_a_display_server_that_answers_nonsense_is_still_stopped(self) -> None:
+        inst = {"name": "w", "engine": "wasm", "displayPort": 1}
+        with (
+            mock.patch.object(esp_emu, "get_instance", return_value=inst),
+            mock.patch.object(esp_emu, "_terminate_instance") as terminate,
+            mock.patch.object(esp_emu.urllib.request, "urlopen", side_effect=http.client.BadStatusLine("?")),
+        ):
+            res = esp_emu.stop_instance("w")
+        terminate.assert_called_once_with(inst)
+        self.assertIn("may be lost", res["note"])
 
     def test_a_page_that_never_saves_is_an_error(self) -> None:
         image = self.flash.with_name("app.bin")

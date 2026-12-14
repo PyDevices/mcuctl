@@ -140,12 +140,12 @@ export function emuLauncherDialog(rpc: Rpc): Promise<EmuInstance | null> {
       )
     );
 
-    const fileInput = h("input", { type: "file", accept: ".bin,.hex" });
+    const fileInput = h("input", { type: "file", accept: ".bin" });
     const fileBox = h(
       "fieldset",
       { class: "mp-fieldset" },
       h("legend", {}, "Firmware file on this computer"),
-      h("label", { class: "mp-field" }, "Image (.bin or .hex)", fileInput),
+      h("label", { class: "mp-field" }, "Image (.bin)", fileInput),
       h("p", { class: "mp-dialog-hint" }, "Chip, flash offset, PSRAM, ELF and peripherals are autodetected. The original file is never modified.")
     );
     fileBox.hidden = true;

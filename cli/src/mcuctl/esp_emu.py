@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import http.client
 import json
 import os
 import random
@@ -1188,7 +1189,7 @@ def stop_instance(name: str = "", *, stop_all: bool = False) -> dict[str, Any]:
                 )
                 with urllib.request.urlopen(req, timeout=6.0):
                     pass
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 unsaved.append(inst_name)
         _terminate_instance(inst)
         inst["running"] = False

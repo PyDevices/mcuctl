@@ -1957,6 +1957,11 @@ class EmuDisplayServer:
             def _send_json(self, code: int, obj: Any) -> None:
                 self._send_bytes(code, json.dumps(obj).encode("utf-8"), "application/json")
 
+            def _body_length(self) -> int:
+                """The size of the request's body; 0 when its header isn't a size."""
+                length = self.headers.get("Content-Length") or ""
+                return int(length) if length.isdecimal() else 0
+
             def _own_origin(self) -> bool:
                 """True for this server's own page, and for callers that aren't a page."""
                 host = self.headers.get("Host", "")
@@ -1989,7 +1994,7 @@ class EmuDisplayServer:
                     return False
                 self.close_connection = True
                 # Closing with a body unread resets the connection, and the answer is lost.
-                self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 65536))
+                self.rfile.read(min(self._body_length(), 65536))
                 self.send_error(403, "not from this page")
                 return True
 
@@ -2092,7 +2097,7 @@ class EmuDisplayServer:
                     return
                 parsed = urllib.parse.urlsplit(self.path)
                 path = parsed.path
-                length = int(self.headers.get("Content-Length") or 0)
+                length = self._body_length()
                 raw = self.rfile.read(length) if length > 0 else b""
                 if path == "/api/wasm-ready":
                     owner._wasm_ready_event.set()

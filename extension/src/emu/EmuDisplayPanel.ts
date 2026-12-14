@@ -22,6 +22,7 @@ export interface EmuInstanceInfo {
  */
 export class EmuDisplayPanel {
   private readonly panels = new Map<string, vscode.WebviewPanel>();
+  private readonly urls = new WeakMap<vscode.WebviewPanel, string>();
 
   constructor(private readonly extensionUri: vscode.Uri) {}
 
@@ -31,7 +32,9 @@ export class EmuDisplayPanel {
       return;
     }
     const existing = this.panels.get(inst.name);
-    if (existing) {
+    if (existing && this.urls.get(existing) !== inst.displayUrl) {
+      this.close(inst.name); // the emulator was restarted on another port
+    } else if (existing) {
       existing.reveal(vscode.ViewColumn.Beside, true);
       return;
     }
@@ -56,9 +59,12 @@ export class EmuDisplayPanel {
       }
     });
     panel.onDidDispose(() => {
-      this.panels.delete(inst.name);
+      if (this.panels.get(inst.name) === panel) {
+        this.panels.delete(inst.name);
+      }
     });
     this.panels.set(inst.name, panel);
+    this.urls.set(panel, inst.displayUrl);
   }
 
   close(name: string): void {

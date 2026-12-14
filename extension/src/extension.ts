@@ -333,7 +333,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       stopAll = pick.all;
     }
     const dev = bridge.connectedDevice || "";
-    if (bridge.connected && (isEmuDevice(dev) || /^socket:\/\//i.test(dev))) {
+    const stopping = stopAll ? running : running.filter((i) => i.name === targetName);
+    // A bare emu:// is the default instance, or the only one.
+    const ofThis = (i: EmuInstanceInfo): boolean =>
+      [`emu://${i.name}`, i.socketUrl].includes(dev) ||
+      (dev === "emu://" && (i.name === "default" || running.length === 1));
+    if (bridge.connected && stopping.some(ofThis)) {
       await bridge.disconnect().catch(() => undefined);
       updateStatus();
     }
@@ -368,7 +373,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const picked = await vscode.window.showOpenDialog({
         canSelectMany: false,
         openLabel: "Boot in ESP32 Emulator",
-        filters: { "ESP32 Firmware": ["bin", "hex"] },
+        filters: { "ESP32 Firmware": ["bin"] },
       });
       if (!picked?.length) {
         return;
