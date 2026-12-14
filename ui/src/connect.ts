@@ -33,6 +33,18 @@ export function rememberDevice(device: string): void {
   }
 }
 
+export async function connectPickedDevice(
+  device: string,
+  connect: (device: string) => Promise<void>,
+  showEmulator: (device: string) => Promise<void>
+): Promise<void> {
+  // A WASM emulator runs in its display page, so open it before asking for a REPL.
+  if (device.startsWith("emu://")) {
+    await showEmulator(device);
+  }
+  await connect(device);
+}
+
 type Choice =
   | { device: string }
   | { typeAddress: true }

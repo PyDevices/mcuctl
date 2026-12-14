@@ -6,7 +6,7 @@ import { Repl } from "./repl";
 import { Editor } from "./editor";
 import { initSplitters } from "./splitters";
 import { BROWSER_COMMANDS, PanelState, installVsCodeShim, panelStatus } from "./host";
-import { pickDevice, rememberDevice } from "./connect";
+import { connectPickedDevice, pickDevice, rememberDevice } from "./connect";
 import { confirmDialog, pickOne, promptText, saveAsDialog, toast } from "./dialogs";
 import { firmwareDialog } from "./firmware";
 import { EmuDisplayHost, EmuInstance, emuLauncherDialog } from "./emu";
@@ -332,11 +332,8 @@ async function connectFlow(): Promise<void> {
   }
   panelStatus(`Connecting to ${device}…`, "active");
   try {
-    await connectTo(device);
+    await connectPickedDevice(device, connectTo, showEmuDisplayFlow);
     rememberDevice(device);
-    if (device.startsWith("emu://")) {
-      void showEmuDisplayFlow(device);
-    }
   } catch (e: any) {
     if (e.message !== "cancelled") {
       toast(`mcuctl connect failed: ${e.message}`, "error");
