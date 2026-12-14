@@ -324,7 +324,7 @@ def resolve_latest_version(repo: Optional[str] = None, dl_base: Optional[str] = 
 
 
 def resolve_latest_relay_version(repo: Optional[str] = None) -> str:
-    """Resolve the newest ``relay-vX.Y.Z`` release tag, falling back to ``DEFAULT_RELAY_VERSION``."""
+    """Resolve the newest ``relay-vX.Y.Z`` release tag."""
     env = os.environ.get("ESP_EMU_RELAY_VERSION", "").strip()
     if env:
         return env.lstrip("v")
@@ -333,13 +333,16 @@ def resolve_latest_relay_version(repo: Optional[str] = None) -> str:
     try:
         with _http_open(url, timeout=15.0) as resp:
             releases = json.loads(resp.read().decode("utf-8"))
-        for rel in releases:
-            tag = str(rel.get("tag_name") or "")
-            if tag.startswith("relay-v") and not rel.get("draft"):
-                return tag[len("relay-v") :]
-    except Exception:
-        pass
-    return DEFAULT_RELAY_VERSION
+        tags = [str(rel.get("tag_name") or "") for rel in releases if not rel.get("draft")]
+    except (OSError, ValueError, AttributeError) as e:
+        raise InstallError(
+            f"couldn't look up the latest esp-emu-relay at {url}: {e}. "
+            f"Try again, or name one: mcuctl emu install --relay-version {DEFAULT_RELAY_VERSION}"
+        ) from e
+    for tag in tags:
+        if tag.startswith("relay-v"):
+            return tag[len("relay-v") :]
+    raise InstallError(f"no esp-emu-relay release listed at {url}")
 
 
 def _parse_sha256sums(text: str) -> dict[str, str]:

@@ -8,8 +8,8 @@ Manages named ``esp-emu`` (native) and ``esp-emu-wasm`` + ``esp-emu-relay``
 (browser/Windows) emulator instances under ``~/.mcuctl/emu/instances/<name>/``.
 Source firmware ``.bin`` images are never mutated: each instance boots a padded
 working copy with persistent ``--save-state`` flash/NVS unless ``--fresh`` is
-passed. Every ``esp-emu`` CLI option is exposed via transparent pass-through,
-with explicit user flags always overriding autodetected defaults.
+passed. The native engine takes every ``esp-emu`` flag, and one you pass overrides
+what was autodetected; the WebAssembly engine takes the ones in ``_WASM_FLAGS``.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -36,6 +37,9 @@ PREFIX = "emu://"
 DEFAULT_INSTANCE = "default"
 
 _SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+# How long each helper gets to open its port. A busy computer needs most of it.
+_START_TIMEOUT = 20.0
+_PROCESS_KEYS = ("pid", "slavePid", "relayPid", "displayPid")
 _REDACT_FLAGS = frozenset({"--wifi-password", "--wifi-fw-ap-password", "--token"})
 _PSRAM_BYTES = {
     "0": 0,
@@ -46,6 +50,27 @@ _PSRAM_BYTES = {
     "32M": 32 * 1024 * 1024,
     "64M": 64 * 1024 * 1024,
 }
+
+
+# The esp-emu flags the display page knows how to apply.
+_WASM_FLAGS = frozenset(
+    {
+        "--chip",
+        "--console",
+        "--csi-fps",
+        "--csi-sensor",
+        "--efuse",
+        "--elf",
+        "--i2c-dev",
+        "--psram-size",
+        "--sd",
+        "--skip-rom",
+        "--wifi-auth",
+        "--wifi-password",
+        "--wifi-sae-pwe",
+        "--wifi-ssid",
+    }
+)
 
 
 class EmuError(RuntimeError):
@@ -76,10 +101,6 @@ def instances_root() -> Path:
 
 def instance_dir(name: str) -> Path:
     return instances_root() / sanitize_name(name)
-
-
-def _pid_alive(pid: int) -> bool:
-    return emu_display._pid_alive(pid)
 
 
 def _alloc_ports(count: int) -> list[int]:
@@ -201,11 +222,26 @@ def _write_state(path: Path, data: dict[str, Any]) -> None:
         raise
 
 
+def _is_ours(st: dict[str, Any], key: str) -> bool:
+    """True while the process recorded under ``key`` is still the one mcuctl started.
+
+    A saved state outlives a crash or a reboot, and by then its PIDs can belong to
+    other programs, so each one is kept with the time its process started.
+    """
+    started = str((st.get("processStarts") or {}).get(key) or "")
+    return bool(started) and emu_display.process_start(int(st.get(key) or 0)) == started
+
+
 def _is_instance_running(st: dict[str, Any]) -> bool:
-    engine = st.get("engine")
-    if engine == "wasm":
-        return _pid_alive(int(st.get("displayPid") or 0))
-    return _pid_alive(int(st.get("pid") or 0))
+    return _is_ours(st, "displayPid" if st.get("engine") == "wasm" else "pid")
+
+
+def _terminate_instance(st: dict[str, Any]) -> None:
+    """Stop every process of an instance that is still one mcuctl started."""
+    # esp-emu goes first, with SIGTERM, so --save-state writes flash and NVS.
+    for key in _PROCESS_KEYS:
+        if _is_ours(st, key):
+            _terminate_pid(int(st[key]))
 
 
 def list_instances(*, include_stopped: bool = False) -> list[dict[str, Any]]:
@@ -565,7 +601,8 @@ def _spawn_detached(
 
 
 def _terminate_pid(pid: int, grace: float = 5.0) -> None:
-    if pid <= 0 or not _pid_alive(pid):
+    started = emu_display.process_start(pid)
+    if not started:
         return
     try:
         if os.name == "nt":
@@ -581,13 +618,119 @@ def _terminate_pid(pid: int, grace: float = 5.0) -> None:
         return
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline:
-        if not _pid_alive(pid):
+        if emu_display.process_start(pid) != started:
             return
         time.sleep(0.1)
     try:
         os.kill(pid, signal.SIGKILL)
     except OSError:
         pass
+
+
+def _sd_image(spec: str) -> tuple[Path, str]:
+    """Split an ``--sd FILE[,options]`` value, making sure the file is there."""
+    name, _, options = spec.partition(",")
+    path = Path(name).expanduser().resolve()
+    if not path.is_file():
+        raise EmuError(f"--sd: no such file: {path}")
+    return path, options
+
+
+def _check_wasm_options(
+    extra: list[str], *, hosted_slave: Optional[Path], auto_mirror: bool
+) -> None:
+    """Refuse what the WebAssembly engine can't do, rather than start without it."""
+    refused = sorted(_extract_flags(extra) - _WASM_FLAGS)
+    if hosted_slave is not None:
+        refused.append("--hosted-slave")
+    if auto_mirror:
+        refused.append("--mirror")
+    if refused:
+        raise EmuError(
+            f"the WebAssembly engine, which runs on Windows and Intel Macs, doesn't take "
+            f"{', '.join(refused)}; it takes {', '.join(sorted(_WASM_FLAGS))}"
+        )
+    psram = _flag_value(extra, "--psram-size")
+    if psram is not None and psram.upper() not in _PSRAM_BYTES:
+        raise EmuError(f"--psram-size {psram}: expected one of {', '.join(_PSRAM_BYTES)}")
+    fps = _flag_value(extra, "--csi-fps")
+    if fps is not None and not (fps.isdigit() and 1 <= int(fps) <= 240):
+        raise EmuError(f"--csi-fps {fps}: expected a whole number from 1 to 240")
+    sd = _flag_value(extra, "--sd")
+    if sd is not None:
+        _sd_image(sd)
+    efuse = _flag_value(extra, "--efuse")
+    if efuse is not None and not Path(efuse).expanduser().is_file():
+        raise EmuError(f"--efuse: no such file: {efuse}")
+
+
+def _start_error(what: str, proc: subprocess.Popen, log_path: Path) -> EmuError:
+    """Say how ``what`` failed to start, with the end of its log."""
+    code = proc.poll()
+    how = "didn't start in time" if code is None else f"exited with code {code}"
+    tail = log_path.read_text("utf-8", "replace")[-1200:] if log_path.is_file() else ""
+    return EmuError(f"{what} {how}:\n{tail}".rstrip(":\n"))
+
+
+def _user_port(extra: list[str], flag: str) -> int:
+    """The port in a ``HOST:PORT`` the caller gave ``flag``, or 0."""
+    port = (_flag_value(extra, flag) or "").rpartition(":")[2]
+    return int(port) if port.isdigit() else 0
+
+
+def _start_hosted_slave(
+    emu_exe: Path,
+    hosted_slave: Path,
+    detected: emu_detect.DetectedConfig,
+    hosted_sock: Path,
+    *,
+    fresh: bool,
+    http_port: int,
+    webrepl_port: int,
+    extra: list[str],
+) -> subprocess.Popen:
+    """Start an ESP32-P4's Wi-Fi co-processor and wait for its socket at ``hosted_sock``."""
+    if detected.chip != "esp32p4":
+        raise EmuError("--hosted-slave is only supported with an ESP32-P4 host firmware")
+    if os.name == "nt":
+        raise EmuError("--hosted-slave requires Unix domain sockets")
+    slave_det = emu_detect.inspect_firmware(hosted_slave)
+    if slave_det.chip not in ("esp32c5", "esp32c6"):
+        raise EmuError(f"--hosted-slave must be esp32c5 or esp32c6 firmware (got {slave_det.chip})")
+    slave_flash = hosted_sock.with_name("slave-flash.bin")
+    prepare_flash_image(
+        Path(slave_det.firmware_path),
+        slave_flash,
+        bootloader_offset=slave_det.bootloader_offset,
+        needs_padding=slave_det.needs_padding,
+        flash_size_bytes=slave_det.flash_size_bytes,
+        fresh=fresh,
+    )
+    hosted_sock.unlink(missing_ok=True)
+    argv = _build_slave_argv(
+        emu_exe,
+        slave_det,
+        slave_flash,
+        hosted_sock,
+        http_port=http_port,
+        webrepl_port=webrepl_port,
+        wifi_ssid=_flag_value(extra, "--wifi-ssid") or detected.wifi_ssid,
+        wifi_password=_flag_value(extra, "--wifi-password")
+        if "--wifi-password" in _extract_flags(extra)
+        else detected.wifi_password,
+    )
+    log_path = hosted_sock.with_name("slave.log")
+    proc = _spawn_detached(argv, log_path)
+    try:
+        deadline = time.monotonic() + _START_TIMEOUT
+        while not hosted_sock.exists():
+            if proc.poll() is not None or time.monotonic() > deadline:
+                raise _start_error("the --hosted-slave emulator", proc, log_path)
+            time.sleep(0.1)
+    except BaseException:
+        _terminate_pid(proc.pid)
+        raise
+    return proc
 
 
 def _own_python_for_helper() -> str:
@@ -607,8 +750,24 @@ def _helper_env() -> dict[str, str]:
 # Public lifecycle API
 # ---------------------------------------------------------------------------
 
-def start_instance(
+def start_instance(firmware_path: Path, **options: Any) -> dict[str, Any]:
+    """Start a managed background ESP32 emulator instance and its display server.
+
+    Takes the options of :func:`_start_instance`. A start that fails stops every
+    process it had already started.
+    """
+    started: dict[str, subprocess.Popen] = {}
+    try:
+        return _start_instance(firmware_path, started, **options)
+    except BaseException:
+        for proc in started.values():
+            _terminate_pid(proc.pid)
+        raise
+
+
+def _start_instance(
     firmware_path: Path,
+    started: dict[str, subprocess.Popen],
     *,
     name: str = DEFAULT_INSTANCE,
     engine: str = "auto",
@@ -620,7 +779,7 @@ def start_instance(
     extra_args: Optional[list[str]] = None,
     on_log: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
-    """Start a managed background ESP32 emulator instance and its display server.
+    """Start an instance, adding each process to ``started`` under its state key.
 
     Automatically downloads missing ``esp-emu`` / ``esp-emu-relay`` / WASM /
     virtual parts before launching. Never mutates ``firmware_path``.
@@ -636,6 +795,8 @@ def start_instance(
             f"emulator instance {inst_name!r} is already running "
             f"(emu://{inst_name}); stop it first or choose another --name"
         )
+    if existing:
+        _terminate_instance(existing)
 
     extra = list(extra_args or [])
     chip_override = _flag_value(extra, "--chip") or ""
@@ -654,6 +815,12 @@ def start_instance(
         chosen_engine = "wasm"
     if chosen_engine not in ("native", "wasm"):
         raise EmuError(f"unknown engine {engine!r} (expected auto, native, or wasm)")
+
+    user_flags = _extract_flags(extra)
+    raw_sd = _flag_value(extra, "--sd")
+    csi_fps = _flag_value(extra, "--csi-fps")
+    if chosen_engine == "wasm":
+        _check_wasm_options(extra, hosted_slave=hosted_slave, auto_mirror=auto_mirror)
 
     # Ensure required assets are installed (zero manual setup).
     if chosen_engine == "native":
@@ -708,56 +875,27 @@ def start_instance(
         uart_port, http_port, webrepl_port, display_port, relay_port = _alloc_ports(5)
         control_port = 0
         cosim_port = 0
-    relay_pid = 0
-    slave_pid = 0
-    emu_pid = 0
     hosted_sock: Optional[Path] = None
     redacted_argv: list[str] = []
 
     if chosen_engine == "native":
         assert emu_exe is not None
+        # A port the caller chose wins, and it is the one to talk to.
+        uart_port = _user_port(extra, "--uart-tcp") or uart_port
+        control_port = _user_port(extra, "--control-tcp") or control_port
+        cosim_port = _user_port(extra, "--cosim-tcp") or cosim_port
         if hosted_slave is not None:
-            if detected.chip != "esp32p4":
-                raise EmuError("--hosted-slave is only supported with an ESP32-P4 host firmware")
-            if os.name == "nt":
-                raise EmuError("--hosted-slave requires Unix domain sockets")
-            slave_det = emu_detect.inspect_firmware(hosted_slave)
-            if slave_det.chip not in ("esp32c5", "esp32c6"):
-                raise EmuError(
-                    f"--hosted-slave must be esp32c5 or esp32c6 firmware (got {slave_det.chip})"
-                )
-            slave_flash = inst_path / "slave-flash.bin"
-            prepare_flash_image(
-                Path(slave_det.firmware_path),
-                slave_flash,
-                bootloader_offset=slave_det.bootloader_offset,
-                needs_padding=slave_det.needs_padding,
-                flash_size_bytes=slave_det.flash_size_bytes,
-                fresh=fresh or ephemeral,
-            )
             hosted_sock = inst_path / "hosted.sock"
-            if hosted_sock.exists():
-                hosted_sock.unlink()
-            slave_argv = _build_slave_argv(
+            started["slavePid"] = _start_hosted_slave(
                 emu_exe,
-                slave_det,
-                slave_flash,
+                hosted_slave,
+                detected,
                 hosted_sock,
+                fresh=fresh or ephemeral,
                 http_port=http_port,
                 webrepl_port=webrepl_port,
-                wifi_ssid=_flag_value(extra, "--wifi-ssid") or detected.wifi_ssid,
-                wifi_password=_flag_value(extra, "--wifi-password")
-                if "--wifi-password" in _extract_flags(extra)
-                else detected.wifi_password,
+                extra=extra,
             )
-            slave_proc = _spawn_detached(slave_argv, inst_path / "slave.log")
-            slave_pid = slave_proc.pid
-            deadline = time.monotonic() + 8.0
-            while time.monotonic() < deadline and not hosted_sock.exists():
-                if slave_proc.poll() is not None:
-                    tail = (inst_path / "slave.log").read_text("utf-8", "replace")[-800:]
-                    raise EmuError(f"ESP-Hosted slave exited early:\n{tail}")
-                time.sleep(0.1)
 
         usb_console = _uses_usb_console(detected, extra)
         fifos = _make_console_fifos(inst_path) if usb_console else None
@@ -777,14 +915,9 @@ def start_instance(
         )
         redacted_argv = _redact_argv(argv)
         console_log = inst_path / "console.log"
-        proc = _spawn_detached(argv, console_log, fifos=fifos)
-        emu_pid = proc.pid
-
-        probe_port = control_port or uart_port
-        if probe_port and not _wait_tcp(probe_port, timeout=8.0, proc=proc) and proc.poll() is not None:
-            _terminate_pid(slave_pid)
-            tail = console_log.read_text("utf-8", "replace")[-1200:] if console_log.is_file() else ""
-            raise EmuError(f"esp-emu exited with code {proc.returncode}:\n{tail}")
+        proc = started["pid"] = _spawn_detached(argv, console_log, fifos=fifos)
+        if not _wait_tcp(control_port, timeout=_START_TIMEOUT, proc=proc):
+            raise _start_error("esp-emu", proc, console_log)
 
         display_cfg = {
             "name": inst_name,
@@ -807,7 +940,7 @@ def start_instance(
             "stdinFifo": str(fifos[0]) if fifos else None,
             "stdoutFifo": str(fifos[1]) if fifos else None,
             "consoleLog": str(console_log) if fifos else None,
-            "watchPid": emu_pid,
+            "watchPid": proc.pid,
         }
     else:
         relay_token = secrets.token_urlsafe(24)
@@ -825,23 +958,16 @@ def start_instance(
             "--forward",
             f"{webrepl_port}:8266",
         ]
-        relay_proc = _spawn_detached(relay_argv, inst_path / "relay.log")
-        relay_pid = relay_proc.pid
-        _wait_tcp(relay_port, timeout=5.0, proc=relay_proc)
+        relay_log = inst_path / "relay.log"
+        relay_proc = started["relayPid"] = _spawn_detached(relay_argv, relay_log)
+        if not _wait_tcp(relay_port, timeout=_START_TIMEOUT, proc=relay_proc):
+            raise _start_error("esp-emu-relay", relay_proc, relay_log)
         redacted_argv = _redact_argv(relay_argv)
 
-        user_flags = _extract_flags(extra)
         psram_str = _flag_value(extra, "--psram-size") or detected.psram_size or ""
         sd_opts = detected.sd_spec or ""
-        if sd_img is None:
-            raw_sd = _flag_value(extra, "--sd")
-            if raw_sd:
-                sd_parts = raw_sd.split(",")
-                cand_sd = Path(sd_parts[0]).expanduser().resolve()
-                if cand_sd.is_file():
-                    sd_img = cand_sd
-                    if len(sd_parts) > 1:
-                        sd_opts = ",".join(sd_parts[1:])
+        if sd_img is None and raw_sd:
+            sd_img, sd_opts = _sd_image(raw_sd)
         efuse_override = _flag_value(extra, "--efuse")
         efuse_path = (
             str(Path(efuse_override).expanduser().resolve()) if efuse_override else detected.efuse_path
@@ -850,17 +976,12 @@ def start_instance(
         for spec in _flag_values(extra, "--i2c-dev"):
             if spec not in i2c_devs:
                 i2c_devs.append(spec)
-        csi_fps_raw = _flag_value(extra, "--csi-fps")
-        try:
-            csi_fps = int(csi_fps_raw) if csi_fps_raw else None
-        except ValueError:
-            csi_fps = None
 
         wasm_cfg: dict[str, Any] = {
             "relayUrl": f"ws://127.0.0.1:{relay_port}/?token={relay_token}",
-            "psramBytes": _PSRAM_BYTES.get(psram_str.upper(), 0) if psram_str else 0,
+            "psramBytes": _PSRAM_BYTES[psram_str.upper()] if psram_str else 0,
             "csiSensor": _flag_value(extra, "--csi-sensor") or detected.csi_sensor,
-            "csiFps": csi_fps,
+            "csiFps": int(csi_fps) if csi_fps else None,
             "console": _flag_value(extra, "--console") or detected.console,
             "hasElf": bool(detected.elf_path),
             "hasEfuse": bool(efuse_path),
@@ -900,22 +1021,20 @@ def start_instance(
             "sdPath": str(sd_img) if sd_img else None,
             "wasmWww": str(wasm_www),
             "wasmConfig": wasm_cfg,
-            "watchPid": relay_pid,
+            "watchPid": relay_proc.pid,
         }
 
     # Start detached display helper server
     disp_cfg_path = inst_path / "display.json"
     _write_state(disp_cfg_path, display_cfg)
-    disp_proc = _spawn_detached(
+    disp_log = inst_path / "display.log"
+    disp_proc = started["displayPid"] = _spawn_detached(
         [_own_python_for_helper(), "-m", "mcuctl.emu_display", str(disp_cfg_path)],
-        inst_path / "display.log",
+        disp_log,
         env=_helper_env(),
     )
-    if not _wait_tcp(display_port, timeout=5.0, proc=disp_proc) and chosen_engine == "wasm":
-        _terminate_pid(relay_pid)
-        disp_log = inst_path / "display.log"
-        tail = disp_log.read_text("utf-8", "replace")[-1200:] if disp_log.is_file() else ""
-        raise EmuError(f"emulator display/WASM host failed to start:\n{tail}")
+    if not _wait_tcp(display_port, timeout=_START_TIMEOUT, proc=disp_proc):
+        raise _start_error("the display server", disp_proc, disp_log)
 
     state: dict[str, Any] = {
         "name": inst_name,
@@ -927,10 +1046,8 @@ def start_instance(
         "flashPath": str(flash_bin),
         "flashReused": flash_info["reused"],
         "elf": detected.elf_path,
-        "pid": emu_pid,
-        "slavePid": slave_pid,
-        "relayPid": relay_pid,
-        "displayPid": disp_proc.pid,
+        **{key: started[key].pid if key in started else 0 for key in _PROCESS_KEYS},
+        "processStarts": {key: emu_display.process_start(p.pid) for key, p in started.items()},
         "uartPort": uart_port,
         "controlPort": control_port,
         "cosimPort": cosim_port,
@@ -966,6 +1083,9 @@ def stop_instance(name: str = "", *, stop_all: bool = False) -> dict[str, Any]:
         targets = [inst] if inst is not None else []
         if not targets:
             # Also check if a stopped state exists so error is informative
+            left = _read_state(instance_dir(sanitize_name(name or DEFAULT_INSTANCE)) / "state.json")
+            if left:
+                _terminate_instance(left)
             label = f"emu://{sanitize_name(name)}" if name else "emu://"
             return {"ok": True, "stopped": [], "note": f"{label} was not running"}
 
@@ -980,20 +1100,15 @@ def stop_instance(name: str = "", *, stop_all: bool = False) -> dict[str, Any]:
                     method="POST",
                     headers={"Content-Type": "application/json"},
                 )
-                with urllib.request.urlopen(req, timeout=2.0):
+                with urllib.request.urlopen(req, timeout=6.0):
                     pass
             except Exception:
                 pass
-        # Terminate esp-emu first with SIGTERM so --save-state flushes flash/NVS.
-        for key in ("pid", "slavePid", "relayPid", "displayPid"):
-            pid = int(inst.get(key) or 0)
-            if pid:
-                _terminate_pid(pid)
+        _terminate_instance(inst)
         inst["running"] = False
-        inst["pid"] = 0
-        inst["slavePid"] = 0
-        inst["relayPid"] = 0
-        inst["displayPid"] = 0
+        inst["processStarts"] = {}
+        for key in _PROCESS_KEYS:
+            inst[key] = 0
         st_path = instance_dir(inst_name) / "state.json"
         if st_path.parent.is_dir():
             _write_state(st_path, inst)
@@ -1011,6 +1126,75 @@ def control_instance(command: str, name: str = "") -> dict[str, Any]:
         raise EmuError(f"emu://{inst['name']} does not expose a control channel ({inst.get('engine')} engine)")
     reply = emu_display.send_control(ctrl_port, command)
     return {"ok": not reply.startswith("err"), "name": inst["name"], "command": command, "reply": reply}
+
+
+def _control_ok(inst: dict[str, Any], command: str, timeout: float = 30.0) -> None:
+    try:
+        reply = emu_display.send_control(int(inst["controlPort"]), command, timeout=timeout)
+    except OSError as e:
+        raise EmuError(f"emu://{inst['name']} didn't answer `{command}`: {e}") from e
+    if not reply.startswith("ok"):
+        raise EmuError(f"emu://{inst['name']} refused `{command}`: {reply or 'no reply'}")
+
+
+def _display_post(inst: dict[str, Any], path: str, data: bytes = b"{}", timeout: float = 30.0) -> None:
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{int(inst['displayPort'])}{path}", data=data, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout):
+            pass
+    except urllib.error.HTTPError as e:
+        raise EmuError(f"emu://{inst['name']}: {e.read().decode('utf-8', 'replace')}") from e
+    except OSError as e:
+        raise EmuError(f"emu://{inst['name']}'s display server didn't answer: {e}") from e
+
+
+def _running_instance(device: str) -> dict[str, Any]:
+    resolve_emu_device(device)  # says why when there is none
+    inst = instance_for_device(device)
+    assert inst is not None
+    return inst
+
+
+def _region_dir() -> tempfile.TemporaryDirectory:
+    """A folder whose path has no spaces: esp-emu ends a file name at the first one."""
+    space = any(c.isspace() for c in tempfile.gettempdir())
+    return tempfile.TemporaryDirectory(prefix="mcuctl-emu-", dir="/tmp" if space else None)
+
+
+def write_flash(device: str, offset: int, image: Path, *, erase: bool = False) -> None:
+    """Write ``image`` into a running emulator's flash at ``offset`` and boot it."""
+    inst = _running_instance(device)
+    if inst.get("engine") == "wasm":
+        query = f"offset={offset}{'&erase=1' if erase else ''}"
+        _display_post(inst, f"/api/write-flash?{query}", image.read_bytes())
+        return
+    with _region_dir() as tmp:
+        link = Path(tmp) / "image.bin"
+        link.symlink_to(image.resolve(strict=True))
+        if erase:
+            _control_ok(inst, "erase-flash")
+        _control_ok(inst, f"write-region {offset:#x} {link}")
+    _control_ok(inst, "reset")
+
+
+def read_flash(device: str, offset: int, length: int) -> bytes:
+    """Read ``length`` bytes of a running emulator's flash."""
+    inst = _running_instance(device)
+    if inst.get("engine") == "wasm":
+        _display_post(inst, "/api/flush-flash")
+        with open(str(inst["flashPath"]), "rb") as fh:
+            fh.seek(offset)
+            data = fh.read(length)
+    else:
+        with _region_dir() as tmp:
+            out = Path(tmp) / "region.bin"
+            _control_ok(inst, f"read-region {offset:#x} {length:#x} {out}")
+            data = out.read_bytes()
+    if len(data) != length:
+        raise EmuError(f"emu://{inst['name']} returned {len(data)} of {length} flash bytes")
+    return data
 
 
 def hard_reset_device(device: Optional[str]) -> Optional[dict[str, Any]]:
@@ -1351,35 +1535,17 @@ def run_foreground(
     slave_proc: Optional[subprocess.Popen] = None
     hosted_sock: Optional[Path] = None
     if hosted_slave is not None:
-        slave_det = emu_detect.inspect_firmware(hosted_slave)
-        slave_flash = inst_path / "slave-flash.bin"
-        prepare_flash_image(
-            Path(slave_det.firmware_path),
-            slave_flash,
-            bootloader_offset=slave_det.bootloader_offset,
-            needs_padding=slave_det.needs_padding,
-            flash_size_bytes=slave_det.flash_size_bytes,
-            fresh=fresh or ephemeral,
-        )
         hosted_sock = inst_path / "hosted.sock"
-        if hosted_sock.exists():
-            hosted_sock.unlink()
-        slave_argv = _build_slave_argv(
+        slave_proc = _start_hosted_slave(
             emu_exe,
-            slave_det,
-            slave_flash,
+            hosted_slave,
+            detected,
             hosted_sock,
+            fresh=fresh or ephemeral,
             http_port=0,
             webrepl_port=0,
-            wifi_ssid=_flag_value(extra, "--wifi-ssid") or detected.wifi_ssid,
-            wifi_password=_flag_value(extra, "--wifi-password")
-            if "--wifi-password" in _extract_flags(extra)
-            else detected.wifi_password,
+            extra=extra,
         )
-        slave_proc = _spawn_detached(slave_argv, inst_path / "slave.log")
-        deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline and not hosted_sock.exists():
-            time.sleep(0.1)
 
     argv = build_native_argv(
         emu_exe,

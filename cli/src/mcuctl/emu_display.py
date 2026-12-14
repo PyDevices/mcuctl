@@ -35,6 +35,7 @@ import select
 import socket
 import socketserver
 import struct
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -856,6 +857,7 @@ let latestStatus = null;
 let lastResetSeq = 0;
 let lastFlushSeq = 0;
 let wasmFlushNow = null;
+let wasmFlashWritten = null;
 
 modeSelect.addEventListener("change", () => {
   currentMode = modeSelect.value;
@@ -968,6 +970,7 @@ async function pollStatus() {
       lastFlushSeq = st.flushFlashSeq;
       if (wasmFlushNow) void wasmFlushNow();
     }
+    if (wasmFlashWritten) wasmFlashWritten(st.flashSeq);
     $("inst-title").textContent = `emu://${st.name}`;
     $("chip-badge").textContent = st.chip || "esp32";
     $("engine-badge").textContent = st.engine || "native";
@@ -1411,6 +1414,7 @@ async function startWasm(st) {
 
     window.__wasmState = "Loading firmware image…";
     const fwResp = await fetch("/api/firmware.bin");
+    const flashSeq = fwResp.headers.get("X-Flash-Seq");
     const fwBytes = new Uint8Array(await fwResp.arrayBuffer());
     emu.load_firmware(fwBytes);
     if (wasmCfg.hasElf && typeof emu.load_app_elf === "function") {
@@ -1478,13 +1482,15 @@ async function startWasm(st) {
         const snap = emu.flash_state();
         await fetch("/api/save-flash", {
           method: "POST",
-          headers: { "Content-Type": "application/octet-stream" },
+          headers: { "Content-Type": "application/octet-stream", "X-Flash-Seq": flashSeq },
           body: snap,
           keepalive,
         });
       } catch {}
     };
     wasmFlushNow = () => saveFlash(false);
+    // New firmware was written: boot it as a board would, from its flash.
+    wasmFlashWritten = (seq) => { if (String(seq) !== flashSeq) location.reload(); };
     window.addEventListener("pagehide", () => { void saveFlash(true); });
 
     let running = true;
@@ -1692,6 +1698,34 @@ def _proxy_raw_ws(client_sock: socket.socket, upstream_port: int, path: str, hea
             pass
 
 
+_LOOPBACK_NAMES = ("127.0.0.1", "localhost", "::1")
+# The browser interface and the desktop app poll these from a page of their own.
+_UI_PATHS = ("/api/status", "/api/ack-action")
+
+
+def _is_ui_origin(origin: str) -> bool:
+    """True for a page mcuctl itself serves: the browser interface or the desktop app."""
+    try:
+        url = urllib.parse.urlsplit(origin)
+    except ValueError:
+        return False
+    if url.scheme == "tauri":
+        return url.hostname == "localhost"
+    return url.scheme in ("http", "https") and url.hostname in (*_LOOPBACK_NAMES, "tauri.localhost")
+
+
+def _is_loopback_host(host: str) -> bool:
+    """True when a request's ``Host`` is this computer, whatever the port.
+
+    A page on another site can point its own name at 127.0.0.1, and then only
+    ``Host`` tells its requests apart. A forwarded port keeps its own number.
+    """
+    try:
+        return urllib.parse.urlsplit(f"//{host}").hostname in _LOOPBACK_NAMES
+    except ValueError:
+        return False
+
+
 class EmuDisplayServer:
     """Loopback HTTP server providing the live display, screenshots, proxy, and WASM host."""
 
@@ -1772,6 +1806,8 @@ class EmuDisplayServer:
         self._wasm_reset_seq = 0
         self._flush_flash_seq = 0
         self._flash_saved_event = threading.Event()
+        self._flash_lock = threading.Lock()
+        self._flash_seq = 0
         self._pending_action: Optional[str] = None
         self._action_seq = 0
 
@@ -1829,6 +1865,7 @@ class EmuDisplayServer:
             "wasmPage": self.uart_bridge.has_page() if self.uart_bridge is not None else False,
             "wasmResetSeq": self._wasm_reset_seq,
             "flushFlashSeq": self._flush_flash_seq,
+            "flashSeq": self._flash_seq,
             "pendingAction": self._pending_action,
             "actionSeq": self._action_seq,
             "hwFrame": hw,
@@ -1839,6 +1876,47 @@ class EmuDisplayServer:
             },
             "wasm": self.wasm_config if self.engine == "wasm" else None,
         }
+
+    def flush_flash(self) -> bool:
+        """Have the page that runs the chip save its flash; True once it has."""
+        if self.engine != "wasm" or self.flash_path is None or self.wasm_config.get("ephemeral"):
+            return False
+        if not self._wasm_ready_event.is_set():
+            return False
+        self._flash_saved_event.clear()
+        self._flush_flash_seq += 1
+        return self._flash_saved_event.wait(5.0)
+
+    def _replace_flash(self, data: bytes) -> None:
+        assert self.flash_path is not None
+        tmp = self.flash_path.with_name(self.flash_path.name + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, self.flash_path)
+
+    def save_flash(self, data: bytes, seq: Optional[str] = None) -> bool:
+        """Keep the page's flash, unless :meth:`write_flash` ran after it was loaded."""
+        with self._flash_lock:
+            if seq is not None and seq != str(self._flash_seq):
+                return False
+            self._replace_flash(data)
+        self._flash_saved_event.set()
+        return True
+
+    def write_flash(self, offset: int, data: bytes, erase: bool = False) -> None:
+        """Write ``data`` into a WebAssembly emulator's flash. Its page then boots it again."""
+        if self.engine != "wasm" or self.flash_path is None:
+            raise ValueError("this emulator's flash isn't written here")
+        size = self.flash_path.stat().st_size
+        if not data or offset < 0 or offset + len(data) > size:
+            raise ValueError(f"{len(data)} bytes at {offset:#x} don't fit the {size}-byte flash")
+        if not erase:
+            self.flush_flash()
+        with self._flash_lock:
+            flash = bytearray(b"\xff" * size if erase else self.flash_path.read_bytes())
+            flash[offset : offset + len(data)] = data
+            self._replace_flash(bytes(flash))
+            self._flash_seq += 1
+            self._wasm_ready_event.clear()
 
     def start(self) -> int:
         if self.capture is not None:
@@ -1864,8 +1942,7 @@ class EmuDisplayServer:
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
-                if self.path.startswith("/api/"):
-                    self.send_header("Access-Control-Allow-Origin", "*")
+                self._send_cors()
                 if extra:
                     for k, v in extra.items():
                         self.send_header(k, v)
@@ -1875,14 +1952,52 @@ class EmuDisplayServer:
             def _send_json(self, code: int, obj: Any) -> None:
                 self._send_bytes(code, json.dumps(obj).encode("utf-8"), "application/json")
 
+            def _own_origin(self) -> bool:
+                """True for this server's own page, and for callers that aren't a page."""
+                host = self.headers.get("Host", "")
+                return self.headers.get("Origin") in (None, f"http://{host}", f"https://{host}")
+
+            def _from_ui(self) -> bool:
+                """True when another page of mcuctl's asks for a path it may."""
+                path = urllib.parse.urlsplit(self.path).path
+                return (
+                    not self._own_origin()
+                    and path in _UI_PATHS
+                    and _is_ui_origin(self.headers["Origin"])
+                )
+
+            def _send_cors(self) -> None:
+                if self._from_ui():
+                    self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
+                    self.send_header("Vary", "Origin")
+
+            def _refused(self) -> bool:
+                """Answer 403 to a request that a page on another site made.
+
+                This server can write the emulator's flash and knows its Wi-Fi password.
+                A browser names the page's origin on every POST, WebSocket and
+                cross-origin fetch; mcuctl's own commands send none.
+                """
+                if _is_loopback_host(self.headers.get("Host", "")) and (
+                    self._own_origin() or self._from_ui()
+                ):
+                    return False
+                self.close_connection = True
+                self.send_error(403, "not from this page")
+                return True
+
             def do_OPTIONS(self) -> None:  # noqa: N802
+                if self._refused():
+                    return
                 self.send_response(204)
-                self.send_header("Access-Control-Allow-Origin", "*")
+                self._send_cors()
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Content-Type")
                 self.end_headers()
 
             def do_GET(self) -> None:  # noqa: N802
+                if self._refused():
+                    return
                 parsed = urllib.parse.urlsplit(self.path)
                 path = parsed.path
 
@@ -1904,7 +2019,10 @@ class EmuDisplayServer:
                     self._send_bytes(200, _VIEWER_HTML.encode("utf-8"), "text/html; charset=utf-8")
                     return
                 if path == "/api/status":
-                    self._send_json(200, owner.status_payload())
+                    status = owner.status_payload()
+                    if self._from_ui():
+                        del status["wasm"]  # the Wi-Fi password and the relay's token
+                    self._send_json(200, status)
                     return
                 if path == "/api/wait-ready":
                     qs = urllib.parse.parse_qs(parsed.query)
@@ -1932,7 +2050,9 @@ class EmuDisplayServer:
                     self._send_bytes(204, b"", "image/png")
                     return
                 if path == "/api/firmware.bin" and owner.flash_path and owner.flash_path.is_file():
-                    self._send_file(owner.flash_path, "application/octet-stream")
+                    with owner._flash_lock:
+                        seq, flash = owner._flash_seq, owner.flash_path.read_bytes()
+                    self._send_bytes(200, flash, "application/octet-stream", {"X-Flash-Seq": str(seq)})
                     return
                 if path == "/api/firmware.elf" and owner.elf_path and owner.elf_path.is_file():
                     self._send_file(owner.elf_path, "application/octet-stream")
@@ -1961,6 +2081,8 @@ class EmuDisplayServer:
                 self.send_error(404)
 
             def do_POST(self) -> None:  # noqa: N802
+                if self._refused():
+                    return
                 parsed = urllib.parse.urlsplit(self.path)
                 path = parsed.path
                 length = int(self.headers.get("Content-Length") or 0)
@@ -1989,22 +2111,25 @@ class EmuDisplayServer:
                         self._send_json(400, {"ok": False, "error": "invalid PNG frame"})
                     return
                 if path == "/api/save-flash":
-                    if owner.flash_path is not None and raw:
-                        tmp = owner.flash_path.with_name(owner.flash_path.name + ".tmp")
-                        tmp.write_bytes(raw)
-                        os.replace(tmp, owner.flash_path)
-                        owner._flash_saved_event.set()
+                    if owner.flash_path is None or not raw:
+                        self._send_json(400, {"ok": False, "error": "no writable flash path"})
+                    elif owner.save_flash(raw, self.headers.get("X-Flash-Seq")):
                         self._send_json(200, {"ok": True, "bytes": len(raw)})
                     else:
-                        self._send_json(400, {"ok": False, "error": "no writable flash path"})
+                        self._send_json(409, {"ok": False, "error": "the flash was written since"})
                     return
                 if path == "/api/flush-flash":
-                    flushed = False
-                    if owner.engine == "wasm" and owner._wasm_ready_event.is_set() and owner.flash_path is not None:
-                        owner._flash_saved_event.clear()
-                        owner._flush_flash_seq += 1
-                        flushed = owner._flash_saved_event.wait(1.5)
-                    self._send_json(200, {"ok": True, "flushed": flushed})
+                    self._send_json(200, {"ok": True, "flushed": owner.flush_flash()})
+                    return
+                if path == "/api/write-flash":
+                    query = urllib.parse.parse_qs(parsed.query)
+                    try:
+                        offset = int(query["offset"][0], 0)
+                        owner.write_flash(offset, raw, erase="erase" in query)
+                    except (KeyError, ValueError, OSError) as e:
+                        self._send_json(400, {"ok": False, "error": str(e)})
+                        return
+                    self._send_json(200, {"ok": True, "bytes": len(raw)})
                     return
                 if path == "/api/ack-action":
                     owner._pending_action = None
@@ -2027,17 +2152,6 @@ class EmuDisplayServer:
                         self._send_json(200, {"ok": True, "reply": "wasm reset queued", "seq": owner._wasm_reset_seq})
                     else:
                         self._send_json(400, {"ok": False, "error": "no reset channel"})
-                    return
-                if path == "/api/control":
-                    try:
-                        body = json.loads(raw.decode("utf-8")) if raw else {}
-                        cmd = str(body.get("command") or "").strip()
-                        if not cmd:
-                            raise ValueError("missing command")
-                        reply = send_control(owner.control_port, cmd)
-                        self._send_json(200, {"ok": True, "reply": reply})
-                    except Exception as e:
-                        self._send_json(400, {"ok": False, "error": str(e)})
                     return
                 if path == "/api/mirror":
                     if owner.uart_bridge is not None and owner.uart_bridge.has_client():
@@ -2178,6 +2292,54 @@ def _pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def process_start(pid: int) -> str:
+    """When process ``pid`` started, or ``""`` if it isn't running.
+
+    A PID is used again after its process ends, or after a reboot. The PID together
+    with this value names one process for good. Only compare it for equality.
+    """
+    if pid <= 0:
+        return ""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32")
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        k32.GetProcessTimes.argtypes = (wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4)
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        try:
+            code = wintypes.DWORD()
+            times = [wintypes.FILETIME() for _ in range(4)]
+            running = k32.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value == 259
+            if not running or not k32.GetProcessTimes(handle, *map(ctypes.byref, times)):
+                return ""
+            return f"{times[0].dwHighDateTime:08x}{times[0].dwLowDateTime:08x}"
+        finally:
+            k32.CloseHandle(handle)
+    if os.path.isdir("/proc/self"):
+        try:
+            # The name, in brackets, may hold spaces: the fields count from after it.
+            fields = Path(f"/proc/{pid}/stat").read_text("utf-8", "replace").rpartition(")")[2].split()
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text("ascii").strip()
+        except OSError:
+            return ""
+        return "" if fields[0] in "ZX" else f"{boot}:{fields[19]}"
+    r = subprocess.run(
+        ["ps", "-o", "stat=,lstart=", "-p", str(pid)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+    )
+    state, _, started = r.stdout.strip().partition(" ")
+    return "" if state.startswith("Z") else started.strip()
 
 
 def run_display_daemon(config_json: Path) -> None:

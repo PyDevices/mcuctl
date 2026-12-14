@@ -39,6 +39,18 @@ On Windows and Intel Macs the emulator runs inside that page, so `start` opens
 it for you, and closing it stops the emulator. If a command stops waiting while
 the computer is busy, give it longer with `--timeout`.
 
+## Pass esp-emu its own flags
+
+`start` hands any [esp-emu flag](https://github.com/espressif/esp-emulator/blob/main/docs/guides/CLI.md)
+on to the emulator, and one you pass wins over what mcuctl worked out from the
+image.
+
+On Windows and Intel Macs it takes these: `--chip`, `--console`, `--csi-fps`,
+`--csi-sensor`, `--efuse`, `--elf`, `--i2c-dev`, `--psram-size`, `--sd`,
+`--skip-rom`, `--wifi-auth`, `--wifi-password`, `--wifi-sae-pwe` and
+`--wifi-ssid`. `start` refuses any other, and `--hosted-slave` and `--mirror`
+too.
+
 ## What it can tell you
 
 Use it to find out whether an image boots, whether its modules import, whether

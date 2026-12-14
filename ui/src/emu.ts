@@ -4,7 +4,7 @@
  *
  * Users can boot any ESP32 firmware without external downloads by picking a
  * build from OmniPython's releases or micropython.org, or by selecting a local
- * .bin file. All esp-emu CLI flags can be passed in the optional Flags box.
+ * .bin file. esp-emu's CLI flags go in the optional Flags box.
  */
 import type { Rpc } from "./rpc";
 import { inDesktopApp } from "./rpc";
@@ -170,7 +170,7 @@ export function emuLauncherDialog(rpc: Rpc): Promise<EmuInstance | null> {
     const optionsBox = h(
       "details",
       { class: "mp-emu-options" },
-      h("summary", {}, "Emulator options (all esp-emu flags supported)"),
+      h("summary", {}, "Emulator options"),
       h("div", { class: "mp-fw-row" }, h("label", { class: "mp-field" }, "Instance name", nameInput), h("label", { class: "mp-field" }, "Engine", engineSelect)),
       h("label", { class: "mp-check" }, freshCheck, "Fresh flash (reset saved flash/NVS state)"),
       h("label", { class: "mp-check" }, mirrorCheck, "Mirror FBDisplay over HTTP /display/ after boot"),

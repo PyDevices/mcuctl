@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -21,6 +23,7 @@ import urllib.error
 import urllib.request
 import zlib
 from pathlib import Path
+from typing import Optional
 from unittest import mock
 
 from mcuctl import cli, emu_detect, emu_display, emu_fat32, emu_install, esp_emu, firmware, sim
@@ -615,20 +618,25 @@ class EspEmuCoreTests(unittest.TestCase):
 
             def fake_send_control(port, cmd, timeout=5.0):
                 self.assertEqual(port, 49123)
-                parts = cmd.split()
+                parts = cmd.split(" ", 3)
                 self.assertEqual(parts[0], "read-region")
-                Path(parts[3]).write_bytes(pt)
+                Path(parts[3]).write_bytes(pt.ljust(int(parts[2], 16), b"\xff"))
                 return "ok"
 
             out = []
             ns = type("NS", (), {"image": str(fw), "compare": "", "device": "emu://demo", "offset": "", "baud": 460800})()
             with (
-                mock.patch.object(esp_emu, "instance_for_device", return_value={"controlPort": 49123}),
+                mock.patch.object(
+                    esp_emu, "_running_instance", return_value={"name": "demo", "controlPort": 49123}
+                ),
                 mock.patch.object(emu_display, "send_control", side_effect=fake_send_control),
                 mock.patch.object(firmware, "print_json", side_effect=out.append),
             ):
                 firmware.do_ptable(ns)
-            self.assertEqual(len(out), 1)
+                with mock.patch.object(emu_display, "send_control", return_value="err: no"):
+                    firmware.do_ptable(ns)
+            self.assertEqual(len(out), 2)
+            self.assertIn("err: no", out[1]["deviceError"])
             self.assertNotIn("deviceError", out[0])
             self.assertEqual(out[0]["deviceDifferences"], [])
             self.assertEqual(len(out[0]["deviceRows"]), 2)
@@ -650,7 +658,7 @@ class EspEmuCoreTests(unittest.TestCase):
             try:
                 # Initially wasmReady is false
                 with urllib.request.urlopen(f"{base}/api/status", timeout=2) as r:
-                    self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), "*")
+                    self.assertIsNone(r.headers.get("Access-Control-Allow-Origin"))
                     st0 = json.loads(r.read().decode("utf-8"))
                 self.assertFalse(st0["wasmReady"])
 
@@ -1066,6 +1074,224 @@ class FramebufferCaptureTest(unittest.TestCase):
         missing = "no module named 'board_config'"
         with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(esp_emu.EmuError, missing):
             self.capture(Path(tmp) / "x.png", error=missing)
+
+
+class InstanceProcessTests(unittest.TestCase):
+    """A saved PID is only a process of mcuctl's while its start time still matches."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name).resolve()
+        env = mock.patch.dict(os.environ, {"MCUCTL_EMU_DIR": str(self.dir)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _spawn(self, code: str = "import time; time.sleep(60)") -> subprocess.Popen:
+        proc = subprocess.Popen([sys.executable, "-c", code])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def _save(self, **state) -> None:
+        esp_emu._write_state(esp_emu.instance_dir("demo") / "state.json", {"name": "demo", **state})
+
+    def test_a_stale_pid_is_neither_running_nor_killed(self) -> None:
+        other = self._spawn()
+        real = emu_display.process_start(other.pid)
+        for engine, key in (("native", "pid"), ("wasm", "displayPid")):
+            for starts in ({}, {key: "an earlier process"}):
+                with self.subTest(engine=engine, starts=starts):
+                    self._save(engine=engine, processStarts=starts, **{key: other.pid})
+                    self.assertEqual(esp_emu.list_instances(), [])
+                    self.assertEqual(esp_emu.stop_instance("demo")["stopped"], [])
+                    self.assertEqual(esp_emu.stop_instance(stop_all=True)["stopped"], [])
+                    self.assertIsNone(other.poll())
+        # The same PID with its own start time is the process mcuctl started.
+        self._save(engine="native", pid=other.pid, processStarts={"pid": real})
+        self.assertEqual(esp_emu.stop_instance("demo")["stopped"], ["demo"])
+        self.assertIsNotNone(other.wait(timeout=10))
+        self.assertEqual(emu_display.process_start(other.pid), "")
+
+    def _start_native(self, spawn, **options):
+        fw = self.dir / "fw.bin"
+        fw.write_bytes(_fake_firmware(0x0012))
+        with (
+            mock.patch.object(emu_install, "native_emu_supported", return_value=True),
+            mock.patch.object(emu_install, "ensure_installed"),
+            mock.patch.object(emu_install, "find_esp_emu", return_value=Path("esp-emu")),
+            mock.patch.object(esp_emu, "_spawn_detached", side_effect=spawn),
+            mock.patch.object(esp_emu, "_START_TIMEOUT", 3.0),
+        ):
+            return esp_emu.start_instance(fw, name="demo", engine="native", **options)
+
+    def test_a_failed_display_server_stops_the_emulator(self) -> None:
+        procs = []
+
+        def spawn(argv, log_path, env=None, fifos=None):
+            if "mcuctl.emu_display" in argv:
+                log_path.write_text("no module named numpty")
+                procs.append(self._spawn("raise SystemExit(3)"))
+            else:
+                port = argv[argv.index("--control-tcp") + 1].rpartition(":")[2]
+                procs.append(
+                    self._spawn(
+                        "import socket, time\n"
+                        f"s = socket.create_server(('127.0.0.1', {port}))\ntime.sleep(60)"
+                    )
+                )
+            return procs[-1]
+
+        with self.assertRaisesRegex(esp_emu.EmuError, "(?s)display server exited with code 3.*numpty"):
+            self._start_native(spawn)
+        self.assertEqual(len(procs), 2)
+        self.assertIsNotNone(procs[0].wait(timeout=10))
+        self.assertEqual(esp_emu.list_instances(), [])
+
+    @unittest.skipIf(os.name == "nt", "--hosted-slave needs Unix sockets")
+    def test_a_co_processor_that_never_answers_is_an_error_and_is_stopped(self) -> None:
+        procs = []
+
+        def spawn(argv, log_path, env=None, fifos=None):
+            log_path.write_text("slave is stuck")
+            procs.append(self._spawn())
+            return procs[-1]
+
+        slave = self.dir / "slave.bin"
+        slave.write_bytes(_fake_firmware(0x000D))
+        with self.assertRaisesRegex(esp_emu.EmuError, "(?s)hosted-slave.*in time.*slave is stuck"):
+            self._start_native(spawn, hosted_slave=slave)
+        self.assertEqual(len(procs), 1)
+        self.assertIsNotNone(procs[0].wait(timeout=10))
+
+    def test_wasm_refuses_options_it_would_drop(self) -> None:
+        fw = self.dir / "fw.bin"
+        fw.write_bytes(_fake_firmware(0x0012))
+        for extra, why in (
+            (["--sd", str(self.dir / "gone.img")], "no such file"),
+            (["--efuse", str(self.dir / "gone.bin")], "no such file"),
+            (["--csi-fps", "fast"], "--csi-fps fast"),
+            (["--psram-size=12M"], "--psram-size 12M"),
+            (["--i2s-wav", "out.wav"], "doesn't take --i2s-wav"),
+        ):
+            with self.subTest(extra=extra), self.assertRaisesRegex(esp_emu.EmuError, why):
+                esp_emu.start_instance(fw, name="demo", engine="wasm", extra_args=extra)
+        with self.assertRaisesRegex(esp_emu.EmuError, "--hosted-slave"):
+            esp_emu.start_instance(fw, name="demo", engine="wasm", hosted_slave=fw)
+
+    def test_an_unreachable_release_list_is_an_error(self) -> None:
+        with (
+            mock.patch.dict(os.environ, {"ESP_EMU_RELAY_VERSION": ""}),
+            mock.patch.object(emu_install, "_http_open", side_effect=urllib.error.URLError("rate limit")),
+            self.assertRaisesRegex(emu_install.InstallError, "(?s)rate limit.*--relay-version"),
+        ):
+            emu_install.resolve_latest_relay_version()
+
+
+class DisplayServerAccessTests(unittest.TestCase):
+    """The display server answers mcuctl's own pages and commands, and no other site's."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.flash = Path(tmp.name) / "flash.bin"
+        self.flash.write_bytes(bytes(0x9000))
+        self.srv = emu_display.EmuDisplayServer(
+            name="w", chip="esp32s3", engine="wasm", display_port=0, uart_port=esp_emu._alloc_port(),
+            flash_path=self.flash, wasm_config={"wifiPassword": "hunter2"},
+        )
+        self.addCleanup(self.srv.stop)
+        self.port = self.srv.start()
+        self.inst = {
+            "name": "w", "engine": "wasm", "displayPort": self.port, "flashPath": str(self.flash),
+        }
+
+    def _ask(self, method: str, path: str, body: Optional[bytes] = None, **headers: str):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request(method, path, body=body, headers={k.replace("_", "-"): v for k, v in headers.items()})
+        resp = conn.getresponse()
+        return resp, resp.read() if resp.status != 101 else b""
+
+    def test_other_sites_are_refused(self) -> None:
+        here = f"127.0.0.1:{self.port}"
+        ws = {"Upgrade": "websocket", "Connection": "Upgrade", "Sec_WebSocket_Key": "eA=="}
+        for origin in ("https://evil.example", "null", "http://127.0.0.1.evil.example", "http://localhost:8000"):
+            with self.subTest(origin=origin):
+                for path in ("/api/save-flash", "/api/write-flash?offset=0", "/api/reset", "/api/mirror"):
+                    self.assertEqual(self._ask("POST", path, b"x", Origin=origin)[0].status, 403)
+                self.assertEqual(self._ask("GET", "/ws/uart", Origin=origin, **ws)[0].status, 403)
+                self.assertEqual(self._ask("GET", "/api/firmware.bin", Origin=origin)[0].status, 403)
+        # A site that points its own name at 127.0.0.1 is same-origin, but names itself in Host.
+        for path in ("/api/status", "/"):
+            resp, _ = self._ask("GET", path, Host=f"evil.example:{self.port}")
+            self.assertEqual(resp.status, 403)
+        resp, body = self._ask("GET", "/api/status", Origin="https://evil.example")
+        self.assertEqual(resp.status, 403)
+        self.assertNotIn(b"hunter2", body)
+        self.assertEqual(self.flash.read_bytes(), bytes(0x9000))
+        # Its own page may do all of it, and so may a forwarded port's.
+        for host in (here, "localhost:50123"):
+            resp, body = self._ask("GET", "/api/status", Host=host, Origin=f"http://{host}")
+            self.assertEqual(json.loads(body)["wasm"]["wifiPassword"], "hunter2")
+        self.assertEqual(self._ask("GET", "/ws/uart", Origin=f"http://{here}", **ws)[0].status, 101)
+
+    def test_the_interface_polls_status_without_the_secrets(self) -> None:
+        for origin in (
+            "http://127.0.0.1:8765", "http://localhost:8765", "http://tauri.localhost", "tauri://localhost",
+        ):
+            with self.subTest(origin=origin):
+                resp, body = self._ask("GET", "/api/status", Origin=origin)
+                self.assertEqual(resp.headers["Access-Control-Allow-Origin"], origin)
+                self.assertNotIn(b"hunter2", body)
+                resp, _ = self._ask("POST", "/api/ack-action", b"", Origin=origin)
+                self.assertEqual((resp.status, resp.headers["Access-Control-Allow-Origin"]), (200, origin))
+
+    def test_flash_and_ptable_reach_a_wasm_emulator(self) -> None:
+        image = self.flash.with_name("my app.bin")
+        image.write_bytes(b"APP!")
+        with mock.patch.object(esp_emu, "_running_instance", return_value=self.inst):
+            esp_emu.write_flash("emu://w", 0x8000, image)
+            self.assertEqual(esp_emu.read_flash("emu://w", 0x7FFE, 8), b"\0\0APP!\0\0")
+            # The page still running the old flash can't put it back.
+            resp, _ = self._ask("POST", "/api/save-flash", b"old", X_Flash_Seq="0")
+            self.assertEqual(resp.status, 409)
+            esp_emu.write_flash("emu://w", 0x1000, image, erase=True)
+            self.assertEqual(esp_emu.read_flash("emu://w", 0x0FFF, 6), b"\xffAPP!\xff")
+            with self.assertRaisesRegex(esp_emu.EmuError, "don't fit"):
+                esp_emu.write_flash("emu://w", 0x8FFE, image)
+
+    @unittest.skipIf(os.name == "nt", "the native engine doesn't run on Windows")
+    def test_native_flash_and_ptable_paths_have_no_spaces(self) -> None:
+        sent = []
+        spaced = self.flash.with_name("a temp dir")
+        spaced.mkdir()
+        image = spaced / "my app.bin"
+        image.write_bytes(b"APP!")
+
+        def control(_port, cmd, **_kw):
+            words = cmd.split()
+            sent.append(words[0])
+            if words[0] == "write-region":
+                self.assertTrue(Path(words[2]).is_absolute())
+                self.assertEqual(Path(words[2]).read_bytes(), b"APP!")
+            elif words[0] == "read-region":
+                Path(words[3]).write_bytes(b"1234")
+            return "ok"
+
+        cwd = os.getcwd()
+        os.chdir(spaced)
+        self.addCleanup(os.chdir, cwd)
+        inst = {"name": "n", "engine": "native", "controlPort": 1}
+        with (
+            mock.patch.object(esp_emu, "_running_instance", return_value=inst),
+            mock.patch.object(tempfile, "tempdir", str(spaced)),
+            mock.patch.object(emu_display, "send_control", side_effect=control),
+        ):
+            esp_emu.write_flash("emu://n", 0x10000, Path(image.name))
+            self.assertEqual(esp_emu.read_flash("emu://n", 0x8000, 4), b"1234")
+        self.assertEqual(sent, ["write-region", "reset", "read-region"])
+
 
 
 if __name__ == "__main__":

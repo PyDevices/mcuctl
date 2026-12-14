@@ -1448,29 +1448,17 @@ def flash_esp32(ns: argparse.Namespace, mp: Optional[Path], artifact: Path) -> N
     if device.strip().lower().startswith("emu://"):
         from . import esp_emu
 
-        inst = esp_emu.instance_for_device(device)
-        if inst is not None and int(inst.get("controlPort") or 0):
-            # Flash directly into the running emulator via --control-tcp and reset.
-            ctrl_port = int(inst["controlPort"])
-            from . import emu_display
-
-            if getattr(ns, "erase", False):
-                emit_log("[mcuctl] erasing emulator flash via control channel…")
-                rep = emu_display.send_control(ctrl_port, "erase-flash")
-                if rep.startswith("err"):
-                    emit_result(False, error=f"emulator erase-flash failed: {rep}")
-                    return
-            emit_log(f"[mcuctl] writing {artifact.name} at {offset} via emulator control channel…")
-            rep = emu_display.send_control(ctrl_port, f"write-region {offset} {fw}")
-            if rep.startswith("err"):
-                emit_result(False, error=f"emulator write-region failed: {rep}")
-                return
-            emu_display.send_control(ctrl_port, "reset")
-            emit_result(True, device=device, offset=offset, artifact=str(artifact))
-            log_activity("firmware_flash", f"esp32 {ns.board} -> {device}", {"offset": offset})
+        emit_log(f"[mcuctl] writing {artifact.name} at {offset} into the emulator's flash…")
+        try:
+            esp_emu.write_flash(
+                device, int(offset, 0), artifact, erase=bool(getattr(ns, "erase", False))
+            )
+        except (esp_emu.EmuError, OSError) as e:
+            emit_result(False, error=str(e))
             return
-        device = esp_emu.resolve_emu_device(device)
-        ns.device = device
+        emit_result(True, device=device, offset=offset, artifact=str(artifact))
+        log_activity("firmware_flash", f"esp32 {ns.board} -> {device}", {"offset": offset})
+        return
     if _windows_esptool(ns.device):
         fw = _wslpath_w(fw)
     cmd = _esptool_cmd(ns)
@@ -2117,36 +2105,17 @@ def do_ptable(ns: argparse.Namespace) -> None:
         dev = str(ns.device)
         got: Optional[bytes] = None
         if dev.strip().lower().startswith("emu://"):
-            import tempfile
+            from . import esp_emu
 
-            from . import emu_display, esp_emu
-
-            inst = esp_emu.instance_for_device(dev)
-            ctrl_port = int((inst or {}).get("controlPort") or 0)
-            if ctrl_port:
-                tmp = Path(tempfile.gettempdir()) / f"mcuctl_emu_pt_{os.getpid()}.bin"
-                try:
-                    reply = emu_display.send_control(
-                        ctrl_port,
-                        f"read-region {hex(_PARTITION_TABLE_OFFSET)} {hex(len(blob))} {tmp}",
-                        timeout=10.0,
-                    )
-                    if reply.lower().startswith("ok") and tmp.is_file():
-                        got = tmp.read_bytes()
-                except Exception:
-                    pass
-                finally:
-                    try:
-                        tmp.unlink()
-                    except OSError:
-                        pass
-            if got is None:
-                dev = esp_emu.resolve_emu_device(dev)
-        if got is None:
+            try:
+                got = esp_emu.read_flash(dev, _PARTITION_TABLE_OFFSET, len(blob))
+            except (esp_emu.EmuError, OSError) as e:
+                result["deviceError"] = str(e)
+        else:
             base = _esptool_cmd(ns) + ["-b", str(ns.baud or 460800), "-p", dev]
             got = _read_device_partition_table(base, len(blob), _is_s2_rom_usb(ns))
         if got is None:
-            result["deviceError"] = "could not read the device's table"
+            result.setdefault("deviceError", "could not read the device's table")
         else:
             device_rows = parse_partition_table(got[: len(blob)])
             result["device"] = ns.device
