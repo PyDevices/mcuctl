@@ -362,8 +362,15 @@ def _fetch_sha256sums(tag: str, repo: str, dl_base: str) -> dict[str, str]:
     try:
         with _http_open(url, timeout=20.0) as resp:
             return _parse_sha256sums(resp.read().decode("utf-8", "replace"))
-    except Exception:
-        return {}
+    except Exception as e:
+        raise InstallError(f"could not read checksums from {url}: {e}") from e
+
+
+def _expected_sha256(sums: dict[str, str], archive_name: str, tag: str) -> str:
+    digest = sums.get(archive_name, "")
+    if not digest:
+        raise InstallError(f"SHA256SUMS of release {tag} has no entry for {archive_name}")
+    return digest
 
 
 def _download_file(
@@ -604,7 +611,7 @@ def ensure_installed(
             archive = tmp / archive_name
             log(f"downloading {archive_name}...")
             digest = _download_file(
-                url, archive, emu_sums.get(archive_name, ""), on_progress, archive_name
+                url, archive, _expected_sha256(emu_sums, archive_name, emu_tag), on_progress, archive_name
             )
             extract = tmp / "extract-emu"
             extract.mkdir()
@@ -624,7 +631,7 @@ def ensure_installed(
             archive = tmp / archive_name
             log(f"downloading {archive_name}...")
             digest = _download_file(
-                url, archive, relay_sums.get(archive_name, ""), on_progress, archive_name
+                url, archive, _expected_sha256(relay_sums, archive_name, relay_tag), on_progress, archive_name
             )
             extract = tmp / "extract-relay"
             extract.mkdir()
@@ -644,7 +651,7 @@ def ensure_installed(
             archive = tmp / archive_name
             log(f"downloading {archive_name}...")
             digest = _download_file(
-                url, archive, emu_sums.get(archive_name, ""), on_progress, archive_name
+                url, archive, _expected_sha256(emu_sums, archive_name, emu_tag), on_progress, archive_name
             )
             extract = tmp / "extract-wasm"
             extract.mkdir()
@@ -665,7 +672,7 @@ def ensure_installed(
             archive = tmp / archive_name
             log(f"downloading {archive_name}...")
             digest = _download_file(
-                url, archive, emu_sums.get(archive_name, ""), on_progress, archive_name
+                url, archive, _expected_sha256(emu_sums, archive_name, emu_tag), on_progress, archive_name
             )
             extract = tmp / "extract-examples"
             extract.mkdir()

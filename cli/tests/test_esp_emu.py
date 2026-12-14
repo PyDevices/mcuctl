@@ -14,6 +14,7 @@ import struct
 import tarfile
 import tempfile
 import unittest
+import urllib.error
 import urllib.request
 import zlib
 from pathlib import Path
@@ -161,6 +162,37 @@ class EmuInstallTests(unittest.TestCase):
                 with mock.patch.object(emu_install, "native_emu_supported", return_value=True):
                     with self.assertRaisesRegex(emu_install.InstallError, "does not run"):
                         emu_install.ensure_installed(["esp-emu"])
+
+    def test_install_refuses_a_download_it_cannot_verify(self):
+        archive = io.BytesIO()
+        script = b"#!/bin/sh\necho esp-emu 1.5.0\n"
+        with tarfile.open(fileobj=archive, mode="w:gz") as tf:
+            info = tarfile.TarInfo("esp-emu-1.5.0/esp-emu")
+            info.size, info.mode = len(script), 0o755
+            tf.addfile(info, io.BytesIO(script))
+
+        for sums in (None, b"# no digest for this platform\n"):
+            with self.subTest(sums=sums), tempfile.TemporaryDirectory() as td:
+
+                def fake_open(url, timeout=0.0, sums=sums):
+                    if url.endswith("SHA256SUMS"):
+                        if sums is None:
+                            raise urllib.error.URLError("timed out")
+                        return io.BytesIO(sums)
+                    resp = io.BytesIO(archive.getvalue())
+                    resp.headers = {"Content-Length": str(len(archive.getvalue()))}
+                    return resp
+
+                with (
+                    mock.patch.dict(os.environ, {"MCUCTL_EMU_DIR": td, "MCUCTL_ESP_EMU": ""}),
+                    mock.patch.object(
+                        emu_install, "native_emu_target", return_value="x86_64-unknown-linux-gnu"
+                    ),
+                    mock.patch.object(emu_install, "_http_open", side_effect=fake_open),
+                    self.assertRaisesRegex(emu_install.InstallError, "SHA256SUMS"),
+                ):
+                    emu_install.ensure_installed(["esp-emu"], version="1.5.0", force=True)
+                self.assertFalse((Path(td) / "bin" / "esp-emu").exists())
 
 
 class EmuFat32Tests(unittest.TestCase):
