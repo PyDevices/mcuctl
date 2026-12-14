@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.request
 import zlib
 from pathlib import Path
@@ -36,6 +37,28 @@ def _fake_esp_header(chip_id: int, flash_size_code: int = 4) -> bytes:
     return bytes(hdr)
 
 
+def _fake_app(chip_id: int, payload: bytes = b"", elf: bytes = b"") -> bytes:
+    """Build a one-segment app image whose descriptor records the SHA-256 of ``elf``."""
+    hdr = bytearray(_fake_esp_header(chip_id))
+    hdr[1] = 1
+    desc = bytearray(256)
+    desc[0:4] = b"\x32\x54\xcd\xab"
+    desc[144:176] = hashlib.sha256(elf).digest() if elf else bytes(32)
+    body = bytes(desc) + payload
+    image = bytes(hdr) + struct.pack("<II", 0x3C000020, len(body)) + body
+    return image + bytes(16 - len(image) % 16)
+
+
+def _fake_firmware(chip_id: int, payload: bytes = b"", elf: bytes = b"") -> bytes:
+    """Build a raw flash image: bootloader header, partition table and a factory app at 0x10000."""
+    off = int(firmware.esp32_flash_offset_for_family(firmware._MCU_BY_IMAGE_CHIP_ID[chip_id]), 16)
+    buf = bytearray(b"\xff" * (0x10000 - off))
+    buf[0:24] = _fake_esp_header(chip_id)
+    pt_at = 0x8000 - off
+    buf[pt_at : pt_at + 32] = _fake_partition_entry(0, 0, 0x10000, 0x600000, "factory")
+    return bytes(buf) + _fake_app(chip_id, payload, elf)
+
+
 def _fake_partition_entry(ptype: int, subtype: int, offset: int, size: int, name: str) -> bytes:
     b = bytearray(32)
     b[0:2] = b"\xaa\x50"
@@ -45,6 +68,19 @@ def _fake_partition_entry(ptype: int, subtype: int, offset: int, size: int, name
     enc = name.encode("ascii")[:16]
     b[12 : 12 + len(enc)] = enc
     return bytes(b)
+
+
+def _fake_littlefs(files: dict[str, bytes]) -> bytes:
+    """Build a LittleFS v2 image holding small ``files`` inline in its root."""
+    ops = [(0x0FF, 0, b"littlefs"), (0x201, 0, struct.pack("<6I", 0x20001, 4096, 2, 255, 1 << 20, 1022))]
+    for i, (name, data) in enumerate(files.items(), 1):
+        ops += [(0x001, i, name.encode()), (0x201, i, data)]
+    block, prev = bytearray(struct.pack("<I", 1)), 0xFFFFFFFF
+    for kind, ident, data in [*ops, (0x500, 0x3FF, bytes(4))]:
+        tag = kind << 20 | ident << 10 | len(data)
+        block += struct.pack(">I", tag ^ prev) + data
+        prev = tag
+    return bytes(block).ljust(8192, b"\xff")
 
 
 class EmuInstallTests(unittest.TestCase):
@@ -111,6 +147,91 @@ class EmuInstallTests(unittest.TestCase):
             ):
                 emu_install._download_file("https://example/a.tar.gz", dest, bad_sha)
 
+    @unittest.skipIf(os.name == "nt", "uses a shell script as the stand-in binary")
+    def test_install_replaces_a_binary_that_will_not_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "bin" / "esp-emu"
+            exe.parent.mkdir()
+            exe.write_bytes(b"\x7fELF truncated download")
+            exe.chmod(0o755)
+            archive = io.BytesIO()
+            script = b"#!/bin/sh\necho esp-emu 1.5.0\n"
+            with tarfile.open(fileobj=archive, mode="w:gz") as tf:
+                info = tarfile.TarInfo("esp-emu-1.5.0/esp-emu")
+                info.size, info.mode = len(script), 0o755
+                tf.addfile(info, io.BytesIO(script))
+
+            def fake_open(url, timeout=0.0):
+                if url.endswith("SHA256SUMS"):
+                    name = "esp-emu-1.5.0-x86_64-unknown-linux-gnu.tar.gz"
+                    body = f"{hashlib.sha256(archive.getvalue()).hexdigest()}  {name}\n".encode()
+                else:
+                    body = archive.getvalue()
+                resp = io.BytesIO(body)
+                resp.headers = {"Content-Length": str(len(body))}
+                return resp
+
+            with (
+                mock.patch.dict(os.environ, {"MCUCTL_EMU_DIR": td, "MCUCTL_ESP_EMU": ""}),
+                mock.patch.object(
+                    emu_install, "native_emu_target", return_value="x86_64-unknown-linux-gnu"
+                ),
+                mock.patch.object(emu_install, "resolve_latest_version", return_value="1.5.0"),
+                mock.patch.object(emu_install, "_http_open", side_effect=fake_open),
+            ):
+                self.assertFalse(emu_install.status()["espEmu"]["installed"])
+                res = emu_install.ensure_installed(["esp-emu"])
+            self.assertEqual(res["actions"], ["installed esp-emu 1.5.0"])
+            self.assertTrue(res["espEmu"]["installed"])
+            self.assertEqual(res["espEmu"]["version"], "1.5.0")
+
+    def test_missing_override_binary_is_an_error_not_a_silent_fallback(self):
+        with mock.patch.dict(os.environ, {"MCUCTL_ESP_EMU": "/nope/esp-emu"}):
+            with self.assertRaisesRegex(emu_install.InstallError, "MCUCTL_ESP_EMU"):
+                emu_install.find_esp_emu()
+        with mock.patch.dict(os.environ, {"MCUCTL_ESP_EMU_RELAY": "/nope/relay"}):
+            with self.assertRaisesRegex(emu_install.InstallError, "MCUCTL_ESP_EMU_RELAY"):
+                emu_install.find_esp_emu_relay()
+        with tempfile.TemporaryDirectory() as td:
+            broken = Path(td) / "esp-emu"
+            broken.write_bytes(b"not a program")
+            env = {"MCUCTL_EMU_DIR": td, "MCUCTL_ESP_EMU": str(broken)}
+            with mock.patch.dict(os.environ, env):
+                with mock.patch.object(emu_install, "native_emu_supported", return_value=True):
+                    with self.assertRaisesRegex(emu_install.InstallError, "does not run"):
+                        emu_install.ensure_installed(["esp-emu"])
+
+    def test_install_refuses_a_download_it_cannot_verify(self):
+        archive = io.BytesIO()
+        script = b"#!/bin/sh\necho esp-emu 1.5.0\n"
+        with tarfile.open(fileobj=archive, mode="w:gz") as tf:
+            info = tarfile.TarInfo("esp-emu-1.5.0/esp-emu")
+            info.size, info.mode = len(script), 0o755
+            tf.addfile(info, io.BytesIO(script))
+
+        for sums in (None, b"# no digest for this platform\n"):
+            with self.subTest(sums=sums), tempfile.TemporaryDirectory() as td:
+
+                def fake_open(url, timeout=0.0, sums=sums):
+                    if url.endswith("SHA256SUMS"):
+                        if sums is None:
+                            raise urllib.error.URLError("timed out")
+                        return io.BytesIO(sums)
+                    resp = io.BytesIO(archive.getvalue())
+                    resp.headers = {"Content-Length": str(len(archive.getvalue()))}
+                    return resp
+
+                with (
+                    mock.patch.dict(os.environ, {"MCUCTL_EMU_DIR": td, "MCUCTL_ESP_EMU": ""}),
+                    mock.patch.object(
+                        emu_install, "native_emu_target", return_value="x86_64-unknown-linux-gnu"
+                    ),
+                    mock.patch.object(emu_install, "_http_open", side_effect=fake_open),
+                    self.assertRaisesRegex(emu_install.InstallError, "SHA256SUMS"),
+                ):
+                    emu_install.ensure_installed(["esp-emu"], version="1.5.0", force=True)
+                self.assertFalse((Path(td) / "bin" / "esp-emu").exists())
+
 
 class EmuFat32Tests(unittest.TestCase):
     def test_builds_valid_fat32_with_lfn_and_subdirs(self):
@@ -155,6 +276,7 @@ class EmuDetectTests(unittest.TestCase):
                 buf[0:24] = _fake_esp_header(chip_ids[chip], flash_size_code=3)  # 8MB
                 pt_at = 0x8000 - off
                 buf[pt_at : pt_at + 32] = _fake_partition_entry(0, 0, 0x10000, 0x200000, "factory")
+                buf = buf[: 0x10000 - off] + _fake_app(chip_ids[chip])
                 raw_bin.write_bytes(buf)
 
                 det = emu_detect.inspect_firmware(raw_bin)
@@ -191,6 +313,53 @@ class EmuDetectTests(unittest.TestCase):
             cosim.write_text(json.dumps({"parts": {"btn": {"module": "pushbutton.wasm"}}}), "utf-8")
             det2 = emu_detect.inspect_firmware(fw)
             self.assertEqual(det2.cosim_board_path, str(cosim.resolve()))
+
+    def test_images_that_cannot_boot_are_refused(self):
+        chip_ids = {v: k for k, v in firmware._MCU_BY_IMAGE_CHIP_ID.items()}
+        for chip in ("esp32s3", "esp32", "esp32p4"):
+            good = _fake_firmware(chip_ids[chip], b"x" * 40000)
+            app_at = 0x10000 - int(firmware.esp32_flash_offset_for_family(chip), 16)
+            cases = {
+                "before the partition table": (good[:0x3000], "before the end of the partition table"),
+                "before the app": (good[:app_at], "no app at 0x10000"),
+                "inside the app": (good[:-30000], r"app at 0x10000 needs \d+ more bytes"),
+                "an app on its own": (good[app_at:], "app image on its own"),
+            }
+            with tempfile.TemporaryDirectory() as td:
+                fw = Path(td) / "fw.bin"
+                fw.write_bytes(good)
+                self.assertEqual(emu_detect.inspect_firmware(fw).chip, chip)
+                for label, (blob, message) in cases.items():
+                    with self.subTest(chip=chip, cut=label):
+                        fw.write_bytes(blob)
+                        with self.assertRaisesRegex(ValueError, message):
+                            emu_detect.inspect_firmware(fw)
+
+    def test_sibling_elf_must_be_the_one_the_app_was_built_from(self):
+        chip_ids = {v: k for k, v in firmware._MCU_BY_IMAGE_CHIP_ID.items()}
+        ours, other = b"\x7fELF ours", b"\x7fELF other esp_psram"
+        with tempfile.TemporaryDirectory() as td:
+            fw = Path(td) / "board.bin"
+            fw.write_bytes(_fake_firmware(chip_ids["esp32s3"], elf=ours))
+            stray = Path(td) / "another-board.elf"
+            stray.write_bytes(other)
+            (Path(td) / "firmware.elf").write_bytes(other)
+            det = emu_detect.inspect_firmware(fw)
+            self.assertIsNone(det.elf_path)
+            self.assertIsNone(det.psram_size)
+
+            stray.write_bytes(ours)
+            self.assertEqual(emu_detect.inspect_firmware(fw).elf_path, str(stray.resolve()))
+
+    def test_psram_default_does_not_grow_with_the_image(self):
+        chip_ids = {v: k for k, v in firmware._MCU_BY_IMAGE_CHIP_ID.items()}
+        with tempfile.TemporaryDirectory() as td:
+            fw = Path(td) / "fw.bin"
+            for chip in ("esp32s3", "esp32c5"):
+                for size in (1000, 4 * 1024 * 1024):
+                    with self.subTest(chip=chip, size=size):
+                        fw.write_bytes(_fake_firmware(chip_ids[chip], b"esp_psram" + bytes(size)))
+                        self.assertEqual(emu_detect.inspect_firmware(fw).psram_size, "8M")
 
     def test_generic_ast_scanner_extracts_display_camera_i2c_sd_and_wifi_without_leaking_pw(self):
         cfg = emu_detect.DetectedConfig(
@@ -254,11 +423,13 @@ class EmuDisplayTests(unittest.TestCase):
 
     def test_spi_lcd_model_renders_pixels(self):
         lcd = emu_display._SpiLcdModel(dc_pin=9)
-        # CASET 0..1, RASET 0..0, RAMWR, 2 pixels (red 0xF800, blue 0x001F)
+        # INVON suits the panel's glass and leaves the picture alone
+        lcd.transfer({3: bytes([0x21]), 5: 0})
+        # CASET 35..36, RASET 1..1, RAMWR, 2 pixels (red 0xF800, blue 0x001F)
         lcd.transfer({3: bytes([0x2A]), 5: 0})
-        lcd.transfer({3: bytes([0, 0, 0, 1]), 5: 1 << 9})
+        lcd.transfer({3: bytes([0, 35, 0, 36]), 5: 1 << 9})
         lcd.transfer({3: bytes([0x2B]), 5: 0})
-        lcd.transfer({3: bytes([0, 0, 0, 0]), 5: 1 << 9})
+        lcd.transfer({3: bytes([0, 1, 0, 1]), 5: 1 << 9})
         lcd.transfer({3: bytes([0x2C]), 5: 0})
         done = lcd.transfer({3: bytes([0xF8, 0x00, 0x00, 0x1F]), 5: 1 << 9})
         self.assertTrue(done)
@@ -399,7 +570,8 @@ class EspEmuCoreTests(unittest.TestCase):
             buf = bytearray(b"\xff" * 0x30000)
             buf[0x2000 : 0x2000 + len(hdr)] = hdr
             buf[0x8000 : 0x8000 + len(pt)] = pt
-            buf[0x10000 : 0x10000 + 20] = b"esp_hosted_sdio_drv\x00"
+            app = _fake_app(0x0012, b"esp_hosted_sdio_drv\x00")
+            buf[0x10000 : 0x10000 + len(app)] = app
             p4_fw.write_bytes(bytes(buf))
             det = emu_detect.inspect_firmware(p4_fw)
             self.assertTrue(det.uses_esp_hosted)
@@ -410,6 +582,8 @@ class EspEmuCoreTests(unittest.TestCase):
             buf2 = bytearray(b"\xff" * 0x30000)
             buf2[0x2000 : 0x2000 + len(hdr2)] = hdr2
             buf2[0x8000 : 0x8000 + len(pt)] = pt
+            app2 = _fake_app(0x0020)
+            buf2[0x10000 : 0x10000 + len(app2)] = app2
             s31_fw.write_bytes(bytes(buf2))
             det2 = emu_detect.inspect_firmware(s31_fw)
             self.assertFalse(det2.uses_esp_hosted)
@@ -649,6 +823,102 @@ class EspEmuCoreTests(unittest.TestCase):
         self.assertEqual(cfg_mpy.i2c_buses, {1: (8, 7)})
         self.assertIn("1:0x45", cfg_mpy.i2c_devs)
         self.assertIn("1:0x38", cfg_mpy.i2c_devs)
+
+    def test_usb_only_console_detected_from_the_interpreter(self) -> None:
+        def console(chip: str, blob: bytes) -> str:
+            cfg = emu_detect.DetectedConfig(
+                firmware_path="fw.bin", chip=chip, bootloader_offset=0, needs_padding=False, flash_size_bytes=8 << 20
+            )
+            emu_detect._scan_binary_hints(blob, cfg)
+            return cfg.console
+
+        mp = b"MicroPython v1.30.0\x00"
+        cp = b"Adafruit CircuitPython 11.0.0\x00"
+        self.assertEqual(console("esp32c5", mp), "usb-jtag")
+        self.assertEqual(console("esp32c5", mp + b"UART(%d) is the REPL UART\x00"), "auto")
+        self.assertEqual(console("esp32s3", mp + b"Board CDC\x00"), "usb-cdc")
+        self.assertEqual(console("esp32s3", cp + b"usb_cdc\x00"), "usb-cdc")
+        self.assertEqual(console("esp32p4", cp), "usb-jtag")
+        # The original ESP32 has no USB, and naming CircuitPython doesn't make it one.
+        self.assertEqual(console("esp32", cp), "auto")
+        self.assertEqual(console("esp32c3", mp + b"REPL UART\x00CircuitPython\x00"), "auto")
+
+    def test_usb_console_taken_off_uart_tcp(self) -> None:
+        cfg = emu_detect.DetectedConfig(
+            firmware_path="fw.bin", chip="esp32c5", bootloader_offset=0x2000, needs_padding=False, flash_size_bytes=8 << 20
+        )
+        self.assertFalse(esp_emu._uses_usb_console(cfg, []))
+        self.assertTrue(esp_emu._uses_usb_console(cfg, ["--console", "usb-jtag"]))
+        cfg.console = "usb-cdc"
+        self.assertTrue(esp_emu._uses_usb_console(cfg, []))
+        self.assertFalse(esp_emu._uses_usb_console(cfg, ["--console=uart0"]))
+        self.assertFalse(esp_emu._uses_usb_console(cfg, ["--uart-tcp", "5555"]))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
+    def test_usb_console_is_served_on_the_uart_port(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fifos = esp_emu._make_console_fifos(Path(td))
+            log = Path(td) / "console.log"
+            echo = "import os\nos.write(1, b'boot\\n')\nwhile True: os.write(1, os.read(0, 99).upper())"
+            proc = esp_emu._spawn_detached([sys.executable, "-c", echo], log, fifos=fifos)
+            port = esp_emu._alloc_port()
+            srv = emu_display.EmuDisplayServer(
+                name="usb", chip="esp32c5", engine="native", display_port=0, uart_port=port,
+                stdin_fifo=fifos[0], stdout_fifo=fifos[1], console_log=log,
+            )
+            srv.start()
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+                    s.sendall(b"hello")
+                    got = b""
+                    while b"HELLO" not in got:
+                        chunk = s.recv(99)
+                        self.assertTrue(chunk, got)
+                        got += chunk
+                self.assertEqual(log.read_bytes(), b"boot\nHELLO")
+            finally:
+                proc.kill()
+                proc.wait()
+                srv.stop()
+
+    def test_bus_settings_unpacked_from_a_dict_are_detected(self) -> None:
+        for settings in ("dict(command=19, chip_select=18)", "{'command': 19, 'chip_select': 18}"):
+            with self.subTest(settings=settings):
+                cfg = emu_detect.DetectedConfig(
+                    firmware_path="fw.bin", chip="esp32p4", bootloader_offset=0, needs_padding=False,
+                    flash_size_bytes=8 << 20,
+                )
+                src = f"kw = {settings}\ndisplay_bus = SPIBus(dma=32768, **kw)\n"
+                emu_detect.scan_python_sources({"/board_config.py": src}, cfg)
+                self.assertEqual((cfg.lcd_cs, cfg.lcd_dc), (18, 19))
+
+    def test_chip_with_fixed_i2c_addresses_is_detected(self) -> None:
+        cfg = emu_detect.DetectedConfig(
+            firmware_path="fw.bin", chip="esp32s3", bootloader_offset=0, needs_padding=False, flash_size_bytes=8 << 20
+        )
+        src = "i2c = I2C(1, sda=Pin(8), scl=Pin(9))\nio_expander = CH422G(i2c, initial=223)\n"
+        emu_detect.scan_python_sources({"/board_config.py": src}, cfg)
+        self.assertEqual(cfg.i2c_devs, ["1:0x23", "1:0x24", "1:0x26", "1:0x38"])
+
+    def test_board_config_saved_on_an_earlier_run_is_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fw = Path(td) / "fw.bin"
+            fw.write_bytes(_fake_firmware(18, b"esp_lcd_new_panel_dpi"))
+            flash = Path(td) / "flash.bin"
+            esp_emu.prepare_flash_image(
+                fw, flash, bootloader_offset=0x2000, needs_padding=True, flash_size_bytes=8 << 20
+            )
+            detected = emu_detect.inspect_firmware(fw)
+            self.assertIsNone(detected.lcd_cs)
+            self.assertEqual(detected.display_kind, "dsi")
+            with open(flash, "r+b") as f:
+                f.seek(detected.vfs_offset)
+                f.write(_fake_littlefs({"board_config.py": b"display_bus = SPIBus(command=13, chip_select=10)\n"}))
+            self.assertIsNone(emu_detect.inspect_firmware(fw).lcd_cs)
+            detected = emu_detect.inspect_firmware(fw, working_flash=flash)
+            self.assertEqual((detected.lcd_cs, detected.lcd_dc), (10, 13))
+            self.assertEqual(detected.vfs_files_scanned, ["/board_config.py"])
+            self.assertEqual(detected.display_kind, "spi")
 
     def test_dual_usb_phy_console_autodetection(self) -> None:
         p4_dual = emu_detect.DetectedConfig(

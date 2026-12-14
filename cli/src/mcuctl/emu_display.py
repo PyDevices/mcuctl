@@ -200,7 +200,11 @@ _MAX_LCD_SIDE = 512
 
 
 class _SpiLcdModel:
-    """Minimal ST7789 / ILI9341 / QSPI panel framebuffer tracker."""
+    """Minimal ST7789 / ILI9341 / QSPI panel framebuffer tracker.
+
+    Inversion (INVON, INVOFF) is ignored. A driver turns it on for glass that shows
+    colours inverted, so the colours it sends are the ones a viewer sees.
+    """
 
     def __init__(self, dc_pin: Optional[int]) -> None:
         self.dc_pin = dc_pin
@@ -214,10 +218,20 @@ class _SpiLcdModel:
         self.xs, self.xe = 0, _MAX_LCD_SIDE - 1
         self.ys, self.ye = 0, _MAX_LCD_SIDE - 1
         self.x = self.y = 0
-        self.width = self.height = 0
-        self.inverted = False
+        # The part of the controller's memory drawn on so far. Many panels are narrower
+        # than the memory and start partway in, as a 170 pixel ST7789 does at column 35.
+        self.left = self.top = _MAX_LCD_SIDE
+        self.right = self.bottom = 0
         self.odd = b""
         self.windows = 0
+
+    @property
+    def width(self) -> int:
+        return max(0, self.right - self.left)
+
+    @property
+    def height(self) -> int:
+        return max(0, self.bottom - self.top)
 
     def transfer(self, t: dict[int, Any]) -> bool:
         before = self.windows
@@ -255,10 +269,6 @@ class _SpiLcdModel:
         elif c == 0x2C:
             self.x, self.y = self.xs, self.ys
             self.odd = b""
-        elif c == 0x21:
-            self.inverted = True
-        elif c == 0x20:
-            self.inverted = False
 
     def _data(self, tx: bytes) -> None:
         if self.cmd in (0x2C, 0x3C):
@@ -277,20 +287,22 @@ class _SpiLcdModel:
         buf = self.odd + tx
         n = len(buf) & ~1
         self.odd = buf[n:]
-        fb, inv = self.fb, self.inverted
+        fb = self.fb
         for i in range(0, n, 2):
             p = (buf[i] << 8) | buf[i + 1]
-            if inv:
-                p ^= 0xFFFF
             if self.x < _MAX_LCD_SIDE and self.y < _MAX_LCD_SIDE:
                 o = (self.y * _MAX_LCD_SIDE + self.x) * 3
                 fb[o] = ((p >> 8) & 0xF8) | (p >> 13)
                 fb[o + 1] = ((p >> 3) & 0xFC) | ((p >> 9) & 0x3)
                 fb[o + 2] = ((p << 3) & 0xF8) | ((p >> 2) & 0x7)
-                if self.x >= self.width:
-                    self.width = self.x + 1
-                if self.y >= self.height:
-                    self.height = self.y + 1
+                if self.x < self.left:
+                    self.left = self.x
+                if self.x >= self.right:
+                    self.right = self.x + 1
+                if self.y < self.top:
+                    self.top = self.y
+                if self.y >= self.bottom:
+                    self.bottom = self.y + 1
             self.x += 1
             if self.x > self.xe:
                 self.x = self.xs
@@ -305,7 +317,7 @@ class _SpiLcdModel:
             return 0, 0, b""
         out = bytearray(w * h * 3)
         for y in range(h):
-            src = y * _MAX_LCD_SIDE * 3
+            src = ((self.top + y) * _MAX_LCD_SIDE + self.left) * 3
             dst = y * w * 3
             out[dst : dst + w * 3] = self.fb[src : src + w * 3]
         return w, h, bytes(out)
@@ -496,8 +508,8 @@ class HardwareDisplayCapture:
 # UART TCP <-> WebSocket bridge (used when running esp-emu-wasm on Windows)
 # ---------------------------------------------------------------------------
 
-class WasmUartBridge:
-    """Loopback TCP UART server bridged to the WASM emulator page over WebSocket."""
+class UartBridge:
+    """Loopback TCP serial port whose other end is the WASM page or a USB console."""
 
     def __init__(self, uart_port: int) -> None:
         self.uart_port = uart_port
@@ -616,6 +628,40 @@ class WasmUartBridge:
                     client.close()
                 except OSError:
                     pass
+
+
+class StdioConsole:
+    """Serves the emulator's stdin and stdout as the instance's serial port.
+
+    ``esp-emu --uart-tcp`` carries UART0 alone. A console on USB Serial/JTAG or USB
+    CDC is only on the emulator's stdin and stdout, which are FIFOs here.
+    """
+
+    def __init__(self, bridge: UartBridge, stdin_fifo: Path, stdout_fifo: Path, log_path: Path) -> None:
+        self._bridge = bridge
+        # Opened for both directions, so neither end sees EOF while the other is closed.
+        self._stdin = os.open(stdin_fifo, os.O_RDWR)
+        self._stdout = os.open(stdout_fifo, os.O_RDWR)
+        self._log_path = log_path
+
+    def start(self) -> None:
+        self._bridge.attach_ws(self._write)
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _write(self, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(self._stdin, view) :]
+
+    def _pump(self) -> None:
+        with open(self._log_path, "ab", buffering=0) as log:
+            while True:
+                try:
+                    data = os.read(self._stdout, 4096)
+                except OSError:
+                    return
+                log.write(data)
+                self._bridge.push_from_wasm(data)
 
 
 # ---------------------------------------------------------------------------
@@ -1649,6 +1695,9 @@ class EmuDisplayServer:
         sd_path: Optional[Path] = None,
         wasm_www: Optional[Path] = None,
         wasm_config: Optional[dict[str, Any]] = None,
+        stdin_fifo: Optional[Path] = None,
+        stdout_fifo: Optional[Path] = None,
+        console_log: Optional[Path] = None,
     ) -> None:
         self.name = name
         self.chip = chip
@@ -1678,7 +1727,14 @@ class EmuDisplayServer:
             if cosim_port
             else None
         )
-        self.uart_bridge = WasmUartBridge(uart_port) if (engine == "wasm" and uart_port) else None
+        self.stdio_console: Optional[StdioConsole] = None
+        stdio = stdin_fifo is not None and stdout_fifo is not None and console_log is not None
+        self.uart_bridge = (
+            UartBridge(uart_port) if uart_port and (engine == "wasm" or stdio) else None
+        )
+        if stdio and self.uart_bridge is not None:
+            assert stdin_fifo and stdout_fifo and console_log
+            self.stdio_console = StdioConsole(self.uart_bridge, stdin_fifo, stdout_fifo, console_log)
 
         self._wasm_ready_event = threading.Event()
         if engine != "wasm":
@@ -1764,6 +1820,8 @@ class EmuDisplayServer:
             self.capture.start()
         if self.uart_bridge is not None:
             self.uart_bridge.start()
+        if self.stdio_console is not None:
+            self.stdio_console.start()
 
         owner = self
 
@@ -2119,6 +2177,9 @@ def run_display_daemon(config_json: Path) -> None:
         sd_path=Path(cfg["sdPath"]) if cfg.get("sdPath") else None,
         wasm_www=Path(cfg["wasmWww"]) if cfg.get("wasmWww") else None,
         wasm_config=cfg.get("wasmConfig"),
+        stdin_fifo=Path(cfg["stdinFifo"]) if cfg.get("stdinFifo") else None,
+        stdout_fifo=Path(cfg["stdoutFifo"]) if cfg.get("stdoutFifo") else None,
+        console_log=Path(cfg["consoleLog"]) if cfg.get("consoleLog") else None,
     )
     srv.start()
     parent_pid = int(cfg.get("watchPid") or 0)

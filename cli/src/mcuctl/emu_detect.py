@@ -13,6 +13,7 @@ artifacts on disk — with no hard-coded board names or per-board tables.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import struct
 from dataclasses import dataclass, field
@@ -51,6 +52,13 @@ _FLASH_SIZE_CODE_BYTES = {
     6: 64 * 1024 * 1024,
     7: 128 * 1024 * 1024,
 }
+
+
+#: First word of the descriptor that follows an app's first segment header.
+_APP_DESC_MAGIC = b"\x32\x54\xcd\xab"
+
+#: End of the first entry in the partition table at flash 0x8000.
+_PARTITION_TABLE_END = 0x8020
 
 
 @dataclass
@@ -412,6 +420,32 @@ def _kwarg(call: ast.Call, *names: str) -> Optional[ast.AST]:
     return None
 
 
+def _inline_unpacked_kwargs(tree: ast.Module) -> None:
+    """Write out ``f(**settings)`` where ``settings`` is a dict of keywords in this file."""
+    dicts: dict[str, list[ast.keyword]] = {}
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
+            continue
+        value = node.value
+        if isinstance(value, ast.Call) and _call_name(value.func) == "dict" and not value.args:
+            dicts[node.targets[0].id] = value.keywords
+        elif isinstance(value, ast.Dict):
+            dicts[node.targets[0].id] = [
+                ast.keyword(arg=k.value, value=v)
+                for k, v in zip(value.keys, value.values)
+                if isinstance(k, ast.Constant) and isinstance(k.value, str)
+            ]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            node.keywords = [
+                inlined
+                for kw in node.keywords
+                for inlined in (
+                    dicts.get(kw.value.id, [kw]) if kw.arg is None and isinstance(kw.value, ast.Name) else [kw]
+                )
+            ]
+
+
 def _mpy_read_uint(data: bytes, pos: int) -> tuple[int, int]:
     val = 0
     while True:
@@ -472,6 +506,11 @@ def _mpy_prelude_opcodes_offset(bc: bytes) -> int:
     for _ in range(1 + a + k):
         _, ip = _mpy_read_uint(bc, ip)
     return arg_start + i + c
+
+
+# Chips that answer at fixed addresses, so their drivers are never passed one. The
+# CH422G expander is addressed by command: 0x23, 0x24 and 0x38 write, 0x26 reads.
+_FIXED_I2C_ADDRS = {"ch422g": (0x23, 0x24, 0x26, 0x38)}
 
 
 def _merge_i2c_devs(found: list[tuple[int, int]], cfg: DetectedConfig) -> None:
@@ -653,6 +692,10 @@ def _scan_mpy_v6_bytecode(data: bytes, cfg: DetectedConfig) -> None:
                             bus_v = kws.get("i2c") or kws.get("bus") or kws.get("i2c_bus") or (pos_args[0] if pos_args else None)
                             port = int(bus_v[1]) if bus_v and bus_v[0] == "i2c_bus" else _default_port()
                             found_i2c_devs.append((port, addr))
+                    elif short_low in _FIXED_I2C_ADDRS:
+                        bus_v = kws.get("i2c") or kws.get("bus") or (pos_args[0] if pos_args else None)
+                        port = int(bus_v[1]) if bus_v and bus_v[0] == "i2c_bus" else _default_port()
+                        found_i2c_devs.extend((port, addr) for addr in _FIXED_I2C_ADDRS[short_low])
                 stack.append(pushed)
             elif op in (0x35, 0x37) and arg is not None:  # CALL_*_VAR_KW
                 n_pos = arg & 0xFF
@@ -744,6 +787,7 @@ def scan_python_sources(sources: dict[str, str], cfg: DetectedConfig) -> None:
             tree = ast.parse(text, filename=path)
         except SyntaxError:
             continue
+        _inline_unpacked_kwargs(tree)
         trees.append((path, tree))
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
@@ -890,6 +934,10 @@ def scan_python_sources(sources: dict[str, str], cfg: DetectedConfig) -> None:
                     elif _int_const(_kwarg(node, "i2c_port", "i2c_id"), env) is not None:
                         port = int(_int_const(_kwarg(node, "i2c_port", "i2c_id"), env) or 0)
                     found_i2c_devs.append((port, addr))
+            elif short_low in _FIXED_I2C_ADDRS:
+                bus_arg = _kwarg(node, "i2c", "bus") or (node.args[0] if node.args else None)
+                port = i2c_vars.get(bus_arg.id, 0) if isinstance(bus_arg, ast.Name) else 0
+                found_i2c_devs.extend((port, addr) for addr in _FIXED_I2C_ADDRS[short_low])
 
             # Wi-Fi credentials in boot.py: wlan.connect(ssid, password)
             if is_boot and short_low == "connect" and len(node.args) >= 1:
@@ -944,18 +992,95 @@ def _parse_header_at(head: bytes, offset: int) -> tuple[str, int]:
     return chip, flash_bytes
 
 
-def _find_sibling_elf(fw: Path) -> Optional[Path]:
+def _read_at(fw: Path, offset: int, size: int) -> bytes:
+    with open(fw, "rb") as f:
+        f.seek(offset)
+        return f.read(size)
+
+
+def _app_image_end(fw: Path, start: int, file_size: int) -> int:
+    """File offset where the app image at ``start`` ends, or -1 if there is none.
+
+    The result is past ``file_size`` when the file stops partway through the app.
+    """
+    head = _read_at(fw, start, 24)
+    if head[:1] != b"\xe9":
+        return -1
+    if len(head) < 24:
+        return start + 24
+    pos = start + 24
+    for _ in range(head[1]):
+        seg = _read_at(fw, pos, 8)
+        if len(seg) < 8:
+            return max(pos + 8, file_size + 1)
+        pos += 8 + int.from_bytes(seg[4:8], "little")
+    # One checksum byte ends a 16-byte block; an appended SHA-256 may follow.
+    end = start + ((pos - start) // 16 + 1) * 16
+    return end + (32 if head[23] == 1 else 0)
+
+
+def _check_bootable(
+    fw: Path, file_size: int, image_origin: int, partitions: list[dict[str, Any]]
+) -> None:
+    """Reject an image that names a chip but can't boot.
+
+    Raises:
+        ValueError: If the file is an app on its own, stops short of its partition
+            table or its app, or holds no app in any app partition.
+    """
+    if _read_at(fw, 0x20, 4) == _APP_DESC_MAGIC:
+        raise ValueError(
+            f"{fw.name} is an app image on its own, with no bootloader or partition table; "
+            "use the full firmware image for the board"
+        )
+    if file_size + image_origin < _PARTITION_TABLE_END:
+        raise ValueError(
+            f"{fw.name} is cut short: it ends at {file_size + image_origin:#x} in flash, "
+            "before the end of the partition table"
+        )
+    apps = [
+        int(row.get("offset", 0))
+        for row in partitions
+        if str(row.get("type", "")).lower() in ("app", "0")
+    ]
+    found = False
+    for offset in apps:
+        start = offset - image_origin
+        end = _app_image_end(fw, start, file_size) if 0 <= start < file_size else -1
+        if end > file_size:
+            raise ValueError(
+                f"{fw.name} is cut short: its app at {offset:#x} needs {end - file_size} more bytes"
+            )
+        found = found or end >= 0
+    if apps and not found:
+        raise ValueError(
+            f"{fw.name} has no app at {', '.join(hex(a) for a in apps)}, where its partition "
+            "table expects one; the file may be cut short"
+        )
+
+
+def _app_elf_sha256(fw: Path, app_start: int) -> Optional[bytes]:
+    """SHA-256 of the ELF the app at ``app_start`` was made from, or None if not recorded."""
+    desc = _read_at(fw, app_start + 0x20, 176)
+    if len(desc) < 176 or desc[:4] != _APP_DESC_MAGIC or not any(desc[144:]):
+        return None
+    return desc[144:]
+
+
+def _find_sibling_elf(fw: Path, wanted_sha256: Optional[bytes]) -> Optional[Path]:
+    """The ELF beside ``fw`` that it was built from, or None.
+
+    When the app records its ELF's digest only that ELF is returned. Without
+    one, a file with the firmware's own name or a build's usual name is taken.
+    """
     parent = fw.parent
-    for cand in (
-        fw.with_suffix(".elf"),
-        parent / "micropython.elf",
-        parent / "firmware.elf",
-    ):
-        if cand.is_file():
+    named = [fw.with_suffix(".elf"), parent / "micropython.elf", parent / "firmware.elf"]
+    if wanted_sha256 is None:
+        return next((p for p in named if p.is_file()), None)
+    others = sorted(p for p in parent.glob("*.elf") if p not in named)
+    for cand in [*named, *(others if len(others) == 1 else [])]:
+        if cand.is_file() and hashlib.sha256(cand.read_bytes()).digest() == wanted_sha256:
             return cand
-    elfs = sorted(p for p in parent.glob("*.elf") if p.is_file())
-    if len(elfs) == 1:
-        return elfs[0]
     return None
 
 
@@ -999,9 +1124,9 @@ def _scan_binary_hints(blob: bytes, cfg: DetectedConfig) -> None:
         if has_psram:
             if cfg.chip in ("esp32p4", "esp32s31"):
                 cfg.psram_size = "32M" if (has_xip or len(blob) > 3 * 1024 * 1024) else "16M"
-            elif cfg.chip in ("esp32s3", "esp32c5"):
-                cfg.psram_size = "16M" if len(blob) > 3 * 1024 * 1024 else "8M"
-            elif cfg.chip == "esp32":
+            elif cfg.chip in ("esp32", "esp32s3", "esp32c5"):
+                # An image doesn't record its board's size. 8 MB is the common fit;
+                # --psram-size names another.
                 cfg.psram_size = "8M"
 
     if not cfg.display_kind and (
@@ -1023,21 +1148,35 @@ def _scan_binary_hints(blob: bytes, cfg: DetectedConfig) -> None:
     ):
         cfg.console = "uart0"
 
+    if cfg.console == "auto" and cfg.chip != "esp32":
+        # Both tests name text only the interpreter itself has, since a frozen
+        # library in one can mention the other.
+        if b"Adafruit CircuitPython " in blob:
+            cfg.console = "usb-cdc" if b"usb_cdc" in blob else "usb-jtag"
+        elif b"MicroPython v" in blob and b"REPL UART" not in blob:
+            # machine.UART refuses to take the REPL's UART, with a message naming it,
+            # only in builds that have one.
+            cfg.console = "usb-cdc" if b"Board CDC" in blob else "usb-jtag"
+
 
 def inspect_firmware(
     firmware_path: Path,
     *,
     chip_override: str = "",
     elf_override: Optional[Path] = None,
+    working_flash: Optional[Path] = None,
 ) -> DetectedConfig:
     """Inspect a firmware ``.bin`` (plus optional sibling ELF/board files and LittleFS).
 
     Accepts both offset-0 merged flash images (with leading ``0xFF`` padding up to
     the bootloader) and raw flashable images whose bootloader starts at byte 0.
 
+    ``working_flash`` is an offset-0 flash image already run from this firmware. Its
+    LittleFS is read instead of the firmware's, so files saved there count.
+
     Raises:
-        ValueError: If the file cannot be read, is not an ESP32 image, or targets
-            an unsupported chip.
+        ValueError: If the file cannot be read, is not an ESP32 image, is cut
+            short, or targets an unsupported chip.
     """
     fw = Path(firmware_path).expanduser().resolve()
     if not fw.is_file():
@@ -1094,6 +1233,7 @@ def inspect_firmware(
     image_origin = bootloader_offset if needs_padding else 0
     pt_blob = firmware.partition_table_from_image(fw, image_origin)
     partitions = firmware.parse_partition_table(pt_blob) if pt_blob else []
+    _check_bootable(fw, file_size, image_origin, partitions)
 
     max_extent = file_size + (bootloader_offset if needs_padding else 0)
     max_part_end = 0
@@ -1126,7 +1266,13 @@ def inspect_firmware(
             vfs_offset = aligned
             vfs_size = flash_size_bytes - aligned
 
-    elf = elf_override.expanduser().resolve() if elf_override else _find_sibling_elf(fw)
+    if elf_override:
+        elf: Optional[Path] = elf_override.expanduser().resolve()
+    else:
+        in_file = app_offset >= image_origin and app_offset > 0
+        elf = _find_sibling_elf(
+            fw, _app_elf_sha256(fw, app_offset - image_origin) if in_file else None
+        )
     cosim_board = _find_sibling_cosim_board(fw)
     efuse = _find_sibling_efuse(fw)
 
@@ -1164,14 +1310,18 @@ def inspect_firmware(
             except OSError:
                 pass
 
+    # What the app could drive is a guess; what the board files drive isn't.
+    display_guess, cfg.display_kind = cfg.display_kind, ""
+
     # Inspect LittleFS v2 VFS partition (if populated) for board_config / board_peripherals / boot.py.
-    if vfs_offset and vfs_size and vfs_offset >= image_origin:
-        file_vfs_off = vfs_offset - image_origin
-        if file_vfs_off + _LFS_BLOCK_SIZE * 2 <= file_size:
+    vfs_image, vfs_origin = (working_flash, 0) if working_flash else (fw, image_origin)
+    if vfs_offset and vfs_size and vfs_offset >= vfs_origin:
+        file_vfs_off = vfs_offset - vfs_origin
+        if file_vfs_off + _LFS_BLOCK_SIZE * 2 <= vfs_image.stat().st_size:
             try:
-                with open(fw, "rb") as f:
+                with open(vfs_image, "rb") as f:
                     f.seek(file_vfs_off)
-                    vfs_blob = f.read(min(vfs_size, file_size - file_vfs_off))
+                    vfs_blob = f.read(vfs_size)
                 reader = LittleFSReader(vfs_blob)
                 if reader.valid:
                     sources: dict[str, str] = {}
@@ -1208,6 +1358,8 @@ def inspect_firmware(
                         cfg.vfs_files_scanned.append("/settings.toml")
             except OSError:
                 pass
+
+    cfg.display_kind = cfg.display_kind or display_guess
 
     # On ESP32-P4 builds with ESP-Hosted, the firmware probes SDMMC slot 1 for the
     # radio co-processor, so pin microSD to slot 0 unless the board files specify otherwise.
