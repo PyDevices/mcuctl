@@ -712,7 +712,7 @@ class EspEmuCoreTests(unittest.TestCase):
         html = emu_display._VIEWER_HTML
         self.assertIn("uartRxQueue", html)
         self.assertIn("feedUartRx", html)
-        self.assertIn("RX_PACE_CYCLES = 1500000", html)
+        self.assertIn("rxCyclesSinceFeed >= rxPaceCycles", html)
         self.assertIn("0x300a", html)
 
     def test_wasm_viewer_follows_uart0_when_two_consoles_answer(self) -> None:

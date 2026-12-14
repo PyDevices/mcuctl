@@ -1012,6 +1012,23 @@ function parseI2cDevs(specs, i2cBuses) {
   return map;
 }
 
+// A hidden or minimised page gets its timers slowed to one a second or less,
+// which would stall the emulator with it. A worker's timers keep their pace.
+const timerWorker = new Worker(URL.createObjectURL(new Blob([
+  "onmessage = (e) => setTimeout(() => postMessage(e.data.id), e.data.ms);",
+], { type: "text/javascript" })));
+const timerCalls = new Map();
+let timerId = 0;
+timerWorker.onmessage = (e) => {
+  const fn = timerCalls.get(e.data);
+  timerCalls.delete(e.data);
+  if (fn) fn();
+};
+function steadyTimeout(fn, ms) {
+  timerCalls.set(++timerId, fn);
+  timerWorker.postMessage({ id: timerId, ms });
+}
+
 async function startWasm(st) {
   const appendLog = (txt) => {
     if (!txt) return;
@@ -1341,19 +1358,24 @@ async function startWasm(st) {
 
     // Bridge UART0 <-> loopback TCP port via WebSocket
     const uartRxQueue = [];
-    const RX_PACE_CYCLES = 1500000;
+    // 64 bytes each 5.6 ms of the chip's time is 115200 baud, and leaves its
+    // 128-byte FIFO half empty while the UART driver catches up.
+    const RX_CHUNK = 64;
+    const RX_CHUNK_US = 5600;
+    let rxPaceCycles = 0;
     const PROMPT_SETTLE_CYCLES = 20000000;
-    let rxCyclesSinceFeed = RX_PACE_CYCLES;
+    let rxCyclesSinceFeed = 0;
     const feedUartRx = () => {
       if (!uartRxQueue.length || typeof emu.uart_input !== "function") return;
       const head = uartRxQueue[0];
-      const end = Math.min(head.off + 16, head.buf.length);
+      const end = Math.min(head.off + RX_CHUNK, head.buf.length);
       emu.uart_input(head.buf.subarray(head.off, end));
       head.off = end;
       if (head.off >= head.buf.length) {
         uartRxQueue.shift();
       }
       rxCyclesSinceFeed = 0;
+      rxPaceCycles = RX_CHUNK_US * emu.cycles_per_us();
     };
     ws.onmessage = (ev) => {
       const bytes = new Uint8Array(ev.data);
@@ -1401,7 +1423,7 @@ async function startWasm(st) {
     let running = true;
     window.__wasmReset = () => {
       uartRxQueue.length = 0;
-      rxCyclesSinceFeed = RX_PACE_CYCLES;
+      rxCyclesSinceFeed = rxPaceCycles;
       if (typeof emu.restart === "function") {
         emu.restart();
         appendLog("\r\n[reset]\r\n");
@@ -1420,7 +1442,7 @@ async function startWasm(st) {
       let outAll = "";
       try {
         while (running) {
-          if (uartRxQueue.length && rxCyclesSinceFeed >= RX_PACE_CYCLES) {
+          if (uartRxQueue.length && rxCyclesSinceFeed >= rxPaceCycles) {
             feedUartRx();
           }
           const out = emu.run_batch(batch);
@@ -1481,7 +1503,7 @@ async function startWasm(st) {
       }
 
       if (running) {
-        if (delay > 0) setTimeout(step, delay);
+        if (delay > 0) steadyTimeout(step, delay);
         else yieldCh.port2.postMessage(0);
       }
     };
@@ -1494,8 +1516,11 @@ async function startWasm(st) {
   }
 }
 
-setInterval(pollStatus, 400);
-void pollStatus();
+async function pollLoop() {
+  await pollStatus();
+  steadyTimeout(pollLoop, 400);
+}
+void pollLoop();
 </script>
 </body>
 </html>
