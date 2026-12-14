@@ -218,9 +218,20 @@ class _SpiLcdModel:
         self.xs, self.xe = 0, _MAX_LCD_SIDE - 1
         self.ys, self.ye = 0, _MAX_LCD_SIDE - 1
         self.x = self.y = 0
-        self.width = self.height = 0
+        # The part of the controller's memory drawn on so far. Many panels are narrower
+        # than the memory and start partway in, as a 170 pixel ST7789 does at column 35.
+        self.left = self.top = _MAX_LCD_SIDE
+        self.right = self.bottom = 0
         self.odd = b""
         self.windows = 0
+
+    @property
+    def width(self) -> int:
+        return max(0, self.right - self.left)
+
+    @property
+    def height(self) -> int:
+        return max(0, self.bottom - self.top)
 
     def transfer(self, t: dict[int, Any]) -> bool:
         before = self.windows
@@ -284,10 +295,14 @@ class _SpiLcdModel:
                 fb[o] = ((p >> 8) & 0xF8) | (p >> 13)
                 fb[o + 1] = ((p >> 3) & 0xFC) | ((p >> 9) & 0x3)
                 fb[o + 2] = ((p << 3) & 0xF8) | ((p >> 2) & 0x7)
-                if self.x >= self.width:
-                    self.width = self.x + 1
-                if self.y >= self.height:
-                    self.height = self.y + 1
+                if self.x < self.left:
+                    self.left = self.x
+                if self.x >= self.right:
+                    self.right = self.x + 1
+                if self.y < self.top:
+                    self.top = self.y
+                if self.y >= self.bottom:
+                    self.bottom = self.y + 1
             self.x += 1
             if self.x > self.xe:
                 self.x = self.xs
@@ -302,7 +317,7 @@ class _SpiLcdModel:
             return 0, 0, b""
         out = bytearray(w * h * 3)
         for y in range(h):
-            src = y * _MAX_LCD_SIDE * 3
+            src = ((self.top + y) * _MAX_LCD_SIDE + self.left) * 3
             dst = y * w * 3
             out[dst : dst + w * 3] = self.fb[src : src + w * 3]
         return w, h, bytes(out)
