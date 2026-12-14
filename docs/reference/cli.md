@@ -91,6 +91,7 @@ Silicon, or `esp-emu-wasm` with `esp-emu-relay` elsewhere). Required binaries
 are downloaded and SHA-256 verified on first run. `mcuctl emu FIRMWARE.bin` is
 shorthand for `mcuctl emu start FIRMWARE.bin`. Any extra flags are forwarded
 verbatim to `esp-emu` and override autodetected defaults.
+[Run firmware without a board](../guides/run-firmware-without-a-board.md) shows it in use.
 
 | Command | What it does |
 |---|---|

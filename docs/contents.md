@@ -23,6 +23,7 @@ guides/use-the-browser-interface
 guides/connect-over-wifi
 guides/connect-over-bluetooth
 guides/download-and-flash-firmware
+guides/run-firmware-without-a-board
 guides/build-firmware
 guides/drive-a-board-from-an-agent
 guides/drive-a-running-app
