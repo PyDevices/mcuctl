@@ -420,6 +420,32 @@ def _kwarg(call: ast.Call, *names: str) -> Optional[ast.AST]:
     return None
 
 
+def _inline_unpacked_kwargs(tree: ast.Module) -> None:
+    """Write out ``f(**settings)`` where ``settings`` is a dict of keywords in this file."""
+    dicts: dict[str, list[ast.keyword]] = {}
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
+            continue
+        value = node.value
+        if isinstance(value, ast.Call) and _call_name(value.func) == "dict" and not value.args:
+            dicts[node.targets[0].id] = value.keywords
+        elif isinstance(value, ast.Dict):
+            dicts[node.targets[0].id] = [
+                ast.keyword(arg=k.value, value=v)
+                for k, v in zip(value.keys, value.values)
+                if isinstance(k, ast.Constant) and isinstance(k.value, str)
+            ]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            node.keywords = [
+                inlined
+                for kw in node.keywords
+                for inlined in (
+                    dicts.get(kw.value.id, [kw]) if kw.arg is None and isinstance(kw.value, ast.Name) else [kw]
+                )
+            ]
+
+
 def _mpy_read_uint(data: bytes, pos: int) -> tuple[int, int]:
     val = 0
     while True:
@@ -761,6 +787,7 @@ def scan_python_sources(sources: dict[str, str], cfg: DetectedConfig) -> None:
             tree = ast.parse(text, filename=path)
         except SyntaxError:
             continue
+        _inline_unpacked_kwargs(tree)
         trees.append((path, tree))
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):

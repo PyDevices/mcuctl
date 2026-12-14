@@ -814,6 +814,17 @@ class EspEmuCoreTests(unittest.TestCase):
                 proc.wait()
                 srv.stop()
 
+    def test_bus_settings_unpacked_from_a_dict_are_detected(self) -> None:
+        for settings in ("dict(command=19, chip_select=18)", "{'command': 19, 'chip_select': 18}"):
+            with self.subTest(settings=settings):
+                cfg = emu_detect.DetectedConfig(
+                    firmware_path="fw.bin", chip="esp32p4", bootloader_offset=0, needs_padding=False,
+                    flash_size_bytes=8 << 20,
+                )
+                src = f"kw = {settings}\ndisplay_bus = SPIBus(dma=32768, **kw)\n"
+                emu_detect.scan_python_sources({"/board_config.py": src}, cfg)
+                self.assertEqual((cfg.lcd_cs, cfg.lcd_dc), (18, 19))
+
     def test_chip_with_fixed_i2c_addresses_is_detected(self) -> None:
         cfg = emu_detect.DetectedConfig(
             firmware_path="fw.bin", chip="esp32s3", bootloader_offset=0, needs_padding=False, flash_size_bytes=8 << 20
