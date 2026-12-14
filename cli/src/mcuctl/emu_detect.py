@@ -84,6 +84,8 @@ class DetectedConfig:
     display_height: int = 0
     lcd_cs: Optional[int] = None
     lcd_dc: Optional[int] = None
+    lcd_sck: Optional[int] = None
+    lcd_mosi: Optional[int] = None
     csi_sensor: Optional[str] = None
     i2c_devs: list[str] = field(default_factory=list)
     i2c_buses: dict[int, tuple[int, int]] = field(default_factory=dict)
@@ -115,6 +117,8 @@ class DetectedConfig:
                 "height": self.display_height or None,
                 "lcdCs": self.lcd_cs,
                 "lcdDc": self.lcd_dc,
+                "lcdSck": self.lcd_sck,
+                "lcdMosi": self.lcd_mosi,
             },
             "csiSensor": self.csi_sensor,
             "i2cDevs": list(self.i2c_devs),
@@ -897,6 +901,8 @@ def scan_python_sources(sources: dict[str, str], cfg: DetectedConfig) -> None:
                         cfg.display_kind = "spi"
                     if cfg.lcd_cs is None:
                         cfg.lcd_cs = cs
+                        cfg.lcd_sck = _int_const(_kwarg(node, "sck", "clk"), env)
+                        cfg.lcd_mosi = _int_const(_kwarg(node, "mosi"), env)
                     if dc is not None and cfg.lcd_dc is None:
                         cfg.lcd_dc = dc
             elif short_low == "remotedisplay":

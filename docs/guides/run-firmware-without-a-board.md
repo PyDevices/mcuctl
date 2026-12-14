@@ -31,6 +31,10 @@ change. The browser interface, the desktop app and VS Code show the same
 picture in a panel of their own: choose **Start ESP32 Emulator…** when you
 connect.
 
+That live picture works for MIPI-DSI and SPI panels, and on Windows and Intel
+Macs for MIPI-DSI only. An RGB panel's picture isn't shown live; `emu screen`
+saves it.
+
 On Windows and Intel Macs the emulator runs inside that page, so `start` opens
 it for you, and closing it stops the emulator. If a command stops waiting while
 the computer is busy, give it longer with `--timeout`.

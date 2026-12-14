@@ -799,6 +799,8 @@ def start_instance(
             "displayKind": detected.display_kind,
             "lcdCs": detected.lcd_cs,
             "lcdDc": detected.lcd_dc,
+            "lcdSck": detected.lcd_sck,
+            "lcdMosi": detected.lcd_mosi,
             "flashPath": str(flash_bin),
             "elfPath": detected.elf_path,
             "sdPath": str(sd_img) if sd_img else None,
@@ -890,6 +892,8 @@ def start_instance(
             "displayKind": detected.display_kind,
             "lcdCs": detected.lcd_cs,
             "lcdDc": detected.lcd_dc,
+            "lcdSck": detected.lcd_sck,
+            "lcdMosi": detected.lcd_mosi,
             "flashPath": str(flash_bin),
             "elfPath": detected.elf_path,
             "efusePath": efuse_path,
@@ -1087,6 +1091,12 @@ def capture_screenshot(out_path: Path, name: str = "", timeout: float = 10.0) ->
         if res.get("ok"):
             return res
 
+    panel = ((inst.get("detected") or {}).get("display") or {}).get("kind")
+    if inst.get("engine") == "wasm" and panel in ("spi", "qspi"):
+        raise EmuError(
+            f"no picture from emu://{inst['name']}: the WebAssembly engine, which runs on Windows "
+            "and Intel Macs, shows MIPI-DSI panels, not SPI ones"
+        )
     raise EmuError(
         f"no display frame available from emu://{inst['name']} yet "
         "(ensure the firmware has initialized a DSI/SPI LCD or FBDisplay)"

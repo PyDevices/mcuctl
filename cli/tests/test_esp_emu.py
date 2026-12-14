@@ -375,7 +375,7 @@ class EmuDetectTests(unittest.TestCase):
             "/lib/board_config.py": (
                 "from machine import Pin, I2C\n"
                 "i2c0 = I2C(0, scl=Pin(8), sda=Pin(7))\n"
-                "bus = SPIBus(cs=Pin(10), dc=Pin(9))\n"
+                "bus = SPIBus(cs=Pin(10), dc=Pin(9), sck=12, mosi=11)\n"
                 "display_drv = FBDisplay(bus, width=320, height=240)\n"
                 "touch = Touch(i2c0, addr=0x38)\n"
             ),
@@ -395,6 +395,7 @@ class EmuDetectTests(unittest.TestCase):
         self.assertEqual(cfg.display_kind, "spi")
         self.assertEqual(cfg.lcd_cs, 10)
         self.assertEqual(cfg.lcd_dc, 9)
+        self.assertEqual((cfg.lcd_sck, cfg.lcd_mosi), (12, 11))
         self.assertEqual((cfg.display_width, cfg.display_height), (320, 240))
         self.assertEqual(cfg.csi_sensor, "ov5647")
         self.assertEqual(cfg.sd_spec, "slot=0")
@@ -422,6 +423,13 @@ class EmuDisplayTests(unittest.TestCase):
         self.assertEqual(emu_display._rgb565le_to_rgb888(struct.pack("<H", 0xF800)), bytes([255, 0, 0]))
         # BGR888 -> RGB888
         self.assertEqual(emu_display._bgr888_to_rgb888(bytes([10, 20, 30])), bytes([30, 20, 10]))
+
+    def test_spi_claim_names_the_bus_for_a_chip_select_driven_as_a_gpio(self):
+        def fields(claim):
+            return emu_display._pb_decode(emu_display._pb_decode(claim)[3])
+
+        self.assertEqual(fields(emu_display._cosim_spi_claim(3, 8, 10)), {1: 3, 2: 8, 3: 10})
+        self.assertEqual(fields(emu_display._cosim_spi_claim(0)), {1: 0})
 
     def test_spi_lcd_model_renders_pixels(self):
         lcd = emu_display._SpiLcdModel(dc_pin=9)

@@ -171,8 +171,18 @@ def _cosim_dsi_claim(vc: int = 0) -> bytes:
     return _pb_ld(20, _pb_varint(1, vc))
 
 
-def _cosim_spi_claim(cs_pin: int) -> bytes:
-    return _pb_ld(3, _pb_varint(1, cs_pin))
+def _cosim_spi_claim(cs_pin: int, clk_pin: Optional[int] = None, mosi_pin: Optional[int] = None) -> bytes:
+    """Claim the device on ``cs_pin``.
+
+    Firmware that shares the bus with another device drives the chip select as a plain
+    GPIO. The emulator then finds the bus by its clock or data pin.
+    """
+    claim = _pb_varint(1, cs_pin)
+    if clk_pin is not None:
+        claim += _pb_varint(2, clk_pin)
+    if mosi_pin is not None:
+        claim += _pb_varint(3, mosi_pin)
+    return _pb_ld(3, claim)
 
 
 def _cosim_bus_reply(cid: int, data: bytes, ack: bool = True, op: int = 2) -> bytes:
@@ -333,11 +343,15 @@ class HardwareDisplayCapture:
         enable_dsi: bool = False,
         lcd_cs: Optional[int] = None,
         lcd_dc: Optional[int] = None,
+        lcd_sck: Optional[int] = None,
+        lcd_mosi: Optional[int] = None,
     ) -> None:
         self.cosim_port = cosim_port
         self.enable_dsi = enable_dsi
         self.lcd_cs = lcd_cs
         self.lcd_dc = lcd_dc
+        self.lcd_sck = lcd_sck
+        self.lcd_mosi = lcd_mosi
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
@@ -404,7 +418,7 @@ class HardwareDisplayCapture:
         if self.enable_dsi:
             claims.append(_cosim_dsi_claim(0))
         if self.lcd_cs is not None:
-            claims.append(_cosim_spi_claim(self.lcd_cs))
+            claims.append(_cosim_spi_claim(self.lcd_cs, self.lcd_sck, self.lcd_mosi))
         if not claims:
             return
 
@@ -957,6 +971,13 @@ async function pollStatus() {
     $("inst-title").textContent = `emu://${st.name}`;
     $("chip-badge").textContent = st.chip || "esp32";
     $("engine-badge").textContent = st.engine || "native";
+    if (st.displayKind === "rgb") {
+      $("ph-title").textContent = "The emulator is running";
+      $("ph-body").textContent = "An RGB panel's picture isn't shown live. mcuctl emu screen saves it as a PNG.";
+    } else if (st.engine === "wasm" && st.chip !== "esp32p4" && st.displayKind !== "dsi") {
+      $("ph-title").textContent = "The emulator is running";
+      $("ph-body").textContent = "In a browser, only a MIPI-DSI panel's picture is shown. The firmware runs as usual.";
+    }
     const parts = [];
     if (st.uartPort) parts.push(`UART :${st.uartPort}`);
     if (st.httpPort) parts.push(`HTTP :${st.httpPort}`);
@@ -1689,6 +1710,8 @@ class EmuDisplayServer:
         display_kind: str = "",
         lcd_cs: Optional[int] = None,
         lcd_dc: Optional[int] = None,
+        lcd_sck: Optional[int] = None,
+        lcd_mosi: Optional[int] = None,
         flash_path: Optional[Path] = None,
         elf_path: Optional[Path] = None,
         efuse_path: Optional[Path] = None,
@@ -1723,6 +1746,8 @@ class EmuDisplayServer:
                 enable_dsi=enable_dsi,
                 lcd_cs=lcd_cs if engine == "native" else None,
                 lcd_dc=lcd_dc,
+                lcd_sck=lcd_sck,
+                lcd_mosi=lcd_mosi,
             )
             if cosim_port
             else None
@@ -2171,6 +2196,8 @@ def run_display_daemon(config_json: Path) -> None:
         display_kind=str(cfg.get("displayKind") or ""),
         lcd_cs=cfg.get("lcdCs"),
         lcd_dc=cfg.get("lcdDc"),
+        lcd_sck=cfg.get("lcdSck"),
+        lcd_mosi=cfg.get("lcdMosi"),
         flash_path=Path(cfg["flashPath"]) if cfg.get("flashPath") else None,
         elf_path=Path(cfg["elfPath"]) if cfg.get("elfPath") else None,
         efuse_path=Path(cfg["efusePath"]) if cfg.get("efusePath") else None,
