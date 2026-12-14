@@ -1124,11 +1124,15 @@ def inspect_firmware(
     *,
     chip_override: str = "",
     elf_override: Optional[Path] = None,
+    working_flash: Optional[Path] = None,
 ) -> DetectedConfig:
     """Inspect a firmware ``.bin`` (plus optional sibling ELF/board files and LittleFS).
 
     Accepts both offset-0 merged flash images (with leading ``0xFF`` padding up to
     the bootloader) and raw flashable images whose bootloader starts at byte 0.
+
+    ``working_flash`` is an offset-0 flash image already run from this firmware. Its
+    LittleFS is read instead of the firmware's, so files saved there count.
 
     Raises:
         ValueError: If the file cannot be read, is not an ESP32 image, is cut
@@ -1267,13 +1271,14 @@ def inspect_firmware(
                 pass
 
     # Inspect LittleFS v2 VFS partition (if populated) for board_config / board_peripherals / boot.py.
-    if vfs_offset and vfs_size and vfs_offset >= image_origin:
-        file_vfs_off = vfs_offset - image_origin
-        if file_vfs_off + _LFS_BLOCK_SIZE * 2 <= file_size:
+    vfs_image, vfs_origin = (working_flash, 0) if working_flash else (fw, image_origin)
+    if vfs_offset and vfs_size and vfs_offset >= vfs_origin:
+        file_vfs_off = vfs_offset - vfs_origin
+        if file_vfs_off + _LFS_BLOCK_SIZE * 2 <= vfs_image.stat().st_size:
             try:
-                with open(fw, "rb") as f:
+                with open(vfs_image, "rb") as f:
                     f.seek(file_vfs_off)
-                    vfs_blob = f.read(min(vfs_size, file_size - file_vfs_off))
+                    vfs_blob = f.read(vfs_size)
                 reader = LittleFSReader(vfs_blob)
                 if reader.valid:
                     sources: dict[str, str] = {}

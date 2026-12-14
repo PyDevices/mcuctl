@@ -680,6 +680,14 @@ def start_instance(
         flash_size_bytes=detected.flash_size_bytes,
         fresh=fresh or ephemeral,
     )
+    if flash_info["reused"]:
+        # A board_config saved on an earlier run is only in the working copy.
+        detected = emu_detect.inspect_firmware(
+            firmware_path,
+            chip_override=chip_override,
+            elf_override=elf_override,
+            working_flash=flash_bin,
+        )
 
     sd_img: Optional[Path] = None
     if sd_dir is not None:
@@ -1265,16 +1273,17 @@ def run_foreground(
     extra = list(extra_args or [])
     chip_override = _flag_value(extra, "--chip") or ""
     elf_override_s = _flag_value(extra, "--elf")
+    elf_override = Path(elf_override_s) if elf_override_s else None
     detected = emu_detect.inspect_firmware(
         firmware_path,
         chip_override=chip_override,
-        elf_override=Path(elf_override_s) if elf_override_s else None,
+        elf_override=elf_override,
     )
 
     inst_path = instance_dir(sanitize_name(name))
     inst_path.mkdir(parents=True, exist_ok=True)
     flash_bin = inst_path / "flash.bin"
-    prepare_flash_image(
+    flash_info = prepare_flash_image(
         Path(detected.firmware_path),
         flash_bin,
         bootloader_offset=detected.bootloader_offset,
@@ -1282,6 +1291,14 @@ def run_foreground(
         flash_size_bytes=detected.flash_size_bytes,
         fresh=fresh or ephemeral,
     )
+    if flash_info["reused"]:
+        # A board_config saved on an earlier run is only in the working copy.
+        detected = emu_detect.inspect_firmware(
+            firmware_path,
+            chip_override=chip_override,
+            elf_override=elf_override,
+            working_flash=flash_bin,
+        )
 
     sd_img: Optional[Path] = None
     if sd_dir is not None:

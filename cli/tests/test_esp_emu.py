@@ -69,6 +69,19 @@ def _fake_partition_entry(ptype: int, subtype: int, offset: int, size: int, name
     return bytes(b)
 
 
+def _fake_littlefs(files: dict[str, bytes]) -> bytes:
+    """Build a LittleFS v2 image holding small ``files`` inline in its root."""
+    ops = [(0x0FF, 0, b"littlefs"), (0x201, 0, struct.pack("<6I", 0x20001, 4096, 2, 255, 1 << 20, 1022))]
+    for i, (name, data) in enumerate(files.items(), 1):
+        ops += [(0x001, i, name.encode()), (0x201, i, data)]
+    block, prev = bytearray(struct.pack("<I", 1)), 0xFFFFFFFF
+    for kind, ident, data in [*ops, (0x500, 0x3FF, bytes(4))]:
+        tag = kind << 20 | ident << 10 | len(data)
+        block += struct.pack(">I", tag ^ prev) + data
+        prev = tag
+    return bytes(block).ljust(8192, b"\xff")
+
+
 class EmuInstallTests(unittest.TestCase):
     def test_platform_targets(self):
         self.assertEqual(emu_install.native_emu_target("Linux", "x86_64"), "x86_64-unknown-linux-gnu")
@@ -798,6 +811,24 @@ class EspEmuCoreTests(unittest.TestCase):
                 proc.kill()
                 proc.wait()
                 srv.stop()
+
+    def test_board_config_saved_on_an_earlier_run_is_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fw = Path(td) / "fw.bin"
+            fw.write_bytes(_fake_firmware(9))
+            flash = Path(td) / "flash.bin"
+            esp_emu.prepare_flash_image(
+                fw, flash, bootloader_offset=0, needs_padding=False, flash_size_bytes=8 << 20
+            )
+            detected = emu_detect.inspect_firmware(fw)
+            self.assertIsNone(detected.lcd_cs)
+            with open(flash, "r+b") as f:
+                f.seek(detected.vfs_offset)
+                f.write(_fake_littlefs({"board_config.py": b"display_bus = SPIBus(command=13, chip_select=10)\n"}))
+            self.assertIsNone(emu_detect.inspect_firmware(fw).lcd_cs)
+            detected = emu_detect.inspect_firmware(fw, working_flash=flash)
+            self.assertEqual((detected.lcd_cs, detected.lcd_dc), (10, 13))
+            self.assertEqual(detected.vfs_files_scanned, ["/board_config.py"])
 
     def test_dual_usb_phy_console_autodetection(self) -> None:
         p4_dual = emu_detect.DetectedConfig(
