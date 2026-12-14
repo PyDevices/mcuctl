@@ -1326,6 +1326,7 @@ async function startWasm(st) {
     ws.binaryType = "arraybuffer";
     const uartRxQueue = [];
     const RX_PACE_CYCLES = 1500000;
+    const PROMPT_SETTLE_CYCLES = 20000000;
     let rxCyclesSinceFeed = RX_PACE_CYCLES;
     const feedUartRx = () => {
       if (!uartRxQueue.length || typeof emu.uart_input !== "function") return;
@@ -1347,11 +1348,23 @@ async function startWasm(st) {
 
     let readySent = false;
     let uartTail = "";
+    let promptCycles = -1;
+    let bootText = "";
     const bootTime = performance.now();
     const markReady = () => {
       if (readySent) return;
       readySent = true;
       void fetch("/api/wasm-ready", { method: "POST" }).catch(() => {});
+    };
+    // run_batch() returns every console's output in one stream, so firmware with a
+    // REPL on UART0 and on USB answers everything twice and the serial link breaks.
+    // A second prompt before anyone has typed shows that: follow UART0 alone then.
+    const settleConsole = () => {
+      if ((wasmCfg.console || "auto") === "auto" && bootText.split(">>> ").length > 2) {
+        try { emu.set_console("uart0"); } catch (e) { appendLog(`[console] ${e}\n`); }
+      }
+      bootText = "";
+      markReady();
     };
 
     const saveFlash = async (keepalive = false) => {
@@ -1396,6 +1409,7 @@ async function startWasm(st) {
           }
           const out = emu.run_batch(batch);
           rxCyclesSinceFeed += batch;
+          if (promptCycles >= 0) promptCycles += batch;
           if (out && out.length) {
             outAll += out;
           }
@@ -1434,15 +1448,16 @@ async function startWasm(st) {
       if (outAll.length) {
         appendLog(outAll);
         uartTail = (uartTail + outAll).slice(-512);
-        if (!readySent && (uartTail.includes(">>>") || uartTail.includes("Type \"help()\""))) {
-          markReady();
+        if (!readySent) {
+          bootText = (bootText + outAll).slice(-4096);
+          if (promptCycles < 0 && uartTail.includes(">>>")) promptCycles = 0;
         }
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(enc.encode(outAll));
         }
       }
-      if (!readySent && performance.now() - bootTime > 15000) {
-        markReady();
+      if (!readySent && (promptCycles > PROMPT_SETTLE_CYCLES || performance.now() - bootTime > 15000)) {
+        settleConsole();
       }
       if (readySent && !wasmCfg.ephemeral && performance.now() - lastSave > 4000) {
         lastSave = performance.now();

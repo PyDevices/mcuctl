@@ -646,6 +646,11 @@ class EspEmuCoreTests(unittest.TestCase):
         self.assertIn("RX_PACE_CYCLES = 1500000", html)
         self.assertIn("0x300a", html)
 
+    def test_wasm_viewer_follows_uart0_when_two_consoles_answer(self) -> None:
+        html = emu_display._VIEWER_HTML
+        self.assertIn('bootText.split(">>> ").length > 2', html)
+        self.assertIn('emu.set_console("uart0")', html)
+
     def test_emu_connect_skips_destructive_soft_reset(self) -> None:
         from mcuctl import sidecar
 
