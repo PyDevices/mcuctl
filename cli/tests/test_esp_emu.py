@@ -836,13 +836,14 @@ class EspEmuCoreTests(unittest.TestCase):
     def test_board_config_saved_on_an_earlier_run_is_detected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fw = Path(td) / "fw.bin"
-            fw.write_bytes(_fake_firmware(9))
+            fw.write_bytes(_fake_firmware(18, b"esp_lcd_new_panel_dpi"))
             flash = Path(td) / "flash.bin"
             esp_emu.prepare_flash_image(
-                fw, flash, bootloader_offset=0, needs_padding=False, flash_size_bytes=8 << 20
+                fw, flash, bootloader_offset=0x2000, needs_padding=True, flash_size_bytes=8 << 20
             )
             detected = emu_detect.inspect_firmware(fw)
             self.assertIsNone(detected.lcd_cs)
+            self.assertEqual(detected.display_kind, "dsi")
             with open(flash, "r+b") as f:
                 f.seek(detected.vfs_offset)
                 f.write(_fake_littlefs({"board_config.py": b"display_bus = SPIBus(command=13, chip_select=10)\n"}))
@@ -850,6 +851,7 @@ class EspEmuCoreTests(unittest.TestCase):
             detected = emu_detect.inspect_firmware(fw, working_flash=flash)
             self.assertEqual((detected.lcd_cs, detected.lcd_dc), (10, 13))
             self.assertEqual(detected.vfs_files_scanned, ["/board_config.py"])
+            self.assertEqual(detected.display_kind, "spi")
 
     def test_dual_usb_phy_console_autodetection(self) -> None:
         p4_dual = emu_detect.DetectedConfig(

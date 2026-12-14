@@ -1310,6 +1310,9 @@ def inspect_firmware(
             except OSError:
                 pass
 
+    # What the app could drive is a guess; what the board files drive isn't.
+    display_guess, cfg.display_kind = cfg.display_kind, ""
+
     # Inspect LittleFS v2 VFS partition (if populated) for board_config / board_peripherals / boot.py.
     vfs_image, vfs_origin = (working_flash, 0) if working_flash else (fw, image_origin)
     if vfs_offset and vfs_size and vfs_offset >= vfs_origin:
@@ -1355,6 +1358,8 @@ def inspect_firmware(
                         cfg.vfs_files_scanned.append("/settings.toml")
             except OSError:
                 pass
+
+    cfg.display_kind = cfg.display_kind or display_guess
 
     # On ESP32-P4 builds with ESP-Hosted, the firmware probes SDMMC slot 1 for the
     # radio co-processor, so pin microSD to slot 0 unless the board files specify otherwise.
