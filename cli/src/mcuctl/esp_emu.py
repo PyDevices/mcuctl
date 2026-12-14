@@ -1086,10 +1086,13 @@ def capture_screenshot(out_path: Path, name: str = "", timeout: float = 10.0) ->
 
     # Fallback: read the live framebuffer via MicroPython if HTTP RemoteDisplay or FBDisplay is running
     uart_port = int(inst.get("uartPort") or 0)
+    reason = "no serial port to read it through"
     if uart_port:
         res = _capture_micropython_fb_png(uart_port, out)
         if res.get("ok"):
             return res
+        lines = str(res.get("error") or "").strip().splitlines()
+        reason = lines[-1] if lines else "no reason given"
 
     panel = ((inst.get("detected") or {}).get("display") or {}).get("kind")
     if inst.get("engine") == "wasm" and panel in ("spi", "qspi"):
@@ -1099,7 +1102,7 @@ def capture_screenshot(out_path: Path, name: str = "", timeout: float = 10.0) ->
         )
     raise EmuError(
         f"no display frame available from emu://{inst['name']} yet "
-        "(ensure the firmware has initialized a DSI/SPI LCD or FBDisplay)"
+        f"(ensure the firmware has initialized a DSI/SPI LCD or FBDisplay): {reason}"
     )
 
 
@@ -1114,6 +1117,8 @@ def _capture_micropython_fb_png(uart_port: int, out_path: Path) -> dict[str, Any
         tr = rawpaste.open_serial_transport(
             f"socket://127.0.0.1:{uart_port}", 115200, paced=lambda: False, lines_low=False
         )
+        # The WebAssembly engine's serial port stalls partway through a raw paste.
+        tr.use_raw_paste = False
         tr.enter_raw_repl(soft_reset=False, timeout_overall=8)
         code = (
             "import binascii, board_config\n"

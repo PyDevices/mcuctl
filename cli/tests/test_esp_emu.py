@@ -1026,5 +1026,47 @@ class EspEmuCoreTests(unittest.TestCase):
         self.assertEqual(tr.soft_resets, 0)
 
 
+class FramebufferCaptureTest(unittest.TestCase):
+    """``emu screen`` reading an RGB panel's framebuffer over the serial port."""
+
+    def capture(self, out, output=None, error=None):
+        transport = mock.Mock(use_raw_paste=True)
+
+        def run(code):
+            if error:
+                raise RuntimeError(error)
+            # A raw paste stalls on the WebAssembly engine's serial port.
+            self.assertFalse(transport.use_raw_paste)
+            return output
+
+        transport.exec.side_effect = run
+        inst = {
+            "name": "rgb",
+            "engine": "wasm",
+            "displayPort": 1,
+            "uartPort": 2,
+            "detected": {"display": {"kind": "rgb"}},
+        }
+        with (
+            mock.patch.object(esp_emu, "get_instance", return_value=inst),
+            mock.patch.object(esp_emu.urllib.request, "urlopen", side_effect=OSError),
+            mock.patch("mcuctl.rawpaste.open_serial_transport", return_value=transport),
+        ):
+            return esp_emu.capture_screenshot(out, "rgb", timeout=0)
+
+    def test_saves_the_framebuffer_without_a_raw_paste(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "rgb.png"
+            res = self.capture(out, output=b"FB 4 2 rows\r\nF 00f8\r\nS 1\r\nEND_FB\r\n")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((res["source"], res["width"], res["height"]), ("framebuffer", 4, 2))
+            self.assertTrue(out.read_bytes().startswith(b"\x89PNG"))
+
+    def test_says_why_there_is_no_picture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(esp_emu.EmuError, "no module named 'board_config'"):
+                self.capture(Path(tmp) / "x.png", error="no module named 'board_config'")
+
+
 if __name__ == "__main__":
     unittest.main()
