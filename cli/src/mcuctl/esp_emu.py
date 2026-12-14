@@ -1033,7 +1033,7 @@ def hard_reset_device(device: Optional[str]) -> Optional[dict[str, Any]]:
 
 
 def wait_until_booted(inst: dict[str, Any], timeout: float = 25.0) -> None:
-    """Wait for a WASM instance to boot; :class:`EmuError` when no display page runs it.
+    """Wait for a WASM instance to boot; ``EmuError`` when no display page runs it.
 
     The native engine is booted by the time ``start_instance`` returns.
     """
