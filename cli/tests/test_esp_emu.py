@@ -646,6 +646,31 @@ class EspEmuCoreTests(unittest.TestCase):
         self.assertIn("RX_PACE_CYCLES = 1500000", html)
         self.assertIn("0x300a", html)
 
+    def test_emu_connect_skips_destructive_soft_reset(self) -> None:
+        from mcuctl import sidecar
+
+        class FakeTransport:
+            def __init__(self) -> None:
+                self.device_name = "socket://127.0.0.1:55555"
+                self._mcuctl_emu = True
+                self.in_raw_repl = True
+                self.soft_resets = 0
+
+            def exec(self, _code: str) -> bytes:
+                return b""
+
+            def eval(self, _expr: str) -> str:
+                return "micropython"
+
+            def enter_raw_repl(self, soft_reset: bool = True, **_kw: object) -> None:
+                if soft_reset:
+                    self.soft_resets += 1
+
+        sess = sidecar.Session()
+        tr = FakeTransport()
+        sess._finish_clean_after_raw(tr, want_clean=True)
+        self.assertEqual(tr.soft_resets, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

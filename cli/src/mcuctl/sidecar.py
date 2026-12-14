@@ -1484,8 +1484,10 @@ class Session:
 
         if sim.is_sim_device(device):
             return sim.open_transport(device, _notify)
+        is_emu = False
         is_wasm_emu = False
         if esp_emu.is_emu_device(device):
+            is_emu = True
             inst = esp_emu.instance_for_device(device)
             is_wasm_emu = bool(inst and inst.get("engine") == "wasm")
             if is_wasm_emu and inst and inst.get("displayPort"):
@@ -1500,6 +1502,7 @@ class Session:
             device = esp_emu.resolve_emu_device(device)
         else:
             inst = esp_emu.instance_for_device(device)
+            is_emu = inst is not None
             is_wasm_emu = bool(inst and inst.get("engine") == "wasm")
         if ble.is_ble_device(device):
             password = self._webrepl_password or config.resolve("blePassword") or config.resolve(
@@ -1531,6 +1534,8 @@ class Session:
             else (lambda: (self.interpreter or "") == "circuitpython"),
             lines_low=port_is_uart_bridge(device),
         )
+        if is_emu:
+            tr._mcuctl_emu = True
         if is_wasm_emu:
             tr.use_raw_paste = False
         return tr
@@ -2225,10 +2230,16 @@ class Session:
         if saw_fs_corrupt:
             return
         device_name = getattr(t, "device_name", None)
-        if webrepl.is_network_device(device_name) or ble.is_ble_device(device_name):
-            # A soft reset frees every socket, WebREPL's included, and turns
-            # Bluetooth off, so over the air "clean" stops at the interrupt:
-            # the VM keeps its state.
+        if (
+            webrepl.is_network_device(device_name)
+            or ble.is_ble_device(device_name)
+            or getattr(t, "_mcuctl_emu", False)
+            or esp_emu.is_emu_device(device_name)
+        ):
+            # A soft reset frees every socket, WebREPL's included, turns
+            # Bluetooth off, and on freshly booted ESP32 emulators tears down
+            # active display/Wi-Fi/SDMMC peripherals (e.g. P4 SDMMC after release):
+            # stop at the interrupt so the VM keeps its initialized state.
             return
         try:
             if t.in_raw_repl:
