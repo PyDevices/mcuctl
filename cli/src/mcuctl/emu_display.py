@@ -942,7 +942,7 @@ async function pollStatus() {
   }
 }
 
-function parseI2cDevs(specs, skipAddr, i2cBuses) {
+function parseI2cDevs(specs, i2cBuses) {
   const map = new Map();
   const busEntries = Object.entries(i2cBuses || {});
   const soleBus = busEntries.length === 1 ? busEntries[0][1] : null;
@@ -958,13 +958,17 @@ function parseI2cDevs(specs, skipAddr, i2cBuses) {
     }
     const addr = parseInt(addrStr, 0);
     if (!Number.isFinite(addr) || addr < 0 || addr > 0x7f) continue;
-    if (skipAddr != null && addr === skipAddr) continue;
+    const opts = parts.slice(1);
+    const width = opts.includes("width=2") ? 2 : 1;
+    const regMask = width === 2 ? 0xffff : 0xff;
     let fill = 0;
     let sclPin = null;
     let sdaPin = null;
     const regs = new Map();
-    for (const opt of parts.slice(1)) {
-      if (opt.startsWith("fill=")) {
+    for (const opt of opts) {
+      if (opt === "width=1" || opt === "width=2") {
+        continue;
+      } else if (opt.startsWith("fill=")) {
         fill = parseInt(opt.slice(5), 0) & 0xff;
       } else if (opt.startsWith("scl=")) {
         const v = parseInt(opt.slice(4), 0);
@@ -976,7 +980,7 @@ function parseI2cDevs(specs, skipAddr, i2cBuses) {
         const rest = opt.slice(4);
         if (rest.includes("=")) {
           const [rk, rv] = rest.split("=", 2);
-          regs.set(parseInt(rk, 0) & 0xff, parseInt(rv, 0) & 0xff);
+          regs.set(parseInt(rk, 0) & regMask, parseInt(rv, 0) & 0xff);
         }
       }
     }
@@ -992,6 +996,7 @@ function parseI2cDevs(specs, skipAddr, i2cBuses) {
       port: Number.isFinite(port) ? port : null,
       sclPin,
       sdaPin,
+      width,
       fill,
       regs,
       lastReg: 0,
@@ -1064,10 +1069,51 @@ async function startWasm(st) {
     }
 
     // Attach lightweight browser co-simulation for MIPI-DSI & --i2c-dev when needed.
+    // Note: when any cosim I2C virtual part is wired to a port, esp-emu disables its
+    // built-in `--csi-sensor` SCCB responder on that port ("parts alone answer"), so
+    // synthesize the CSI sensor's 16-bit chip-ID responder on co-simulated buses too.
     const wantDsi = st.chip === "esp32p4" || st.displayKind === "dsi";
-    const csiAddrs = { ov5647: 0x36, sc2336: 0x30, ov2710: 0x36, sc202cs: 0x36 };
-    const skipAddr = wasmCfg.csiSensor ? csiAddrs[String(wasmCfg.csiSensor).split("@")[0].toLowerCase()] : null;
-    const i2cMap = parseI2cDevs(wasmCfg.i2cDevs, skipAddr, wasmCfg.i2cBuses);
+    const csiSensors = {
+      sc2336: { addr: 0x30, regs: [[0x3107, 0xcb], [0x3108, 0x3a]] },
+      ov2710: { addr: 0x36, regs: [[0x300a, 0x27], [0x300b, 0x10]] },
+      ov5647: { addr: 0x36, regs: [[0x300a, 0x56], [0x300b, 0x47]] },
+      sc202cs: { addr: 0x36, regs: [[0x3107, 0xeb], [0x3108, 0x52]] },
+    };
+    const i2cMap = parseI2cDevs(wasmCfg.i2cDevs, wasmCfg.i2cBuses);
+    if (wasmCfg.csiSensor && i2cMap.size > 0) {
+      const [rawName, rawAddr] = String(wasmCfg.csiSensor).split("@", 2);
+      const csiInfo = csiSensors[(rawName || "").toLowerCase()];
+      if (csiInfo) {
+        const parsedAddr = rawAddr ? parseInt(rawAddr, 0) : csiInfo.addr;
+        const csiAddr = Number.isFinite(parsedAddr) && parsedAddr >= 0 && parsedAddr <= 0x7f ? parsedAddr : csiInfo.addr;
+        const activeBuses = new Map();
+        for (const specs of i2cMap.values()) {
+          for (const sp of specs) {
+            if (sp.sclPin !== null && sp.sdaPin !== null) {
+              activeBuses.set(`${sp.sclPin}:${sp.sdaPin}`, { port: sp.port, sclPin: sp.sclPin, sdaPin: sp.sdaPin });
+            }
+          }
+        }
+        const existingAtCsi = i2cMap.get(csiAddr) || [];
+        for (const [pinKey, bus] of activeBuses.entries()) {
+          if (!existingAtCsi.some((sp) => `${sp.sclPin}:${sp.sdaPin}` === pinKey)) {
+            existingAtCsi.push({
+              port: bus.port,
+              sclPin: bus.sclPin,
+              sdaPin: bus.sdaPin,
+              width: 2,
+              fill: 0,
+              regs: new Map(csiInfo.regs),
+              lastReg: 0,
+              peerName: null,
+            });
+          }
+        }
+        if (existingAtCsi.length > 0) {
+          i2cMap.set(csiAddr, existingAtCsi);
+        }
+      }
+    }
     let cosimMod = null;
     let pbv1 = null;
     let hasCosim = false;
@@ -1202,14 +1248,24 @@ async function startWasm(st) {
           const rlen = tr.readLen || 0;
           const outData = new Uint8Array(rlen);
           if (spec) {
-            if (wr.length > 0) {
+            const mask = spec.width === 2 ? 0xffff : 0xff;
+            if (spec.width === 2) {
+              if (wr.length >= 2) {
+                spec.lastReg = ((wr[0] << 8) | wr[1]) & 0xffff;
+                for (let k = 2; k < wr.length; k++) {
+                  spec.regs.set((spec.lastReg + k - 2) & 0xffff, wr[k]);
+                }
+              } else if (wr.length === 1) {
+                spec.lastReg = wr[0];
+              }
+            } else if (wr.length > 0) {
               spec.lastReg = wr[0];
               for (let k = 1; k < wr.length; k++) {
                 spec.regs.set((spec.lastReg + k - 1) & 0xff, wr[k]);
               }
             }
             for (let k = 0; k < rlen; k++) {
-              const rAddr = (spec.lastReg + k) & 0xff;
+              const rAddr = (spec.lastReg + k) & mask;
               outData[k] = spec.regs.has(rAddr) ? spec.regs.get(rAddr) : spec.fill;
             }
           }
@@ -1269,11 +1325,12 @@ async function startWasm(st) {
     const ws = new WebSocket(`${wsProto}//${location.host}/ws/uart`);
     ws.binaryType = "arraybuffer";
     const uartRxQueue = [];
-    let rxCyclesSinceFeed = 50000;
+    const RX_PACE_CYCLES = 1500000;
+    let rxCyclesSinceFeed = RX_PACE_CYCLES;
     const feedUartRx = () => {
       if (!uartRxQueue.length || typeof emu.uart_input !== "function") return;
       const head = uartRxQueue[0];
-      const end = Math.min(head.off + 32, head.buf.length);
+      const end = Math.min(head.off + 16, head.buf.length);
       emu.uart_input(head.buf.subarray(head.off, end));
       head.off = end;
       if (head.off >= head.buf.length) {
@@ -1315,7 +1372,7 @@ async function startWasm(st) {
     let running = true;
     window.__wasmReset = () => {
       uartRxQueue.length = 0;
-      rxCyclesSinceFeed = 50000;
+      rxCyclesSinceFeed = RX_PACE_CYCLES;
       if (typeof emu.restart === "function") {
         emu.restart();
         appendLog("\r\n[reset]\r\n");
@@ -1334,7 +1391,7 @@ async function startWasm(st) {
       let outAll = "";
       try {
         while (running) {
-          if (uartRxQueue.length && rxCyclesSinceFeed >= 50000) {
+          if (uartRxQueue.length && rxCyclesSinceFeed >= RX_PACE_CYCLES) {
             feedUartRx();
           }
           const out = emu.run_batch(batch);

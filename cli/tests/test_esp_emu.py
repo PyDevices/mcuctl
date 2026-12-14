@@ -643,6 +643,8 @@ class EspEmuCoreTests(unittest.TestCase):
         html = emu_display._VIEWER_HTML
         self.assertIn("uartRxQueue", html)
         self.assertIn("feedUartRx", html)
+        self.assertIn("RX_PACE_CYCLES = 1500000", html)
+        self.assertIn("0x300a", html)
 
 
 if __name__ == "__main__":
