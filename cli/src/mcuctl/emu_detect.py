@@ -482,6 +482,11 @@ def _mpy_prelude_opcodes_offset(bc: bytes) -> int:
     return arg_start + i + c
 
 
+# Chips that answer at fixed addresses, so their drivers are never passed one. The
+# CH422G expander is addressed by command: 0x23, 0x24 and 0x38 write, 0x26 reads.
+_FIXED_I2C_ADDRS = {"ch422g": (0x23, 0x24, 0x26, 0x38)}
+
+
 def _merge_i2c_devs(found: list[tuple[int, int]], cfg: DetectedConfig) -> None:
     csi_addr = _CSI_SENSOR_ADDRS.get((cfg.csi_sensor or "").split("@", 1)[0]) if cfg.csi_sensor else None
     existing = set(cfg.i2c_devs)
@@ -661,6 +666,10 @@ def _scan_mpy_v6_bytecode(data: bytes, cfg: DetectedConfig) -> None:
                             bus_v = kws.get("i2c") or kws.get("bus") or kws.get("i2c_bus") or (pos_args[0] if pos_args else None)
                             port = int(bus_v[1]) if bus_v and bus_v[0] == "i2c_bus" else _default_port()
                             found_i2c_devs.append((port, addr))
+                    elif short_low in _FIXED_I2C_ADDRS:
+                        bus_v = kws.get("i2c") or kws.get("bus") or (pos_args[0] if pos_args else None)
+                        port = int(bus_v[1]) if bus_v and bus_v[0] == "i2c_bus" else _default_port()
+                        found_i2c_devs.extend((port, addr) for addr in _FIXED_I2C_ADDRS[short_low])
                 stack.append(pushed)
             elif op in (0x35, 0x37) and arg is not None:  # CALL_*_VAR_KW
                 n_pos = arg & 0xFF
@@ -898,6 +907,10 @@ def scan_python_sources(sources: dict[str, str], cfg: DetectedConfig) -> None:
                     elif _int_const(_kwarg(node, "i2c_port", "i2c_id"), env) is not None:
                         port = int(_int_const(_kwarg(node, "i2c_port", "i2c_id"), env) or 0)
                     found_i2c_devs.append((port, addr))
+            elif short_low in _FIXED_I2C_ADDRS:
+                bus_arg = _kwarg(node, "i2c", "bus") or (node.args[0] if node.args else None)
+                port = i2c_vars.get(bus_arg.id, 0) if isinstance(bus_arg, ast.Name) else 0
+                found_i2c_devs.extend((port, addr) for addr in _FIXED_I2C_ADDRS[short_low])
 
             # Wi-Fi credentials in boot.py: wlan.connect(ssid, password)
             if is_boot and short_low == "connect" and len(node.args) >= 1:

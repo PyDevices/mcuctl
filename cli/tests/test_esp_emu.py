@@ -814,6 +814,14 @@ class EspEmuCoreTests(unittest.TestCase):
                 proc.wait()
                 srv.stop()
 
+    def test_chip_with_fixed_i2c_addresses_is_detected(self) -> None:
+        cfg = emu_detect.DetectedConfig(
+            firmware_path="fw.bin", chip="esp32s3", bootloader_offset=0, needs_padding=False, flash_size_bytes=8 << 20
+        )
+        src = "i2c = I2C(1, sda=Pin(8), scl=Pin(9))\nio_expander = CH422G(i2c, initial=223)\n"
+        emu_detect.scan_python_sources({"/board_config.py": src}, cfg)
+        self.assertEqual(cfg.i2c_devs, ["1:0x23", "1:0x24", "1:0x26", "1:0x38"])
+
     def test_board_config_saved_on_an_earlier_run_is_detected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fw = Path(td) / "fw.bin"
