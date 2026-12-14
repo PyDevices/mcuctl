@@ -16,6 +16,7 @@ import { openRepl } from "./terminal/ReplTerminal";
 import { FtpViewProvider } from "./webview/FtpViewProvider";
 import { FirmwarePanel } from "./firmware/FirmwarePanel";
 import { EmuDisplayPanel, EmuInstanceInfo } from "./emu/EmuDisplayPanel";
+import { instanceForDevice } from "./emu/device";
 import {
   WifiPasswords,
   askWifiAddress,
@@ -332,13 +333,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       targetName = pick.name;
       stopAll = pick.all;
     }
-    const dev = bridge.connectedDevice || "";
     const stopping = stopAll ? running : running.filter((i) => i.name === targetName);
-    // A bare emu:// is the default instance, or the only one.
-    const ofThis = (i: EmuInstanceInfo): boolean =>
-      [`emu://${i.name}`, i.socketUrl].includes(dev) ||
-      (dev === "emu://" && (i.name === "default" || running.length === 1));
-    if (bridge.connected && stopping.some(ofThis)) {
+    const connectedInstance = instanceForDevice(bridge.connectedDevice, running);
+    if (bridge.connected && connectedInstance && stopping.includes(connectedInstance)) {
       await bridge.disconnect().catch(() => undefined);
       updateStatus();
     }
