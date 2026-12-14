@@ -1,3 +1,9 @@
+## v0.3.1rc5 (2026-12-14)
+
+- emu: stopping one emulator leaves a session on another alone (#339)
+- emu: run ESP32 firmware in esp-emu with live display and serial URLs (#338)
+- Roadmap: mpremote's grammar, browser page to Workbench, ESP32 ROMFS room (#335)
+
 ## v0.3.1rc4 (2026-12-10)
 
 - omip: the firmware check no longer runs the modules it finds (#333)
