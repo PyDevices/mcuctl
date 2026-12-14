@@ -24,6 +24,7 @@ MIN_FAT32_CLUSTERS = 65525
 RESERVED_SECTORS = 32
 NUM_FATS = 2
 
+_ATTR_VOLUME_ID = 0x08
 _ATTR_DIRECTORY = 0x10
 _ATTR_ARCHIVE = 0x20
 _ATTR_LFN = 0x0F
@@ -251,7 +252,9 @@ def build_fat32_image(
         nonlocal file_count, dir_count
         buf = bytearray()
         used_names: set[bytes] = set()
-        if not is_root:
+        if is_root:
+            buf.extend(_dir_entry(vol_label, _ATTR_VOLUME_ID, 0, 0))
+        else:
             buf.extend(_dir_entry(b".          ", _ATTR_DIRECTORY, self_cluster, 0))
             buf.extend(_dir_entry(b"..         ", _ATTR_DIRECTORY, parent_cluster, 0))
         if folder is not None and folder.is_dir():
@@ -274,12 +277,12 @@ def build_fat32_image(
                     buf.extend(_dir_entry(short, _ATTR_ARCHIVE, first, len(raw)))
         write_chain_at(self_cluster, bytes(buf))
 
+    vol_label = (label.upper()[:11]).ljust(11).encode("ascii", "replace")
     root_cluster = reserve_cluster()
     assert root_cluster == 2
     pack_dir(src_dir, root_cluster, 0, is_root=True)
 
     # Boot sector (BPB)
-    vol_label = (label.upper()[:11]).ljust(11).encode("ascii", "replace")
     bpb = bytearray(SECTOR_SIZE)
     bpb[0:3] = b"\xeb\x58\x90"
     bpb[3:11] = b"MSWIN4.1"
