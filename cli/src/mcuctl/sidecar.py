@@ -1124,6 +1124,57 @@ _ROMFS_LOADED_EXPR = (
     "if str(getattr(m,'__file__','')).startswith('/rom/')]"
 )
 
+_ROMFS_FIRMWARE_PROBE = """\
+def _mcuctl_romfs_has_library(dev):
+ import errno, vfs
+ packages = _mcuctl_packages(None) or {}
+ if 'omnipython' in packages or 'omnipython-core' in packages:
+  return True
+ frozen = _mcuctl_firmware(['omnipython'], None)
+ if frozen and frozen[0][0]:
+  return True
+ try:
+  fs = vfs.VfsRom(dev)
+ except OSError as exc:
+  if exc.args[0] != errno.ENODEV:
+   raise
+  return False
+ def exists(path):
+  try:
+   fs.stat(path)
+   return True
+  except OSError as exc:
+   if exc.args[0] != errno.ENOENT:
+    raise
+   return False
+ folders = ('/lib/', '/')
+ if any(exists(folder + '.omip-stock-romfs') for folder in folders):
+  return False
+ return any(exists(folder + name) for folder in folders
+            for name in ('omnipython', 'omnipython.py', 'omnipython.mpy'))
+"""
+
+
+def _romfs_partition(t: Any, partition: int) -> tuple[bool, int, int]:
+    t.exec("import vfs")
+    if not t.eval("hasattr(vfs,'rom_ioctl')"):
+        raise RuntimeError("This board has no ROMFS partition (ROMFS is not enabled in its firmware)")
+    t.exec(f"dev=vfs.rom_ioctl(2,{partition})")
+    if t.eval("isinstance(dev,int) and dev<0"):
+        raise RuntimeError(f"ROMFS{partition} partition not found on device")
+    has_object = t.eval("hasattr(dev,'ioctl')")
+    if has_object:
+        block = t.eval("dev.ioctl(5,0)")
+        return True, t.eval("dev.ioctl(4,0)") * block, block
+    size = t.eval("len(dev)")
+    block = t.eval(f"vfs.rom_ioctl(6,{partition})")
+    return False, size, block if block > 0 else size
+
+
+def _romfs_check_size(size: int, partition: int, capacity: int) -> None:
+    if size > capacity:
+        raise RuntimeError(f"the image ({size} bytes) is too big for ROMFS{partition} ({capacity} bytes)")
+
 
 def _romfs_modules_loaded(transport: Any) -> list[str]:
     """Names of the modules the board imported from ``/rom``."""
@@ -5484,33 +5535,76 @@ except ImportError:
         return {"output": buf.getvalue().strip(), "output_file": out_file, "size": size}
 
     def romfs_deploy(
-        self, path: str, partition: int = 0, mpy: bool = True
+        self, path: Optional[str] = None, partition: int = 0, mpy: bool = True,
+        *, from_release: Optional[str] = None, preview: bool = False, force: bool = False,
     ) -> dict[str, Any]:
-        self._require_micropython("romfs")
         from mpremote import commands as mp_cmd
 
+        release = from_release is not None
+        if bool(path) == release:
+            raise ValueError("Specify either a path or --from-release")
+        if not release and (preview or force):
+            raise ValueError("--preview and --force require --from-release")
+        if release and (partition != 0 or not mpy):
+            raise ValueError("--from-release requires partition 0 and a precompiled image")
+
         with self._lock:
+            self._require_micropython("romfs")
+            if from_release is not None:
+                from .firmware_download import download_stock_romfs
+
+                self._require()
+                image, tag, abi, cached = download_stock_romfs(from_release, preview=preview, force=force)
+                path = str(image)
             self._stop_repl_reader()
-            state = self._mp_state()
-            state.ensure_raw_repl()
-            running = _romfs_modules_loaded(state.transport)
-            # Over the air there was no soft reset, and a dropped link midway
-            # would leave a half-written image under a valid header, so the
-            # wireless links always take the one-step deploy.
-            if running or self.is_network or self.is_ble:
-                return self._romfs_deploy_and_reset(path, partition, mpy, running)
-            args = argparse.Namespace(path=path, partition=partition, mpy=mpy)
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                mp_cmd._do_romfs_deploy(state, args)
-            if self._repl_mode:
-                try:
-                    if self.transport and self.transport.in_raw_repl:
-                        self._exit_raw_quietly(self.transport)
-                except Exception:
-                    pass
-                self._start_repl_reader()
-            return {"output": buf.getvalue().strip(), "path": path, "partition": partition}
+            try:
+                state = self._mp_state()
+                state.ensure_raw_repl()
+                if release:
+                    self._check_stock_romfs(state.transport, image, abi)
+                running = _romfs_modules_loaded(state.transport)
+                # Wireless links take the one-step deploy so a dropped link
+                # cannot leave a partial image with a valid header.
+                if running or self.is_network or self.is_ble:
+                    result = self._romfs_deploy_and_reset(path, partition, mpy, running)
+                else:
+                    args = argparse.Namespace(path=path, partition=partition, mpy=mpy)
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        mp_cmd._do_romfs_deploy(state, args)
+                    result = {"output": buf.getvalue().strip(), "path": path, "partition": partition}
+            finally:
+                self._restore_repl_if_wanted()
+        if release:
+            if result.get("ok") is False:
+                raise RuntimeError(result["error"])
+            next_step = (
+                "Reconnect after the board resets, then run `import omnipython`."
+                if result.get("reset") else "Reset the board, then run `import omnipython`."
+            )
+            result.update(version=tag, cached=cached, next=next_step)
+        return result
+
+    def _check_stock_romfs(self, t: Any, image: Path, abi: int) -> None:
+        from mpremote.romfs import VfsRomWriter
+
+        with image.open("rb") as source:
+            if source.read(len(VfsRomWriter.ROMFS_HEADER)) != VfsRomWriter.ROMFS_HEADER:
+                raise RuntimeError(f"{image.name} is not a ROMFS image")
+        t.exec("import sys")
+        version = tuple(t.eval("sys.implementation.version[:3]"))
+        board_abi = self._board_mpy_version(t)
+        if version < (1, 29, 0) or board_abi != abi:
+            current = ".".join(map(str, version))
+            raise RuntimeError(
+                f"MicroPython {current} uses .mpy version {board_abi}; "
+                f"this image requires MicroPython 1.29 or newer with .mpy version {abi}"
+            )
+        _, size, _ = _romfs_partition(t, 0)
+        t.exec(self._OMIP_FIRMWARE_PROBE + _ROMFS_FIRMWARE_PROBE)
+        if t.eval("_mcuctl_romfs_has_library(dev)"):
+            raise RuntimeError("This board's firmware already carries the OmniPython library")
+        _romfs_check_size(image.stat().st_size, 0, size)
 
     #: Longest the board may go quiet during a deploy: one erase step or chunk.
     ROMFS_STALL_SECS = 30.0
@@ -5541,26 +5635,8 @@ except ImportError:
             romfs = make_romfs(path, mpy_cross=mpy)
         if not romfs.startswith(VfsRomWriter.ROMFS_HEADER):
             raise RuntimeError(f"{path}: not a ROMFS image")
-        # The partition, as mpremote's own deploy finds it.
-        t.exec("import vfs")
-        if not t.eval("hasattr(vfs,'rom_ioctl')"):
-            raise RuntimeError("ROMFS is not enabled on this device")
-        t.exec(f"dev=vfs.rom_ioctl(2,{partition})")
-        if t.eval("isinstance(dev,int) and dev<0"):
-            raise RuntimeError(f"ROMFS{partition} partition not found on device")
-        has_object = t.eval("hasattr(dev,'ioctl')")
-        if has_object:
-            block = t.eval("dev.ioctl(5,0)")
-            rom_size = t.eval("dev.ioctl(4,0)") * block
-        else:
-            rom_size = t.eval("len(dev)")
-            block = t.eval(f"vfs.rom_ioctl(6,{partition})")
-            if block <= 0:
-                block = rom_size
-        if len(romfs) > rom_size:
-            raise RuntimeError(
-                f"the image ({len(romfs)} bytes) is too big for ROMFS{partition} ({rom_size} bytes)"
-            )
+        has_object, rom_size, block = _romfs_partition(t, partition)
+        _romfs_check_size(len(romfs), partition, rom_size)
         try:
             t.exec("from io import BytesIO\nfrom deflate import DeflateIO,RAW")
             deflate = True
@@ -6347,7 +6423,9 @@ METHODS = {
         p["path"], p.get("output"), bool(p.get("mpy", True))
     ),
     "romfs_deploy": lambda p: SESSION.romfs_deploy(
-        p["path"], int(p.get("partition", 0)), bool(p.get("mpy", True))
+        p.get("path"), int(p.get("partition", 0)), bool(p.get("mpy", True)),
+        from_release=p.get("from_release"), preview=bool(p.get("preview", False)),
+        force=bool(p.get("force", False)),
     ),
     "edit_pull": lambda p: SESSION.edit_pull(p["path"]),
     "edit_push": lambda p: SESSION.edit_push(p["path"], p["data_b64"]),

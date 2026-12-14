@@ -32,6 +32,12 @@ and exits non-zero.
 | `clean` | Remove debris a session leaves (probe scratch files, `.bak`, `__pycache__`) |
 | `mount`, `umount` | MicroPython over serial only |
 | `romfs query`, `romfs build DIR`, `romfs deploy PATH` | Read, build or write a MicroPython ROMFS image. Over WebREPL, `deploy` writes the image in one step and resets the board when it's done, so a program running from `/rom` can't run while its image is rewritten |
+| `romfs deploy --from-release [VERSION]` | [Install the OmniPython library on stock MicroPython](../guides/download-and-flash-firmware.md#install-the-omnipython-library-on-stock-micropython). `--preview` selects a pre-release and `--force` refreshes the download |
+
+For the `romfs_deploy` RPC method, send `{"from_release":""}` to select a
+release automatically, or set `from_release` to a version. `preview` and
+`force` are optional booleans. Send `{"path":"image.romfs"}` to deploy a
+local image.
 
 ## Run and reset
 

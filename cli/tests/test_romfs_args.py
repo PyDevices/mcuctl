@@ -4,6 +4,8 @@
 
 """romfs takes -d and --baud before or after its subcommand."""
 
+import contextlib
+import io
 import unittest
 
 from mcuctl import cli
@@ -27,6 +29,17 @@ class RomfsDeviceOptionTests(unittest.TestCase):
         self.assertEqual((ns.device, ns.path, ns.output, ns.partition), ("COM1", "src", "out.romfs", 1))
         self.assertEqual(self.parse("query", "-d", "COM1").device, "COM1")
         self.assertIsNone(self.parse("query").device)
+
+    def test_deploy_from_release_takes_an_optional_version(self):
+        ns = self.parse("deploy", "--from-release", "--preview", "-d", "COM1")
+        self.assertEqual((ns.path, ns.from_release, ns.preview, ns.device), (None, "", True, "COM1"))
+        ns = self.parse("deploy", "--from-release", "v1.0.0", "--force")
+        self.assertEqual((ns.from_release, ns.force), ("v1.0.0", True))
+
+    def test_deploy_requires_one_source(self):
+        for argv in (("deploy",), ("deploy", "image.romfs", "--from-release")):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.parse(*argv)
 
 
 if __name__ == "__main__":

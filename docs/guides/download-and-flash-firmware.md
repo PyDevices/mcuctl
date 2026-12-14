@@ -88,6 +88,29 @@ already holds isn't written again. The application goes last, and the board
 leaves DFU when it's done. On WSL, attach the board to the Linux side first
 (`usbipd attach --wsl --busid ID`).
 
+## Install the OmniPython library on stock MicroPython
+
+If your board runs MicroPython 1.29 or newer and has a ROMFS partition, you
+can install the OmniPython library there and import it directly from flash.
+
+```bash
+mcuctl romfs deploy --from-release -d PORT
+```
+
+The command finds the newest stable OmniPython release with a stock ROMFS
+image. Use `--from-release VERSION` for a specific release or pre-release, or
+add `--preview` to find the newest pre-release with an image. Add `--force`
+to refresh the release list and fetch the image again.
+
+Before replacing partition 0, mcuctl checks that the image fits, that its
+`.mpy` version matches the board's, and that the firmware doesn't already
+carry the library. Run `mcuctl romfs query -d PORT` to see your board's ROMFS
+partitions. To deploy an image you already have, use `mcuctl romfs deploy PATH -d PORT`.
+
+Reset the board after deployment, then run `import omnipython` at the REPL.
+If the command reports an automatic reset, reconnect and run the import.
+To update a stock library image, deploy a newer release the same way.
+
 ## Flash an ESP board
 
 ```bash
