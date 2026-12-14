@@ -186,20 +186,22 @@ class EmuInstallTests(unittest.TestCase):
             self.assertEqual(res["espEmu"]["version"], "1.5.0")
 
     def test_missing_override_binary_is_an_error_not_a_silent_fallback(self):
-        with mock.patch.dict(os.environ, {"MCUCTL_ESP_EMU": "/nope/esp-emu"}):
-            with self.assertRaisesRegex(emu_install.InstallError, "MCUCTL_ESP_EMU"):
-                emu_install.find_esp_emu()
-        with mock.patch.dict(os.environ, {"MCUCTL_ESP_EMU_RELAY": "/nope/relay"}):
-            with self.assertRaisesRegex(emu_install.InstallError, "MCUCTL_ESP_EMU_RELAY"):
-                emu_install.find_esp_emu_relay()
+        env = mock.patch.dict(os.environ, {"MCUCTL_ESP_EMU": "/nope/esp-emu"})
+        with env, self.assertRaisesRegex(emu_install.InstallError, "MCUCTL_ESP_EMU"):
+            emu_install.find_esp_emu()
+        env = mock.patch.dict(os.environ, {"MCUCTL_ESP_EMU_RELAY": "/nope/relay"})
+        with env, self.assertRaisesRegex(emu_install.InstallError, "MCUCTL_ESP_EMU_RELAY"):
+            emu_install.find_esp_emu_relay()
         with tempfile.TemporaryDirectory() as td:
             broken = Path(td) / "esp-emu"
             broken.write_bytes(b"not a program")
             env = {"MCUCTL_EMU_DIR": td, "MCUCTL_ESP_EMU": str(broken)}
-            with mock.patch.dict(os.environ, env):
-                with mock.patch.object(emu_install, "native_emu_supported", return_value=True):
-                    with self.assertRaisesRegex(emu_install.InstallError, "does not run"):
-                        emu_install.ensure_installed(["esp-emu"])
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(emu_install, "native_emu_supported", return_value=True),
+                self.assertRaisesRegex(emu_install.InstallError, "does not run"),
+            ):
+                emu_install.ensure_installed(["esp-emu"])
 
     def test_install_refuses_a_download_it_cannot_verify(self):
         archive = io.BytesIO()
