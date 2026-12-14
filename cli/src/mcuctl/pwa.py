@@ -210,6 +210,10 @@ def _local_method(method: str, params: dict[str, Any]) -> Any:
         return {"ok": boards.forget(uid)}
     if method in ("usb_devices", "usb_restart"):
         return _usb_restart(method, params)
+    if method.startswith("emu_"):
+        from . import esp_emu
+
+        return esp_emu.handle_rpc(method, params)
     raise KeyError(method)
 
 
@@ -241,6 +245,15 @@ LOCAL_METHODS = frozenset(
         "wifi_board_forget",
         "usb_devices",
         "usb_restart",
+        "emu_status",
+        "emu_install",
+        "emu_inspect",
+        "emu_list",
+        "emu_start",
+        "emu_stop",
+        "emu_control",
+        "emu_screen",
+        "emu_mirror",
     }
 )
 
@@ -335,25 +348,20 @@ class SidecarRelay:
     single shared sidecar (mcuctl#20) — a ``result``/``error`` only ever goes
     back to the tab that made the matching request. ``notify`` events (and
     anything without a recognized pending id) still broadcast to everyone.
+
+    On WSL that sidecar is a Windows process, which can't open a Linux device or
+    an emulator running in WSL. Connecting to one starts a second sidecar on
+    this side, and calls go to whichever of the two connected last.
     """
 
     def __init__(self, python: str, local_path: Optional[str] = None) -> None:
-        from .cli import _wslenv_forwarded_env, own_module_argv
         from .panel import PanelHost
         from .webflash import WebFlasher
 
         self.python = python
-        self.proc = subprocess.Popen(
-            own_module_argv(python, "mcuctl.sidecar"),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            # The sidecar's warnings and MCUCTL_TRACE lines go where ours do (the
-            # desktop app's host.log). A pipe nobody reads fills and hangs it.
-            stderr=None,
-            text=True,
-            bufsize=1,
-            env=_wslenv_forwarded_env(python),
-        )
+        self.proc = self._spawn(python)
+        self._current = self.proc
+        self._linux_proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._subscribers: list[WebSocket] = []
@@ -373,15 +381,64 @@ class SidecarRelay:
             send=self.send_json,
             connected=lambda: self.panel.connected_device,
         )
-        self._reader = threading.Thread(target=self._pump, daemon=True)
+        self._reader = threading.Thread(target=self._pump, args=(self.proc,), daemon=True)
         self._reader.start()
 
-    def _pump(self) -> None:
-        assert self.proc.stdout
-        for line in self.proc.stdout:
+    @staticmethod
+    def _spawn(python: str) -> subprocess.Popen:
+        from .cli import _wslenv_forwarded_env, own_module_argv
+
+        return subprocess.Popen(
+            own_module_argv(python, "mcuctl.sidecar"),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            # The sidecar's warnings and MCUCTL_TRACE lines go where ours do (the
+            # desktop app's host.log). A pipe nobody reads fills and hangs it.
+            stderr=None,
+            text=True,
+            bufsize=1,
+            env=_wslenv_forwarded_env(python),
+        )
+
+    def _pick_sidecar(self, params: dict[str, Any]) -> None:
+        """Make the sidecar that can open ``params["device"]`` the current one."""
+        from .cli import _is_linux_device, resolve_python
+
+        device = str(params.get("device") or "")
+        if not device or os.name == "nt" or not self.python.lower().endswith(".exe"):
+            return
+        want = self.proc
+        if _is_linux_device(device):
+            if self._linux_proc is None or self._linux_proc.poll() is not None:
+                python = resolve_python(device)
+                if python == self.python:
+                    return  # named by a setting, so it's the one to use
+                self._linux_proc = self._spawn(python)
+                threading.Thread(target=self._pump, args=(self._linux_proc,), daemon=True).start()
+            want = self._linux_proc
+        previous = self._current
+        if want is previous:
+            return
+        self._current = want
+        # The board it had open is let go, as a connect in one sidecar does.
+        with self._lock:
+            server_id = self._next_id
+            self._next_id += 1
+            self._pending[server_id] = (_Waiter(), None, "", {})
+        try:
+            self._write(json.dumps({"id": server_id, "method": "disconnect", "params": {}}), previous)
+        except (OSError, ValueError):
+            with self._lock:
+                self._pending.pop(server_id, None)
+
+    def _pump(self, proc: subprocess.Popen) -> None:
+        assert proc.stdout
+        for line in proc.stdout:
             line = line.rstrip("\n")
             if line:
-                self._route(line)
+                self._route(line, proc)
+        if proc is not self._current:
+            return
         # The sidecar is gone: nothing will answer what the panel is waiting on.
         with self._lock:
             waiters = [rid for rid, e in self._pending.items() if isinstance(e[0], _Waiter)]
@@ -389,11 +446,13 @@ class SidecarRelay:
         for entry in entries:
             entry[0].resolve({"type": "error", "error": "the mcuctl sidecar exited"})
 
-    def _route(self, line: str) -> None:
+    def _route(self, line: str, proc: Optional[subprocess.Popen] = None) -> None:
         try:
             msg = json.loads(line)
         except json.JSONDecodeError:
             msg = None
+        if proc not in (None, self._current) and not (isinstance(msg, dict) and "id" in msg):
+            return  # news of a board this page has left
         if isinstance(msg, dict) and msg.get("type") == "notify" and msg.get("method") == "transport_dead":
             self.panel.set_connection("")
         if isinstance(msg, dict) and msg.get("type") == "notify" and msg.get("method") == "transfer_progress":
@@ -403,6 +462,13 @@ class SidecarRelay:
                 entry = self._pending.pop(msg["id"], None)
             if entry is not None:
                 ws, client_id, method, keep = entry
+                if msg.get("type") == "result" and method == "list_ports" and isinstance(msg.get("result"), list):
+                    from . import esp_emu
+
+                    have = {str(p.get("device") or "") for p in msg["result"] if isinstance(p, dict)}
+                    for row in reversed(esp_emu.port_entries()):
+                        if row["device"] not in have:
+                            msg["result"].insert(0, row)
                 if msg.get("type") == "result" and method in (
                     "connect",
                     "wifi_status",
@@ -467,11 +533,12 @@ class SidecarRelay:
             self.unsubscribe(ws)
             return False
 
-    def _write(self, line: str) -> None:
-        assert self.proc.stdin
+    def _write(self, line: str, proc: Optional[subprocess.Popen] = None) -> None:
+        stdin = (proc or self._current).stdin
+        assert stdin
         with self._write_lock:
-            self.proc.stdin.write(line + "\n")
-            self.proc.stdin.flush()
+            stdin.write(line + "\n")
+            stdin.flush()
 
     def request(
         self,
@@ -484,13 +551,18 @@ class SidecarRelay:
         mcuctl.panel.SidecarError on an error reply or a timeout."""
         from .panel import SidecarError
 
+        if method == "connect":
+            self._pick_sidecar(params or {})
         waiter = _Waiter()
         with self._lock:
             server_id = self._next_id
             self._next_id += 1
             self._pending[server_id] = (waiter, None, method, {})
         try:
-            self._write(json.dumps({"id": server_id, "method": method, "params": params or {}}))
+            self._write(
+                json.dumps({"id": server_id, "method": method, "params": params or {}}),
+                self.proc if method == "list_ports" else None,
+            )
         except (OSError, ValueError) as e:
             with self._lock:
                 self._pending.pop(server_id, None)
@@ -505,7 +577,7 @@ class SidecarRelay:
         return reply.get("result")
 
     def send(self, line: str, ws: WebSocket) -> None:
-        assert self.proc.stdin
+        proc = None
         try:
             msg = json.loads(line)
         except json.JSONDecodeError:
@@ -523,8 +595,15 @@ class SidecarRelay:
             method = str(msg.get("method") or "")
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
             if method in LOCAL_METHODS:
-                if method.startswith("usb_"):
-                    # PowerShell and the restart take seconds: off the reader.
+                if method == "emu_start" and params.get("useUpload"):
+                    upload = self.flasher._uploads.get(ws)
+                    if upload is None or not upload.complete:
+                        self._answer_locally_error(ws, msg["id"], "no uploaded or fetched firmware image ready")
+                        return
+                    params = dict(params)
+                    params["firmware"] = str(upload.path)
+                if method.startswith(("usb_", "emu_")):
+                    # PowerShell, downloads, and emulator startup take seconds: off the reader.
                     threading.Thread(
                         target=self._answer_locally, args=(ws, msg["id"], method, params), daemon=True
                     ).start()
@@ -538,6 +617,9 @@ class SidecarRelay:
             if method == "connect":
                 keep = _prepare_connect(params)
                 msg["params"] = params
+                self._pick_sidecar(params)
+            elif method == "list_ports":
+                proc = self.proc
             elif method == "wifi_access_apply":
                 keep = {"password": params.get("password")}
             with self._lock:
@@ -546,7 +628,13 @@ class SidecarRelay:
                 self._pending[server_id] = (ws, msg["id"], method, keep)
             msg["id"] = server_id
             line = json.dumps(msg)
-        self._write(line)
+        self._write(line, proc)
+
+    def _answer_locally_error(self, ws: WebSocket, req_id: Any, message: str) -> None:
+        try:
+            ws.send_text(json.dumps({"type": "error", "id": req_id, "error": message}))
+        except OSError:
+            self.unsubscribe(ws)
 
     def _answer_locally(self, ws: WebSocket, req_id: Any, method: str, params: dict) -> None:
         try:
@@ -559,14 +647,17 @@ class SidecarRelay:
             self.unsubscribe(ws)
 
     def close(self) -> None:
-        try:
-            self.proc.terminate()
-            self.proc.wait(timeout=2)
-        except Exception:
+        for proc in (self.proc, self._linux_proc):
+            if proc is None:
+                continue
             try:
-                self.proc.kill()
+                proc.terminate()
+                proc.wait(timeout=2)
             except Exception:
-                pass
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):

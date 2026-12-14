@@ -66,6 +66,21 @@
         "icon": "$(chip)"
       },
       {
+        "command": "mcuctl.startEmu",
+        "title": "MCU Control: Start ESP32 Emulator…",
+        "icon": "$(vm-running)"
+      },
+      {
+        "command": "mcuctl.showEmuDisplay",
+        "title": "MCU Control: Show Emulator Display",
+        "icon": "$(device-mobile)"
+      },
+      {
+        "command": "mcuctl.stopEmu",
+        "title": "MCU Control: Stop ESP32 Emulator",
+        "icon": "$(vm-outline)"
+      },
+      {
         "command": "mcuctl.editRemote",
         "title": "MCU Control: Edit Board File"
       },

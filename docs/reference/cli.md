@@ -3,8 +3,9 @@
 Every command is `mcuctl COMMAND [options]`; `python -m mcuctl COMMAND` is the
 same. `mcuctl COMMAND --help` lists a command's options. Board commands take
 `-d DEVICE` (also `--device`) after the command name: a serial port
-(`COM4`, `/dev/ttyACM0`), `ws://HOST[:8266]` for WebREPL, or `ble://NAME` for a
-`bledev` board. With an editor session connected and no `-d`, a command uses
+(`COM4`, `/dev/ttyACM0`), `socket://HOST:PORT` or `rfc2217://HOST:PORT` for a
+networked serial bridge, `emu://[NAME]` for a running ESP32 emulator,
+`ws://HOST[:8266]` for WebREPL, or `ble://NAME` for a `bledev` board. With an editor session connected and no `-d`, a command uses
 that session. A failure prints `{"ok": false, "error": "...", "hint": "..."}`
 and exits non-zero.
 
@@ -82,3 +83,26 @@ Every answer is JSON with a `next` offset; `--text` prints only the answer.
 ## `mcuctl firmware`
 
 See [Firmware build options](firmware-build-options.md).
+
+## `mcuctl emu`
+
+Runs ESP32 series firmware locally using `esp-emu` (native on Linux and Apple
+Silicon, or `esp-emu-wasm` with `esp-emu-relay` elsewhere). Required binaries
+are downloaded and SHA-256 verified on first run. `mcuctl emu FIRMWARE.bin` is
+shorthand for `mcuctl emu start FIRMWARE.bin`. Extra flags go to `esp-emu` and
+override autodetected defaults; on Windows and Intel Macs `start` takes
+[some of them](../guides/run-firmware-without-a-board.md#pass-esp-emu-its-own-flags)
+and refuses the rest.
+[Run firmware without a board](../guides/run-firmware-without-a-board.md) shows it in use.
+
+| Command | What it does |
+|---|---|
+| `install` | Download and verify `esp-emu`, `esp-emu-relay`, WASM bundle (`--wasm`), and virtual parts (`--version`, `--relay-version`, `--force`) |
+| `status`, `list` | Show installed components and running instances (`list --all` includes stopped) |
+| `inspect FIRMWARE.bin` | Print autodetected chip, flash layout, ELF, PSRAM, camera, display, and Wi-Fi settings |
+| `start FIRMWARE.bin [esp-emu flags...]` | Boot a background emulator reached as `emu://<name>` (`--name`, `--fresh`, `--ephemeral`, `--engine`, `--sd-dir`, `--hosted-slave`, `--mirror`, `--open`). The WASM engine runs inside the display page, so there `start` opens it in your browser unless you add `--no-open`, and the emulator stops when you close it |
+| `run FIRMWARE.bin [esp-emu flags...]` | Run `esp-emu` attached to the current terminal |
+| `stop [NAME]` | Stop a running instance (`--all` stops all) |
+| `control CMD...` | Send a command over `--control-tcp` (`--name`, e.g. `ping`, `reset`, `part list`) |
+| `screen OUT.png` | Capture the live hardware display or framebuffer to a PNG file (`--name`) |
+| `help` | Print `esp-emu`'s upstream `--help` option reference |

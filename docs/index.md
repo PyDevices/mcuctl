@@ -20,6 +20,7 @@ terminal.
 - [Connect over Wi-Fi](guides/connect-over-wifi.md)
 - [Connect over Bluetooth](guides/connect-over-bluetooth.md)
 - [Download and flash firmware](guides/download-and-flash-firmware.md)
+- [Run firmware without a board](guides/run-firmware-without-a-board.md)
 - [Build firmware](guides/build-firmware.md)
 - [Drive a board from an AI coding agent](guides/drive-a-board-from-an-agent.md)
 - [Drive a running app](guides/drive-a-running-app.md)

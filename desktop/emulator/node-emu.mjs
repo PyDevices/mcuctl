@@ -1,5 +1,5 @@
 /*
- * The emulator window's part, under Node: for testing the sidecar's emu://
+ * The simulator window's part, under Node: for testing the sidecar's sim://
  * link without the desktop app. Reads the sidecar's emu_* notify lines on
  * fd 3 and answers with {"emu_ready"} and {"emu_in"} lines on fd 4.
  *

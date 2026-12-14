@@ -3,11 +3,19 @@ import { FirmwareEngine } from "./firmware/engine";
 import { ActivityLog } from "./activityLog";
 import { adoptLegacyStateDir } from "./legacyState";
 import { AgentRpcServer } from "./agent/AgentRpcServer";
-import { SidecarBridge, PortInfo, isBleDevice, isRemoteDevice, isWifiDevice } from "./bridge/SidecarBridge";
+import {
+  SidecarBridge,
+  PortInfo,
+  isBleDevice,
+  isEmuDevice,
+  isRemoteDevice,
+  isWifiDevice,
+} from "./bridge/SidecarBridge";
 import { openBoardFileInEditor, registerEditSaveHook, saveAs } from "./editRemote";
 import { openRepl } from "./terminal/ReplTerminal";
 import { FtpViewProvider } from "./webview/FtpViewProvider";
 import { FirmwarePanel } from "./firmware/FirmwarePanel";
+import { EmuDisplayPanel, EmuInstanceInfo } from "./emu/EmuDisplayPanel";
 import {
   WifiPasswords,
   askWifiAddress,
@@ -53,6 +61,7 @@ let activity: ActivityLog;
 let agentRpc: AgentRpcServer;
 let ftpProvider: FtpViewProvider;
 let firmwarePanel: FirmwarePanel;
+let emuDisplayPanel: EmuDisplayPanel;
 let statusBar: vscode.StatusBarItem;
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
@@ -113,6 +122,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           { label: "Open REPL", id: "repl" },
           { label: "Open File Transfer in Panel", id: "ftp" },
           { label: "Open File Transfer in Editor", id: "ftpEditor" },
+          ...(isEmuDevice(bridge.connectedDevice) || /^socket:\/\//i.test(bridge.connectedDevice || "")
+            ? [
+                { label: "Show Emulator Display", id: "emuDisplay" },
+                { label: "Stop ESP32 Emulator", id: "emuStop" },
+              ]
+            : []),
           ...(isWifiDevice(bridge.connectedDevice)
             ? []
             : [{ label: "Enable Wi-Fi Access…", id: "wifiOn" }]),
@@ -129,6 +144,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         await ftpProvider.openInPanel();
       } else if (choice?.id === "ftpEditor") {
         ftpProvider.openInEditor();
+      } else if (choice?.id === "emuDisplay") {
+        await vscode.commands.executeCommand("mcuctl.showEmuDisplay");
+      } else if (choice?.id === "emuStop") {
+        await vscode.commands.executeCommand("mcuctl.stopEmu");
       } else if (choice?.id === "wifiOn") {
         await vscode.commands.executeCommand("mcuctl.enableWifiAccess");
       } else if (choice?.id === "wifiOff") {
@@ -148,30 +167,42 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       lastDevice: bridge.lastDevice,
       lastVidPid: bridge.rememberedVidPid,
     });
-    const serialItems = ports.map((p) => portQuickPick(p));
+    const emuInstances = await listEmuInstances(emuEngine);
+    const emuItems = emuQuickPicks(emuInstances);
+    const serialItems = ports
+      .filter((p) => !isEmuDevice(p.device))
+      .map((p) => portQuickPick(p));
     const wifiItems = [...wifiQuickPicks(bridge.lastDevice), ...bleQuickPicks(bridge.lastDevice)];
-    if (!serialItems.length) {
+    if (!serialItems.length && !emuInstances.length) {
       const host = detectHost();
       void vscode.window.showWarningMessage(
         host === "wsl"
-          ? "No serial ports found. On WSL, mcuctl uses Windows python.exe / COM ports. Is the board plugged in? Wi-Fi and Bluetooth boards are still listed."
-          : "No serial ports found. Wi-Fi and Bluetooth boards are still listed."
+          ? "No serial ports found. On WSL, mcuctl uses Windows python.exe / COM ports. Is the board plugged in? You can also start an ESP32 Emulator, or connect over Wi-Fi / Bluetooth."
+          : "No serial ports found. You can start an ESP32 Emulator, or connect over Wi-Fi / Bluetooth."
       );
     }
     const lastIsWifi = isRemoteDevice(bridge.lastDevice);
     const items: PortPickItem[] = lastIsWifi
-      ? [...wifiItems, ...serialSection(serialItems)]
-      : [...serialSection(serialItems), ...wifiItems];
+      ? [...wifiItems, ...emuItems, ...serialSection(serialItems)]
+      : [...emuItems, ...serialSection(serialItems), ...wifiItems];
 
     const cfg = getConfig();
     let device = cfg.autoConnectDevice;
+    let pickedEmu: EmuInstanceInfo | undefined;
     if (!device) {
       // Last-good port is sorted first; preselect it in the quick pick.
-      const pick = await showPortQuickPick(items, "Select a board: USB serial, Wi-Fi or Bluetooth");
+      const pick = await showPortQuickPick(items, "Select a board: ESP32 Emulator, USB serial, Wi-Fi or Bluetooth");
       if (!pick) {
         return;
       }
-      if (pick.device === WIFI_ADDRESS) {
+      if (pick.device === EMU_START) {
+        await vscode.commands.executeCommand("mcuctl.startEmu");
+        return;
+      }
+      if (pick.emuInstance) {
+        pickedEmu = pick.emuInstance;
+        device = pick.emuInstance.socketUrl || pick.emuInstance.device;
+      } else if (pick.device === WIFI_ADDRESS) {
         const typed = await askWifiAddress(bridge);
         if (!typed) {
           return;
@@ -205,6 +236,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             async () => bridge.connect(device)
           );
       updateStatus();
+      if (pickedEmu) {
+        await emuDisplayPanel.show(pickedEmu);
+      }
       const fsWarn =
         connected && typeof connected === "object"
           ? connected.filesystem_warning
@@ -238,6 +272,171 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   );
 
   firmwarePanel = new FirmwarePanel(context.extensionUri, context.extensionPath, bridge, activity);
+  emuDisplayPanel = new EmuDisplayPanel(context.extensionUri);
+  const emuEngine = new FirmwareEngine(context.extensionPath);
+
+  const showEmuDisplayCommand = async (nameArg?: string): Promise<void> => {
+    const running = await listEmuInstances(emuEngine);
+    if (!running.length) {
+      void vscode.window.showWarningMessage("mcuctl: no ESP32 emulator is running");
+      return;
+    }
+    let chosen: EmuInstanceInfo | undefined;
+    if (nameArg) {
+      chosen = running.find((i) => i.name === nameArg);
+    }
+    if (!chosen && running.length === 1) {
+      chosen = running[0];
+    }
+    if (!chosen) {
+      const pick = await vscode.window.showQuickPick(
+        running.map((i) => ({
+          label: `emu://${i.name}`,
+          description: `${i.chip} · ${i.engine}`,
+          detail: i.firmware,
+          inst: i,
+        })),
+        { placeHolder: "Select an ESP32 emulator display to show" }
+      );
+      chosen = pick?.inst;
+    }
+    if (chosen) {
+      await emuDisplayPanel.show(chosen);
+    }
+  };
+
+  const stopEmuCommand = async (nameArg?: string): Promise<void> => {
+    const running = await listEmuInstances(emuEngine);
+    if (!running.length) {
+      void vscode.window.showInformationMessage("mcuctl: no ESP32 emulator is running");
+      return;
+    }
+    let targetName = nameArg || (running.length === 1 ? running[0].name : "");
+    let stopAll = false;
+    if (!targetName) {
+      const pick = await vscode.window.showQuickPick(
+        [
+          ...running.map((i) => ({
+            label: `emu://${i.name}`,
+            description: `${i.chip} · ${i.engine}`,
+            name: i.name,
+            all: false,
+          })),
+          { label: "Stop all running emulators", description: `${running.length} running`, name: "", all: true },
+        ],
+        { placeHolder: "Stop which ESP32 emulator?" }
+      );
+      if (!pick) {
+        return;
+      }
+      targetName = pick.name;
+      stopAll = pick.all;
+    }
+    const dev = bridge.connectedDevice || "";
+    if (bridge.connected && (isEmuDevice(dev) || /^socket:\/\//i.test(dev))) {
+      await bridge.disconnect().catch(() => undefined);
+      updateStatus();
+    }
+    try {
+      const args = stopAll ? ["emu", "stop", "--all"] : ["emu", "stop", targetName];
+      const res = await emuEngine.cli<{ stopped?: string[] }>(args);
+      for (const n of res.stopped || []) {
+        emuDisplayPanel.close(n);
+      }
+      void vscode.window.showInformationMessage(
+        `mcuctl stopped emulator: ${(res.stopped || []).join(", ") || "none"}`
+      );
+    } catch (e: any) {
+      void vscode.window.showErrorMessage(`mcuctl stop emulator failed: ${e?.message || e}`);
+    }
+  };
+
+  const startEmuCommand = async (): Promise<void> => {
+    const src = await vscode.window.showQuickPick(
+      [
+        { label: "$(cloud-download) Download from OmniPython releases", id: "omnipython" },
+        { label: "$(cloud-download) Download from micropython.org", id: "micropython" },
+        { label: "$(file-binary) Pick local ESP32 firmware .bin file…", id: "file" },
+      ],
+      { title: "Start ESP32 Emulator — choose firmware" }
+    );
+    if (!src) {
+      return;
+    }
+    let firmwarePath = "";
+    if (src.id === "file") {
+      const picked = await vscode.window.showOpenDialog({
+        canSelectMany: false,
+        openLabel: "Boot in ESP32 Emulator",
+        filters: { "ESP32 Firmware": ["bin", "hex"] },
+      });
+      if (!picked?.length) {
+        return;
+      }
+      firmwarePath = picked[0].fsPath;
+    } else {
+      const tree = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: `mcuctl: loading ${src.id} ESP32 catalog…` },
+        async () => emuEngine.run<{ ports?: Array<{ port: string; boards: Array<{ board: string; label: string; family: string }> }> }>("download-tree", { source: src.id })
+      );
+      const esp = (tree.ports || []).find((p) => p.port === "esp32");
+      const boards = esp?.boards || [];
+      if (!boards.length) {
+        void vscode.window.showErrorMessage(`mcuctl: no ESP32 boards returned from ${src.id}`);
+        return;
+      }
+      const boardPick = await vscode.window.showQuickPick(
+        boards.map((b) => ({ label: b.label || b.board, description: b.family, detail: b.board, board: b.board })),
+        { title: `Choose ESP32 board (${src.id})`, matchOnDescription: true, matchOnDetail: true }
+      );
+      if (!boardPick) {
+        return;
+      }
+      const dl = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: `mcuctl: downloading ${boardPick.label}…` },
+        async () => emuEngine.run<{ artifact?: string; error?: string }>("download", { board: boardPick.board, source: src.id })
+      );
+      if (!dl.artifact) {
+        void vscode.window.showErrorMessage(`mcuctl: firmware download failed: ${dl.error || "no artifact"}`);
+        return;
+      }
+      firmwarePath = dl.artifact;
+    }
+
+    const extraLine = await vscode.window.showInputBox({
+      title: "Optional esp-emu flags (leave blank for autodetect)",
+      prompt: "Pass esp-emu CLI flags (e.g. --fresh --psram-size 32M --csi-sensor ov5647)",
+      placeHolder: "Optional extra flags…",
+    });
+    if (extraLine === undefined) {
+      return;
+    }
+    const extraTokens = splitCliFlags(extraLine);
+    try {
+      const inst = await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: "mcuctl: starting ESP32 emulator (downloading esp-emu if needed)…",
+        },
+        async () => emuEngine.cli<EmuInstanceInfo>(["emu", "start", firmwarePath, "--no-open", ...extraTokens])
+      );
+      await emuDisplayPanel.show(inst);
+      const target = inst.socketUrl || inst.device;
+      await bridge.ensureStarted();
+      try {
+        await bridge.connect(target);
+        updateStatus();
+        void vscode.window.showInformationMessage(`mcuctl ESP32 emulator ready: emu://${inst.name} (${inst.chip})`);
+      } catch (connErr: any) {
+        void vscode.window.showWarningMessage(
+          `ESP32 emulator emu://${inst.name} started, but REPL connect failed: ${connErr?.message || connErr}`
+        );
+      }
+    } catch (e: any) {
+      void vscode.window.showErrorMessage(`mcuctl start ESP32 emulator failed: ${e?.message || e}`);
+      log.appendLine(String(e));
+    }
+  };
 
   registerEditSaveHook(bridge, context, log);
 
@@ -264,6 +463,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("mcuctl.openFtp", () => ftpProvider.openInPanel()),
     vscode.commands.registerCommand("mcuctl.openFtpEditor", () => ftpProvider.openInEditor()),
     vscode.commands.registerCommand("mcuctl.openFirmware", () => firmwarePanel.reveal()),
+    vscode.commands.registerCommand("mcuctl.startEmu", startEmuCommand),
+    vscode.commands.registerCommand("mcuctl.showEmuDisplay", showEmuDisplayCommand),
+    vscode.commands.registerCommand("mcuctl.stopEmu", stopEmuCommand),
     vscode.commands.registerCommand("mcuctl.openRepl", async () => {
       if (!(await ensureConnected())) {
         return;
@@ -832,6 +1034,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       // Must dispose the bridge here too — Cursor/WSL reloads sometimes skip
       // deactivate(), which previously left python.exe sidecars holding COM ports.
       agentRpc.dispose();
+      emuDisplayPanel?.dispose();
       bridge.dispose();
       activity.event("deactivate", { message: "extension deactivated" });
     },
@@ -842,14 +1045,75 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   }
 }
 
-type PortPickItem = vscode.QuickPickItem & { device: string };
+type PortPickItem = vscode.QuickPickItem & { device: string; emuInstance?: EmuInstanceInfo };
 
+/** The picker's "start ESP32 emulator" entry. */
+const EMU_START = "emu:start";
 /** The picker's "type an address" entry. */
 const WIFI_ADDRESS = "wifi:address";
 /** The picker's "scan for Bluetooth boards" entry. */
 const BLE_SCAN = "ble:scan";
 /** The picker's "look for Wi-Fi boards on this network" entry. */
 const WIFI_SCAN = "wifi:scan";
+
+async function listEmuInstances(engine: FirmwareEngine): Promise<EmuInstanceInfo[]> {
+  try {
+    const res = await engine.cli<{ instances?: EmuInstanceInfo[] }>(["emu", "list"]);
+    return Array.isArray(res.instances) ? res.instances : [];
+  } catch {
+    return [];
+  }
+}
+
+function emuQuickPicks(instances: EmuInstanceInfo[]): PortPickItem[] {
+  const rows: PortPickItem[] = instances.map((i) => ({
+    label: `$(vm-running) emu://${i.name}`,
+    description: `${i.chip} · ${i.engine}`,
+    detail: i.firmware ? `${i.firmware} · display ${i.displayUrl || ""}` : i.displayUrl,
+    device: i.device,
+    emuInstance: i,
+  }));
+  return [
+    { label: "ESP32 Emulator", kind: vscode.QuickPickItemKind.Separator, device: "" },
+    ...rows,
+    {
+      label: "$(add) Start ESP32 Emulator…",
+      description: "boot any ESP32 firmware in esp-emu",
+      device: EMU_START,
+    },
+  ];
+}
+
+function splitCliFlags(line: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote = "";
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = "";
+      } else if (ch === "\\" && quote === '"' && i + 1 < line.length) {
+        cur += line[++i];
+      } else {
+        cur += ch;
+      }
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        out.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) {
+    out.push(cur);
+  }
+  return out;
+}
 
 function serialSection(items: PortPickItem[]): PortPickItem[] {
   if (!items.length) {

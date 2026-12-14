@@ -1141,8 +1141,16 @@ def start(
         elif device.lower().startswith("ble://"):
             raise HoldError("a ble:// board can't be held yet; use serial or ws://")
         else:
-            pump_spec = {"kind": "serial", "port": device, "baud": baud}
-            is_com = bool(re.fullmatch(r"(?i)com\d+", device))
+            port_dev = device
+            if device.lower().startswith("emu://"):
+                from . import esp_emu
+
+                try:
+                    port_dev = esp_emu.resolve_emu_device(device)
+                except esp_emu.EmuError as e:
+                    raise HoldError(str(e)) from e
+            pump_spec = {"kind": "serial", "port": port_dev, "baud": baud}
+            is_com = bool(re.fullmatch(r"(?i)com\d+", port_dev))
             pump_python = cli.resolve_python() if (_on_wsl() and is_com) else sys.executable
 
     d = hold_dir(key)

@@ -7,8 +7,8 @@
 // event. If the host exits, the shell starts it again; when the window
 // closes, the host and everything it started go with it.
 //
-// The emulator is a second window: MicroPython compiled to WebAssembly,
-// which the sidecar drives as a board on a serial line (emu://). Its lines
+// The simulator is a second window: MicroPython compiled to WebAssembly,
+// which the sidecar drives as a board on a serial line (sim://). Its lines
 // ride the same channel; the shell sends them to that window instead of
 // the page, and opens the window when the sidecar asks for the board.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -298,6 +298,62 @@ fn emu_alive(ready: bool, emu: State<'_, Arc<Emu>>) {
     }
 }
 
+fn esp_emu_window_label(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    format!("esp-emu-{}", if clean.is_empty() { "default" } else { &clean })
+}
+
+#[tauri::command]
+async fn open_esp_emu_window(
+    app: AppHandle,
+    name: String,
+    url: String,
+    title: Option<String>,
+) -> Result<(), String> {
+    let parsed: tauri::Url = url.parse().map_err(|e| format!("invalid display URL: {e}"))?;
+    let host = parsed.host_str().unwrap_or("");
+    if parsed.scheme() != "http" || (host != "127.0.0.1" && host != "localhost") {
+        return Err("refusing non-loopback emulator display URL".into());
+    }
+    let label = esp_emu_window_label(&name);
+    if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.navigate(parsed);
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return Ok(());
+    }
+    let win_title = title.unwrap_or_else(|| format!("ESP32 Emulator — {name}"));
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(parsed))
+        .title(win_title)
+        .inner_size(840.0, 560.0)
+        .min_inner_size(400.0, 300.0)
+        .background_color(tauri::window::Color(20, 22, 26, 255))
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn close_esp_emu_window(app: AppHandle, name: Option<String>) -> Result<(), String> {
+    if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
+        let label = esp_emu_window_label(n.trim());
+        if let Some(w) = app.get_webview_window(&label) {
+            let _ = w.close();
+        }
+    } else {
+        for (label, win) in app.webview_windows() {
+            if label.starts_with("esp-emu-") {
+                let _ = win.close();
+            }
+        }
+    }
+    Ok(())
+}
+
 fn open_emulator(app: &AppHandle, host: &Arc<Host>, emu: &Arc<Emu>) {
     if let Some(w) = app.get_webview_window(EMU_WINDOW) {
         let _ = w.show();
@@ -462,7 +518,8 @@ fn spawn_host(python: &Path, log: &Path) -> std::io::Result<(Child, ChildStdin, 
         // If this app is force-killed, the host and its sidecar end with it
         // even when the job object didn't take (or a pipe stays open).
         .env("MCUCTL_EXIT_WITH_PARENT", "1")
-        // List the emulator among the ports.
+        // List the MicroPython-WASM simulator among the ports.
+        .env("MCUCTL_SIMULATOR", "1")
         .env("MCUCTL_EMULATOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -653,7 +710,9 @@ fn main() {
             emu_fs_save,
             emu_fit,
             emu_pin,
-            emu_alive
+            emu_alive,
+            open_esp_emu_window,
+            close_esp_emu_window
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -679,6 +738,11 @@ fn main() {
             let quitter = handle.clone();
             main.on_window_event(move |event| match event {
                 WindowEvent::CloseRequested { api, .. } => {
+                    for (label, win) in quitter.webview_windows() {
+                        if label.starts_with("esp-emu-") {
+                            let _ = win.close();
+                        }
+                    }
                     if quitter.get_webview_window(EMU_WINDOW).is_some() {
                         api.prevent_close();
                         let app = quitter.clone();

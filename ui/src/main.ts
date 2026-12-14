@@ -6,9 +6,10 @@ import { Repl } from "./repl";
 import { Editor } from "./editor";
 import { initSplitters } from "./splitters";
 import { BROWSER_COMMANDS, PanelState, installVsCodeShim, panelStatus } from "./host";
-import { pickDevice, rememberDevice } from "./connect";
+import { connectPickedDevice, pickDevice, rememberDevice } from "./connect";
 import { confirmDialog, pickOne, promptText, saveAsDialog, toast } from "./dialogs";
 import { firmwareDialog } from "./firmware";
+import { EmuDisplayHost, EmuInstance, emuLauncherDialog } from "./emu";
 import { PackageResult, installersFor, searchPackagesDialog } from "./packages";
 import { askPassword, isBleDevice, isWifiDevice, needsPassword, wifiAccessDialog } from "./wifi";
 
@@ -61,6 +62,52 @@ el("console-body").append(plotter.pane);
 repl.onOutput((bytes) => plotter.feed(bytes));
 plotToggle.addEventListener("click", () => plotter.toggle());
 plotter.restore();
+
+const MIRROR_SNIPPET = [
+  "import board_config, displaydev.remotedisplay as _rd",
+  "_d = getattr(board_config, 'display_drv', None)",
+  "if _d is None:",
+  "    raise RuntimeError('board_config has no display_drv')",
+  "try:",
+  "    _rd.mirror(_d, port=80, password=None, advertise=False)",
+  "except TypeError:",
+  "    _rd.mirror(_d)",
+  "print('MIRROR_OK')",
+].join("\n");
+
+async function mirrorConnectedBoard(force = false): Promise<void> {
+  if (!force && !board.connected) {
+    toast("Connect to the emulator REPL first before mirroring", "warning");
+    return;
+  }
+  try {
+    const res: { output?: string } = await rpc.call("exec", { code: MIRROR_SNIPPET, follow: true });
+    if (String(res.output || "").includes("MIRROR_OK")) {
+      toast("RemoteDisplay mirror started on /display/");
+    }
+  } catch (e: any) {
+    toast(`RemoteDisplay mirror failed: ${e?.message || e}`, "warning");
+  }
+}
+
+// Live ESP32 hardware emulator display (docked in browser UI; Tauri window in desktop app).
+const emuDisplayToggle = el<HTMLButtonElement>("emu-display-toggle");
+const emuDisplay = new EmuDisplayHost(
+  (open) => {
+    emuDisplayToggle.setAttribute("aria-pressed", String(open));
+    emuDisplayToggle.classList.toggle("is-active", open);
+    requestAnimationFrame(() => repl.fit());
+  },
+  () => void mirrorConnectedBoard(true)
+);
+el("workspace").append(emuDisplay.pane);
+emuDisplayToggle.addEventListener("click", () => {
+  if (emuDisplay.open) {
+    emuDisplay.hide();
+  } else {
+    void showEmuDisplayFlow();
+  }
+});
 
 const editorTitle = el<HTMLElement>("editor-where");
 const saveBtn = el<HTMLButtonElement>("save-btn");
@@ -176,14 +223,116 @@ async function connectTo(device: string): Promise<void> {
   }
 }
 
+async function showEmuDisplayFlow(deviceHint?: string): Promise<void> {
+  const res: { instances?: EmuInstance[] } = await rpc.call("emu_list", { all: false });
+  const running = res.instances || [];
+  if (!running.length) {
+    toast("No ESP32 emulator is running", "warning");
+    return;
+  }
+  const wantedName = deviceHint?.startsWith("emu://") ? deviceHint.slice("emu://".length) : "";
+  let chosen = running.find((i) => wantedName && i.name === wantedName) || (running.length === 1 ? running[0] : null);
+  if (!chosen) {
+    chosen = await pickOne(
+      "Show display for which ESP32 emulator?",
+      running.map((i) => ({ label: `emu://${i.name}`, detail: `${i.chip} · ${i.engine}`, value: i }))
+    );
+  }
+  if (chosen) {
+    emuDisplayToggle.hidden = false;
+    await emuDisplay.show(chosen);
+  }
+}
+
+async function startEmuFlow(): Promise<void> {
+  const inst = await emuLauncherDialog(rpc);
+  if (!inst) {
+    return;
+  }
+  emuDisplayToggle.hidden = false;
+  await emuDisplay.show(inst);
+  panelStatus(`Waiting for ${inst.device} (${inst.chip})…`, "active");
+  try {
+    let lastErr: any;
+    const attempts = inst.engine === "wasm" ? 3 : 1;
+    for (let i = 0; i < attempts; i++) {
+      try {
+        await connectTo(inst.device);
+        lastErr = null;
+        break;
+      } catch (e: any) {
+        lastErr = e;
+        if (i + 1 < attempts) {
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      }
+    }
+    if (lastErr) {
+      throw lastErr;
+    }
+    rememberDevice(inst.device);
+    if (inst.wantMirror) {
+      await mirrorConnectedBoard(true);
+    }
+    toast(`ESP32 emulator ready: ${inst.device} (${inst.chip})`);
+  } catch (e: any) {
+    toast(`Emulator started (${inst.device}), REPL connect: ${e?.message || e}`, "warning");
+    panelStatus("Disconnected");
+  }
+}
+
+async function stopEmuFlow(): Promise<void> {
+  const res: { instances?: EmuInstance[] } = await rpc.call("emu_list", { all: false });
+  const running = res.instances || [];
+  if (!running.length) {
+    toast("No ESP32 emulator is running");
+    return;
+  }
+  let targetName = running.length === 1 ? running[0].name : "";
+  if (!targetName) {
+    const pick = await pickOne(
+      "Stop which ESP32 emulator?",
+      [
+        ...running.map((i) => ({ label: `emu://${i.name}`, detail: `${i.chip} · ${i.engine}`, value: i.name })),
+        { label: "Stop all running emulators", detail: `${running.length} running`, value: "__all__" },
+      ]
+    );
+    if (!pick) {
+      return;
+    }
+    targetName = pick;
+  }
+  if (board.connected && (targetName === "__all__" || board.device === `emu://${targetName}`)) {
+    await disconnectFlow();
+  }
+  const stopped: { stopped?: string[] } = await rpc.call(
+    "emu_stop",
+    targetName === "__all__" ? { all: true } : { name: targetName }
+  );
+  const stoppedNames = stopped.stopped || [];
+  emuDisplay.closeDesktop(targetName === "__all__" ? undefined : (stoppedNames.length ? stoppedNames : [targetName]));
+  const rest: { instances?: EmuInstance[] } = await rpc.call("emu_list", { all: false }).catch(() => ({}));
+  if (!(rest.instances || []).length) {
+    emuDisplay.clear();
+    emuDisplayToggle.hidden = true;
+  } else if (emuDisplay.activeInstance && stoppedNames.includes(emuDisplay.activeInstance.name)) {
+    emuDisplay.clear();
+  }
+  toast(`Stopped emulator: ${stoppedNames.join(", ") || "none"}`);
+}
+
 async function connectFlow(): Promise<void> {
   const device = await pickDevice(rpc);
   if (!device) {
     return;
   }
+  if (device === "__start_emu__") {
+    await startEmuFlow();
+    return;
+  }
   panelStatus(`Connecting to ${device}…`, "active");
   try {
-    await connectTo(device);
+    await connectPickedDevice(device, connectTo, showEmuDisplayFlow);
     rememberDevice(device);
   } catch (e: any) {
     if (e.message !== "cancelled") {
@@ -272,6 +421,15 @@ async function runCommand(command: string): Promise<void> {
         },
         reconnect: (device) => reconnectAfterReset(device, 30),
       });
+      return;
+    case "mcuctl.startEmu":
+      await startEmuFlow();
+      return;
+    case "mcuctl.showEmuDisplay":
+      await showEmuDisplayFlow(board.device);
+      return;
+    case "mcuctl.stopEmu":
+      await stopEmuFlow();
       return;
     case "mcuctl.usbRestart":
       await usbRestartFlow();
@@ -600,6 +758,9 @@ installVsCodeShim(rpc, {
   onState: (state) => {
     const was = board.connected;
     board = state;
+    if (state.connected && state.device.startsWith("emu://")) {
+      emuDisplayToggle.hidden = false;
+    }
     if (state.connected && !repl.running) {
       // A connect from this tab, another tab, or before a reload: show the REPL.
       repl.start().catch((e: any) => repl.note(`REPL failed to start: ${e.message}`));

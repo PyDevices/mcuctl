@@ -292,6 +292,40 @@ class SidecarRelayTests(unittest.TestCase):
         reply = self.mod.json.loads(ws.send_text.call_args[0][0])
         self.assertEqual((reply["type"], reply["id"]), ("error", 3))
 
+    def test_on_wsl_an_emulator_connects_through_a_linux_sidecar(self):
+        def fake():
+            return mock.Mock(stdin=mock.Mock(), stdout=[])
+
+        def methods(proc):
+            return [self.mod.json.loads(c[0][0])["method"] for c in proc.stdin.write.call_args_list]
+
+        windows, linux = fake(), fake()
+        linux.poll.return_value = None
+        ws = mock.Mock()
+        from mcuctl import cli
+
+        with (
+            mock.patch.object(self.mod.SidecarRelay, "_spawn", side_effect=[windows, linux]) as spawn,
+            mock.patch.object(cli, "resolve_python", return_value="/usr/bin/python3"),
+            mock.patch.object(self.mod.os, "name", "posix"),
+        ):
+            relay = self.mod.SidecarRelay("python.exe")
+            relay.subscribe(ws)
+            relay.send('{"id": 1, "method": "connect", "params": {"device": "emu://default"}}', ws)
+            relay.send('{"id": 2, "method": "eval"}', ws)
+            relay.send('{"id": 3, "method": "list_ports"}', ws)
+            self.assertEqual(methods(linux), ["connect", "eval"])
+            self.assertEqual(methods(windows), ["disconnect", "list_ports"])  # it alone sees COM ports
+
+            # What the sidecar it left says about its old board isn't news here.
+            relay._route('{"type":"notify","method":"transport_dead"}', windows)
+            ws.send_text.assert_not_called()
+
+            relay.send('{"id": 4, "method": "connect", "params": {"device": "COM3"}}', ws)
+            self.assertEqual(methods(linux)[-1], "disconnect")
+            self.assertEqual(methods(windows)[-1], "connect")
+            self.assertEqual(spawn.call_count, 2)
+
     def test_a_request_with_a_timeout_gives_up(self):
         relay, proc = self._relay_with_fake_proc([])
         with self.assertRaises(Exception) as cm:

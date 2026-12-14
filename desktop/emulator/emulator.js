@@ -1,7 +1,7 @@
 /*
  * The emulator window: an EmuBoard wired to mcuctl through the desktop shell.
  *
- * mcuctl's sidecar sees this window as a board on a serial line (emu:// in
+ * mcuctl's sidecar sees this window as a board on a serial line (sim:// in
  * the sidecar). The shell routes the sidecar's emu_* notifications here as
  * "emu-line" events, and this page answers with host_send lines the
  * sidecar's stdin reader hands straight to the link.
