@@ -1894,7 +1894,7 @@ class EmuDisplayServer:
         os.replace(tmp, self.flash_path)
 
     def save_flash(self, data: bytes, seq: Optional[str] = None) -> bool:
-        """Keep the page's flash, unless :meth:`write_flash` ran after it was loaded."""
+        """Keep the page's flash, unless `write_flash` ran after it was loaded."""
         with self._flash_lock:
             if seq is not None and seq != str(self._flash_seq):
                 return False

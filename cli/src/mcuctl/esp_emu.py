@@ -753,7 +753,7 @@ def _helper_env() -> dict[str, str]:
 def start_instance(firmware_path: Path, **options: Any) -> dict[str, Any]:
     """Start a managed background ESP32 emulator instance and its display server.
 
-    Takes the options of :func:`_start_instance`. A start that fails stops every
+    Takes the options of `_start_instance`. A start that fails stops every
     process it had already started.
     """
     started: dict[str, subprocess.Popen] = {}
