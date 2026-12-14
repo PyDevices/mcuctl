@@ -108,6 +108,60 @@ class EmuInstallTests(unittest.TestCase):
             ):
                 emu_install._download_file("https://example/a.tar.gz", dest, bad_sha)
 
+    @unittest.skipIf(os.name == "nt", "uses a shell script as the stand-in binary")
+    def test_install_replaces_a_binary_that_will_not_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "bin" / "esp-emu"
+            exe.parent.mkdir()
+            exe.write_bytes(b"\x7fELF truncated download")
+            exe.chmod(0o755)
+            archive = io.BytesIO()
+            script = b"#!/bin/sh\necho esp-emu 1.5.0\n"
+            with tarfile.open(fileobj=archive, mode="w:gz") as tf:
+                info = tarfile.TarInfo("esp-emu-1.5.0/esp-emu")
+                info.size, info.mode = len(script), 0o755
+                tf.addfile(info, io.BytesIO(script))
+
+            def fake_open(url, timeout=0.0):
+                if url.endswith("SHA256SUMS"):
+                    name = "esp-emu-1.5.0-x86_64-unknown-linux-gnu.tar.gz"
+                    body = f"{hashlib.sha256(archive.getvalue()).hexdigest()}  {name}\n".encode()
+                else:
+                    body = archive.getvalue()
+                resp = io.BytesIO(body)
+                resp.headers = {"Content-Length": str(len(body))}
+                return resp
+
+            with (
+                mock.patch.dict(os.environ, {"MCUCTL_EMU_DIR": td, "MCUCTL_ESP_EMU": ""}),
+                mock.patch.object(
+                    emu_install, "native_emu_target", return_value="x86_64-unknown-linux-gnu"
+                ),
+                mock.patch.object(emu_install, "resolve_latest_version", return_value="1.5.0"),
+                mock.patch.object(emu_install, "_http_open", side_effect=fake_open),
+            ):
+                self.assertFalse(emu_install.status()["espEmu"]["installed"])
+                res = emu_install.ensure_installed(["esp-emu"])
+            self.assertEqual(res["actions"], ["installed esp-emu 1.5.0"])
+            self.assertTrue(res["espEmu"]["installed"])
+            self.assertEqual(res["espEmu"]["version"], "1.5.0")
+
+    def test_missing_override_binary_is_an_error_not_a_silent_fallback(self):
+        with mock.patch.dict(os.environ, {"MCUCTL_ESP_EMU": "/nope/esp-emu"}):
+            with self.assertRaisesRegex(emu_install.InstallError, "MCUCTL_ESP_EMU"):
+                emu_install.find_esp_emu()
+        with mock.patch.dict(os.environ, {"MCUCTL_ESP_EMU_RELAY": "/nope/relay"}):
+            with self.assertRaisesRegex(emu_install.InstallError, "MCUCTL_ESP_EMU_RELAY"):
+                emu_install.find_esp_emu_relay()
+        with tempfile.TemporaryDirectory() as td:
+            broken = Path(td) / "esp-emu"
+            broken.write_bytes(b"not a program")
+            env = {"MCUCTL_EMU_DIR": td, "MCUCTL_ESP_EMU": str(broken)}
+            with mock.patch.dict(os.environ, env):
+                with mock.patch.object(emu_install, "native_emu_supported", return_value=True):
+                    with self.assertRaisesRegex(emu_install.InstallError, "does not run"):
+                        emu_install.ensure_installed(["esp-emu"])
+
 
 class EmuFat32Tests(unittest.TestCase):
     def test_builds_valid_fat32_with_lfn_and_subdirs(self):

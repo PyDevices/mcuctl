@@ -133,13 +133,27 @@ def _exe_name(base: str) -> str:
     return f"{base}.exe" if sys.platform == "win32" else base
 
 
+def _override_binary(env_var: str) -> Optional[Path]:
+    """Path named by ``env_var``, or None when it is unset.
+
+    Raises:
+        InstallError: If the variable names a file that isn't there. Falling back
+            to another copy would run a different emulator than the one asked for.
+    """
+    env = os.environ.get(env_var, "").strip()
+    if not env:
+        return None
+    p = Path(env).expanduser()
+    if not p.is_file():
+        raise InstallError(f"{env_var} is set to {p}, which is not a file")
+    return p
+
+
 def find_esp_emu() -> Optional[Path]:
     """Locate an installed native ``esp-emu`` binary, or None."""
-    env = os.environ.get("MCUCTL_ESP_EMU", "").strip()
-    if env:
-        p = Path(env).expanduser()
-        if p.is_file():
-            return p
+    override = _override_binary("MCUCTL_ESP_EMU")
+    if override is not None:
+        return override
     managed = bin_dir() / _exe_name("esp-emu")
     if managed.is_file():
         return managed
@@ -154,11 +168,9 @@ def find_esp_emu() -> Optional[Path]:
 
 def find_esp_emu_relay() -> Optional[Path]:
     """Locate an installed ``esp-emu-relay`` binary, or None."""
-    env = os.environ.get("MCUCTL_ESP_EMU_RELAY", "").strip()
-    if env:
-        p = Path(env).expanduser()
-        if p.is_file():
-            return p
+    override = _override_binary("MCUCTL_ESP_EMU_RELAY")
+    if override is not None:
+        return override
     exe = _exe_name("esp-emu-relay")
     managed = bin_dir() / exe
     if managed.is_file():
@@ -255,6 +267,8 @@ def status() -> dict[str, Any]:
     """Report what simulator components are currently installed on this machine."""
     emu = find_esp_emu()
     relay = find_esp_emu_relay()
+    emu_version = binary_version(emu) if emu else ""
+    relay_version = binary_version(relay) if relay else ""
     wasm_www = find_wasm_www()
     examples = find_examples_root()
     manifest = read_manifest()
@@ -265,14 +279,14 @@ def status() -> dict[str, Any]:
         "nativeTarget": native_emu_target(),
         "relayTarget": (relay_target() or ("", ""))[0] or None,
         "espEmu": {
-            "installed": emu is not None,
+            "installed": bool(emu_version),
             "path": str(emu) if emu else None,
-            "version": binary_version(emu) if emu else None,
+            "version": emu_version or None,
         },
         "relay": {
-            "installed": relay is not None,
+            "installed": bool(relay_version),
             "path": str(relay) if relay else None,
-            "version": binary_version(relay) if relay else None,
+            "version": relay_version or None,
         },
         "wasm": {
             "installed": wasm_www is not None,
@@ -474,6 +488,30 @@ def default_components(include_wasm: bool = False) -> list[str]:
     return comps
 
 
+def _needs_fetch(
+    existing: Optional[Path], wanted: str, env_var: str, log: Callable[[str], None]
+) -> bool:
+    """True when ``existing`` is missing, won't run, or isn't version ``wanted``.
+
+    Raises:
+        InstallError: If the binary that won't run is the one ``env_var`` names,
+            since a fresh download would never be used.
+    """
+    if existing is None:
+        return True
+    found = binary_version(existing)
+    if not found:
+        if _override_binary(env_var) == existing:
+            raise InstallError(f"{existing}, set by {env_var}, does not run")
+        log(f"{existing} does not run; downloading a fresh copy")
+        return True
+    if wanted and found != wanted:
+        return True
+    if existing.parent != bin_dir():
+        log(f"using {existing.name} {found} already at {existing}")
+    return False
+
+
 def ensure_installed(
     components: Optional[list[str]] = None,
     *,
@@ -508,14 +546,12 @@ def ensure_installed(
                 if "wasm" not in wanted and find_wasm_www() is None:
                     to_fetch.append("wasm")
                 continue
-            existing = find_esp_emu()
-            if force or existing is None or (emu_ver and binary_version(existing) != emu_ver):
+            if force or _needs_fetch(find_esp_emu(), emu_ver, "MCUCTL_ESP_EMU", log):
                 to_fetch.append("esp-emu")
         elif comp == "relay":
             if relay_target() is None:
                 continue
-            existing = find_esp_emu_relay()
-            if force or existing is None or (rel_ver and binary_version(existing) != rel_ver):
+            if force or _needs_fetch(find_esp_emu_relay(), rel_ver, "MCUCTL_ESP_EMU_RELAY", log):
                 to_fetch.append("relay")
         elif comp == "wasm":
             if force or find_wasm_www() is None or (emu_ver and manifest.get("wasmVersion") != emu_ver):
