@@ -1988,6 +1988,8 @@ class EmuDisplayServer:
                 ):
                     return False
                 self.close_connection = True
+                # Closing with a body unread resets the connection, and the answer is lost.
+                self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 65536))
                 self.send_error(403, "not from this page")
                 return True
 
