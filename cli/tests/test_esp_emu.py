@@ -10,9 +10,12 @@ import hashlib
 import io
 import json
 import os
+import socket
 import struct
+import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import urllib.request
 import zlib
@@ -516,6 +519,72 @@ class EspEmuCoreTests(unittest.TestCase):
                     self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
             finally:
                 srv.stop()
+
+    def _wasm_server(self) -> tuple[emu_display.EmuDisplayServer, int]:
+        srv = emu_display.EmuDisplayServer(
+            name="wtest", chip="esp32s3", engine="wasm", display_port=0, uart_port=esp_emu._alloc_port()
+        )
+        self.addCleanup(srv.stop)
+        return srv, srv.start()
+
+    def _open_page(self, port: int) -> tuple[socket.socket, bytes]:
+        s = socket.create_connection(("127.0.0.1", port), timeout=3)
+        self.addCleanup(s.close)
+        s.sendall(
+            b"GET /ws/uart HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        return s, s.recv(4096)
+
+    def test_only_one_page_runs_a_wasm_emulator(self) -> None:
+        srv, port = self._wasm_server()
+        self.assertFalse(srv.status_payload()["wasmPage"])
+        first, reply = self._open_page(port)
+        self.assertIn(b"101", reply.split(b"\r\n")[0])
+        self.assertTrue(srv.status_payload()["wasmPage"])
+        _second, reply = self._open_page(port)
+        self.assertIn(b"409", reply.split(b"\r\n")[0])
+
+        # Closing the page takes the chip, its ready mark and its picture with it.
+        srv._wasm_ready_event.set()
+        srv._wasm_frame_png, srv._wasm_frame_w, srv._wasm_frame_h, srv._wasm_frame_seq = b"x", 4, 2, 1
+        first.close()
+        deadline = time.monotonic() + 3
+        while srv.status_payload()["wasmPage"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        st = srv.status_payload()
+        self.assertEqual((st["wasmPage"], st["wasmReady"], st["hwFrame"]["available"]), (False, False, False))
+        _third, reply = self._open_page(port)
+        self.assertIn(b"101", reply.split(b"\r\n")[0])
+
+    def test_connecting_without_a_display_page_names_the_page(self) -> None:
+        srv, port = self._wasm_server()
+        self.assertEqual(srv.wait_ready(5, page_grace=0.1), {"ready": False, "page": False})
+        inst = {"name": "wtest", "engine": "wasm", "displayPort": port, "displayUrl": f"http://127.0.0.1:{port}/"}
+        with self.assertRaises(esp_emu.EmuError) as ctx:
+            esp_emu.wait_until_booted(inst, timeout=0.3)
+        self.assertIn(inst["displayUrl"], str(ctx.exception))
+        srv._wasm_ready_event.set()
+        esp_emu.wait_until_booted(inst, timeout=0.3)
+        esp_emu.wait_until_booted({**inst, "engine": "native", "displayPort": 1})
+
+    def test_emu_start_opens_the_page_the_wasm_engine_needs(self) -> None:
+        def opened(engine: str, *flags: str) -> bool:
+            state = {"name": "d", "engine": engine, "displayUrl": "http://127.0.0.1:9/"}
+            with (
+                mock.patch.object(esp_emu, "start_instance", return_value=state),
+                mock.patch("mcuctl.cli.out"),
+                mock.patch("webbrowser.open", return_value=True) as op,
+                mock.patch.object(sys, "argv", ["mcuctl", "emu", "start", "fw.bin", *flags]),
+                mock.patch("sys.stderr"),
+            ):
+                cli.main()
+            return op.called
+
+        self.assertTrue(opened("wasm"))
+        self.assertFalse(opened("wasm", "--no-open"))
+        self.assertFalse(opened("native"))
+        self.assertTrue(opened("native", "--open"))
 
     def test_py_and_mpy_i2c_bus_pin_and_device_autodetection(self):
         # 1) Python AST factory + writeto_mem + address kwarg extraction

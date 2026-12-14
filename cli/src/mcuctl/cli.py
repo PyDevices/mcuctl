@@ -2613,8 +2613,17 @@ def cmd_emu(ns: argparse.Namespace) -> None:
             extra_args=extra,
             on_log=lambda m: print(f"mcuctl emu: {m}", file=sys.stderr),
         )
-        if getattr(ns, "open_display", False) and st.get("displayUrl"):
-            webbrowser.open(str(st["displayUrl"]))
+        open_display = getattr(ns, "open_display", None)
+        url = str(st.get("displayUrl") or "")
+        # The WASM engine runs inside the display page: no page, no emulator.
+        needs_page = st.get("engine") == "wasm"
+        if url and (needs_page if open_display is None else open_display):
+            needs_page = not webbrowser.open(url) and needs_page
+        if url and needs_page:
+            print(
+                f"mcuctl emu: open {url} in a browser to run the emulator; it stops when the page closes",
+                file=sys.stderr,
+            )
         out(st)
         return
     if sub == "run":
@@ -3652,7 +3661,13 @@ def build_parser() -> argparse.ArgumentParser:
     ems.add_argument("--sd-dir", dest="sd_dir", default="", help="Pack a directory into a FAT32 SD card image")
     ems.add_argument("--hosted-slave", dest="hosted_slave", default="", help="ESP32-C6/C5 ESP-Hosted slave .bin for P4")
     ems.add_argument("--mirror", action="store_true", help="Start displaydev.remotedisplay.mirror() after boot")
-    ems.add_argument("--open", dest="open_display", action="store_true", help="Open the live display page in a browser")
+    ems.add_argument(
+        "--open",
+        dest="open_display",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Open the live display page in a browser (default with the WASM engine, which runs in that page)",
+    )
     ems.set_defaults(func=cmd_emu)
 
     emr = emsub.add_parser(

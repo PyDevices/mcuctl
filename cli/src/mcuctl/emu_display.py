@@ -506,7 +506,7 @@ class WasmUartBridge:
         self._tcp_sock: Optional[socket.socket] = None
         self._tcp_client: Optional[socket.socket] = None
         self._ws_send: Optional[Any] = None
-        self._rx_backlog = bytearray()
+        self._claimed = False
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
@@ -535,24 +535,27 @@ class WasmUartBridge:
         with self._lock:
             return self._tcp_client is not None
 
+    def has_page(self) -> bool:
+        """True while a display page is running the emulator."""
+        with self._lock:
+            return self._claimed
+
+    def claim(self) -> bool:
+        """Make the calling page the one that runs the emulator; False when one already does."""
+        with self._lock:
+            if self._claimed:
+                return False
+            self._claimed = True
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            self._claimed = False
+            self._ws_send = None
+
     def attach_ws(self, send_bytes_cb: Any) -> None:
         with self._lock:
             self._ws_send = send_bytes_cb
-            if self._rx_backlog:
-                pending = bytes(self._rx_backlog)
-                self._rx_backlog.clear()
-            else:
-                pending = b""
-        if pending:
-            try:
-                send_bytes_cb(pending)
-            except Exception:
-                pass
-
-    def detach_ws(self, send_bytes_cb: Any) -> None:
-        with self._lock:
-            if self._ws_send is send_bytes_cb:
-                self._ws_send = None
 
     def push_from_wasm(self, data: bytes) -> None:
         """Bytes emitted by the WASM chip's UART0 -> forward to the connected TCP client."""
@@ -596,9 +599,8 @@ class WasmUartBridge:
                     if not chunk:
                         break
                     with self._lock:
+                        # With no page open there is no chip to hear this.
                         cb = self._ws_send
-                        if cb is None:
-                            self._rx_backlog.extend(chunk)
                     if cb is not None:
                         try:
                             cb(chunk)
@@ -932,8 +934,12 @@ async function pollStatus() {
     }
 
     if (st.engine === "wasm" && !window.__wasmBooted) {
-      window.__wasmBooted = true;
-      void startWasm(st);
+      if (st.wasmPage) {
+        window.__wasmState = "Running in another window; showing its display here";
+      } else {
+        window.__wasmBooted = true;
+        void startWasm(st);
+      }
     }
     applyLayer();
     await pollFrame();
@@ -1007,7 +1013,6 @@ function parseI2cDevs(specs, i2cBuses) {
 }
 
 async function startWasm(st) {
-  wasmLog.style.display = "block";
   const appendLog = (txt) => {
     if (!txt) return;
     wasmLog.textContent += txt;
@@ -1016,6 +1021,20 @@ async function startWasm(st) {
     }
     wasmLog.scrollTop = wasmLog.scrollHeight;
   };
+  // One page runs the emulator and the rest show its frames. The server takes one
+  // UART connection, so opening it first decides which page this is.
+  const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${wsProto}//${location.host}/ws/uart`);
+  ws.binaryType = "arraybuffer";
+  const isRunner = await new Promise((resolve) => {
+    ws.onopen = () => resolve(true);
+    ws.onerror = () => resolve(false);
+  });
+  if (!isRunner) {
+    window.__wasmBooted = false;
+    return;
+  }
+  wasmLog.style.display = "block";
   try {
     window.__wasmState = "Loading esp-emu WASM module…";
     const mod = await import("/wasm/pkg/esp_emu.js");
@@ -1321,9 +1340,6 @@ async function startWasm(st) {
     }
 
     // Bridge UART0 <-> loopback TCP port via WebSocket
-    const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${wsProto}//${location.host}/ws/uart`);
-    ws.binaryType = "arraybuffer";
     const uartRxQueue = [];
     const RX_PACE_CYCLES = 1500000;
     const PROMPT_SETTLE_CYCLES = 20000000;
@@ -1667,6 +1683,18 @@ class EmuDisplayServer:
             self._remote_ok = probe_remote_display(self.http_port)
         return self._remote_ok
 
+    def wait_ready(self, timeout: float, page_grace: float = 10.0) -> dict[str, Any]:
+        """Wait for the emulator to boot. The WASM engine runs inside a display page,
+        so give up after ``page_grace`` seconds when no page is open."""
+        start = time.monotonic()
+        seen_page = False
+        while not self._wasm_ready_event.wait(0.2):
+            waited = time.monotonic() - start
+            seen_page = self.uart_bridge is None or self.uart_bridge.has_page()
+            if waited >= timeout or (not seen_page and waited >= page_grace):
+                return {"ready": False, "page": seen_page}
+        return {"ready": True, "page": True}
+
     def status_payload(self) -> dict[str, Any]:
         if self.capture is not None:
             hw = self.capture.info()
@@ -1692,6 +1720,7 @@ class EmuDisplayServer:
             "displayPort": self.display_port,
             "displayKind": self.display_kind or None,
             "wasmReady": self._wasm_ready_event.is_set(),
+            "wasmPage": self.uart_bridge.has_page() if self.uart_bridge is not None else False,
             "wasmResetSeq": self._wasm_reset_seq,
             "flushFlashSeq": self._flush_flash_seq,
             "pendingAction": self._pending_action,
@@ -1775,8 +1804,7 @@ class EmuDisplayServer:
                         timeout = min(max(float(qs.get("timeout", ["25"])[0]), 0.1), 60.0)
                     except ValueError:
                         timeout = 25.0
-                    ready = owner._wasm_ready_event.wait(timeout)
-                    self._send_json(200, {"ready": ready})
+                    self._send_json(200, owner.wait_ready(timeout))
                     return
                 if path == "/api/frame.png":
                     if owner.capture is not None:
@@ -1964,8 +1992,22 @@ class EmuDisplayServer:
 
             def _handle_uart_ws(self) -> None:
                 assert owner.uart_bridge is not None
-                if not _ws_handshake(self):
+                if not owner.uart_bridge.claim():
+                    self.send_error(409, "another page is running this emulator")
                     return
+                try:
+                    if _ws_handshake(self):
+                        self._serve_uart_ws()
+                finally:
+                    # The chip went with its page, and so did the picture.
+                    owner._wasm_ready_event.clear()
+                    with owner._wasm_frame_lock:
+                        owner._wasm_frame_png = b""
+                        owner._wasm_frame_w = owner._wasm_frame_h = 0
+                    owner.uart_bridge.release()
+
+            def _serve_uart_ws(self) -> None:
+                assert owner.uart_bridge is not None
                 send_lock = threading.Lock()
 
                 def send_to_wasm(data: bytes) -> None:
@@ -1989,8 +2031,6 @@ class EmuDisplayServer:
                             owner.uart_bridge.push_from_wasm(payload)
                 except OSError:
                     pass
-                finally:
-                    owner.uart_bridge.detach_ws(send_to_wasm)
 
         self._server = _ThreadingServer(("127.0.0.1", self.display_port), _Handler)
         self.display_port = int(self._server.server_address[1])

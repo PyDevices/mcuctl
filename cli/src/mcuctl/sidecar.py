@@ -1490,20 +1490,13 @@ class Session:
             is_emu = True
             inst = esp_emu.instance_for_device(device)
             is_wasm_emu = bool(inst and inst.get("engine") == "wasm")
-            if is_wasm_emu and inst and inst.get("displayPort"):
-                import urllib.request
-
-                wait_url = f"http://127.0.0.1:{int(inst['displayPort'])}/api/wait-ready?timeout=25"
-                try:
-                    with urllib.request.urlopen(wait_url, timeout=27):
-                        pass
-                except Exception:
-                    pass
             device = esp_emu.resolve_emu_device(device)
         else:
             inst = esp_emu.instance_for_device(device)
             is_emu = inst is not None
             is_wasm_emu = bool(inst and inst.get("engine") == "wasm")
+        if is_emu and inst:
+            esp_emu.wait_until_booted(inst)
         if ble.is_ble_device(device):
             password = self._webrepl_password or config.resolve("blePassword") or config.resolve(
                 "webreplPassword"
@@ -6130,15 +6123,8 @@ except ImportError:
 
         if esp_emu.is_emu_device(device):
             inst = esp_emu.instance_for_device(device)
-            if inst and inst.get("engine") == "wasm" and inst.get("displayPort"):
-                import urllib.request
-
-                wait_url = f"http://127.0.0.1:{int(inst['displayPort'])}/api/wait-ready?timeout=25"
-                try:
-                    with urllib.request.urlopen(wait_url, timeout=27):
-                        pass
-                except Exception:
-                    pass
+            if inst:
+                esp_emu.wait_until_booted(inst)
             device = esp_emu.resolve_emu_device(device)
         deadline = time.monotonic() + wait if wait else None
         while True:

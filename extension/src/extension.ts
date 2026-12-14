@@ -418,7 +418,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           location: vscode.ProgressLocation.Notification,
           title: "mcuctl: starting ESP32 emulator (downloading esp-emu if needed)…",
         },
-        async () => emuEngine.cli<EmuInstanceInfo>(["emu", "start", firmwarePath, ...extraTokens])
+        async () => emuEngine.cli<EmuInstanceInfo>(["emu", "start", firmwarePath, "--no-open", ...extraTokens])
       );
       await emuDisplayPanel.show(inst);
       const target = inst.socketUrl || inst.device;

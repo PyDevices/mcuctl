@@ -979,6 +979,28 @@ def hard_reset_device(device: Optional[str]) -> Optional[dict[str, Any]]:
     return None
 
 
+def wait_until_booted(inst: dict[str, Any], timeout: float = 25.0) -> None:
+    """Wait for a WASM instance to boot; :class:`EmuError` when no display page runs it.
+
+    The native engine is booted by the time ``start_instance`` returns.
+    """
+    port = int(inst.get("displayPort") or 0)
+    if inst.get("engine") != "wasm" or not port:
+        return
+    url = f"http://127.0.0.1:{port}/api/wait-ready?timeout={timeout:g}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout + 2.0) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return  # connecting to the serial port says what is wrong
+    if res.get("ready") or res.get("page", True):
+        return
+    raise EmuError(
+        f"emu://{inst.get('name')} runs inside its display page, and that page isn't open. "
+        f"Open {inst.get('displayUrl')} in a browser and try again."
+    )
+
+
 def capture_screenshot(out_path: Path, name: str = "", timeout: float = 10.0) -> dict[str, Any]:
     """Save the emulator's current display frame as a PNG file at ``out_path``."""
     inst = get_instance(name)

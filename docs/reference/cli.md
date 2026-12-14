@@ -97,7 +97,7 @@ verbatim to `esp-emu` and override autodetected defaults.
 | `install` | Download and verify `esp-emu`, `esp-emu-relay`, WASM bundle (`--wasm`), and virtual parts (`--version`, `--relay-version`, `--force`) |
 | `status`, `list` | Show installed components and running instances (`list --all` includes stopped) |
 | `inspect FIRMWARE.bin` | Print autodetected chip, flash layout, ELF, PSRAM, camera, display, and Wi-Fi settings |
-| `start FIRMWARE.bin [esp-emu flags...]` | Boot a background emulator reached as `emu://<name>` (`--name`, `--fresh`, `--ephemeral`, `--engine`, `--sd-dir`, `--hosted-slave`, `--mirror`, `--open`) |
+| `start FIRMWARE.bin [esp-emu flags...]` | Boot a background emulator reached as `emu://<name>` (`--name`, `--fresh`, `--ephemeral`, `--engine`, `--sd-dir`, `--hosted-slave`, `--mirror`, `--open`). The WASM engine runs inside the display page, so there `start` opens it in your browser unless you add `--no-open`, and the emulator stops when you close it |
 | `run FIRMWARE.bin [esp-emu flags...]` | Run `esp-emu` attached to the current terminal |
 | `stop [NAME]` | Stop a running instance (`--all` stops all) |
 | `control CMD...` | Send a command over `--control-tcp` (`--name`, e.g. `ping`, `reset`, `part list`) |
