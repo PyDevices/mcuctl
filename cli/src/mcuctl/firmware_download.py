@@ -1075,6 +1075,7 @@ def download_stock_romfs(
     index = cache_root() / "index"
     scanned = []
     per_page = 100
+    found_release = False
     for page in count(1):
         cache = index / f"omnipython-stock-romfs-{who}-{page}.json"
         scanned.append(cache)
@@ -1088,7 +1089,7 @@ def download_stock_romfs(
             if version:
                 if tag.removeprefix("v") != version.removeprefix("v"):
                     continue
-                named_release = True
+                named_release = found_release = True
             elif release.get("draft") or bool(release.get("prerelease")) != preview:
                 continue
             asset_pattern = re.compile(rf"omnipython-stock-{re.escape(tag.removeprefix('v'))}-mpy([0-9]+)\.romfs")
@@ -1097,7 +1098,11 @@ def download_stock_romfs(
                 if not match or asset.get("state", "uploaded") != "uploaded":
                     continue
                 digest = asset.get("digest") or ""
-                if digest and not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                if not digest:
+                    raise RuntimeError(
+                        f"OmniPython {tag} lists no SHA-256 digest for {asset['name']}, so it can't be checked before writing"
+                    )
+                if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
                     raise RuntimeError(f"OmniPython {tag} lists an invalid SHA-256 digest for {asset['name']}")
                 path, cached = _download_checked(
                     _github_asset_url(release, asset), asset["name"],
@@ -1110,6 +1115,8 @@ def download_stock_romfs(
     # An image can be attached after its release first appears.
     for cache in scanned:
         cache.unlink(missing_ok=True)
+    if version and not found_release:
+        raise RuntimeError(f"No OmniPython release named {version} was found")
     if version:
         raise RuntimeError(f"OmniPython release {version} has no stock ROMFS image")
     if preview:

@@ -485,6 +485,20 @@ class StockRomfsDeployTests(unittest.TestCase):
         self.assert_no_write()
         self.assertEqual(len(self.server.requests), 1)
 
+    def test_unknown_release_is_not_reported_as_missing_image(self):
+        self.server.release("v1.0.0")
+        with self.assertRaisesRegex(RuntimeError, "No OmniPython release named 9.9.9 was found"):
+            self.deploy(from_release="9.9.9")
+        self.assert_no_write()
+
+    def test_image_without_digest_is_refused(self):
+        self.server.release("v1.0.0")
+        del self.server.pages[1][0]["assets"][0]["digest"]
+        with self.assertRaisesRegex(RuntimeError, "lists no SHA-256 digest"):
+            self.deploy()
+        self.assert_no_write()
+        self.assertFalse((fd.CACHE_ROOT / "files").exists() and any((fd.CACHE_ROOT / "files").iterdir()))
+
     def test_no_stable_release_with_image(self):
         self.server.release("v1.1.0rc1", preview=True)
         self.server.release("v1.0.0", asset=False)
