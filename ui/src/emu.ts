@@ -162,7 +162,7 @@ export function emuLauncherDialog(rpc: Rpc): Promise<EmuInstance | null> {
     const mirrorCheck = h("input", { type: "checkbox" });
     const extraInput = h("input", {
       type: "text",
-      placeholder: "e.g. --psram-size 32M --csi-sensor ov5647 --i2s-wav out.wav",
+      placeholder: "e.g. --psram-size 32M --csi-sensor ov5647",
       spellcheck: false,
       "aria-label": "Extra esp-emu flags",
     });

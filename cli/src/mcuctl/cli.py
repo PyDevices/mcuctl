@@ -3621,7 +3621,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Auto-installs esp-emu / esp-emu-relay / WASM parts, autodetects chip, "
             "flash layout, ELF, PSRAM, camera and peripherals from a firmware .bin, "
-            "and passes all additional esp-emu options through verbatim. "
+            "and passes additional esp-emu options on. The WebAssembly engine, which runs "
+            "on Windows and Intel Macs, takes only some of them and refuses the rest. "
             "Run `mcuctl emu help` to see every esp-emu option."
         ),
     )
@@ -3651,7 +3652,7 @@ def build_parser() -> argparse.ArgumentParser:
     ems = emsub.add_parser(
         "start",
         allow_abbrev=False,
-        help="Start a background ESP32 emulator (passes all extra flags to esp-emu)",
+        help="Start a background ESP32 emulator (passes esp-emu flags on; the WASM engine takes only some)",
     )
     ems.add_argument("firmware", help="Path to ESP32 firmware .bin (never modified in place)")
     ems.add_argument("--name", default="default", help="Instance name (reached as emu://<name>)")

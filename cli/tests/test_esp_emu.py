@@ -1128,7 +1128,7 @@ class InstanceProcessTests(unittest.TestCase):
     def test_a_failed_display_server_stops_the_emulator(self) -> None:
         procs = []
 
-        def spawn(argv, log_path, env=None, fifos=None):
+        def spawn(argv, log_path, env=None, fifos=None, lock_fd=None):
             if "mcuctl.emu_display" in argv:
                 log_path.write_text("no module named numpty")
                 procs.append(self._spawn("raise SystemExit(3)"))
@@ -1152,7 +1152,7 @@ class InstanceProcessTests(unittest.TestCase):
     def test_a_co_processor_that_never_answers_is_an_error_and_is_stopped(self) -> None:
         procs = []
 
-        def spawn(argv, log_path, env=None, fifos=None):
+        def spawn(argv, log_path, env=None, fifos=None, lock_fd=None):
             log_path.write_text("slave is stuck")
             procs.append(self._spawn())
             return procs[-1]
@@ -1178,6 +1178,69 @@ class InstanceProcessTests(unittest.TestCase):
                 esp_emu.start_instance(fw, name="demo", engine="wasm", extra_args=extra)
         with self.assertRaisesRegex(esp_emu.EmuError, "--hosted-slave"):
             esp_emu.start_instance(fw, name="demo", engine="wasm", hosted_slave=fw)
+
+    def test_native_by_name_is_an_error_where_there_is_none(self) -> None:
+        fw = self.dir / "fw.bin"
+        fw.write_bytes(_fake_firmware(0x0012))
+        with (
+            mock.patch.object(emu_install, "native_emu_supported", return_value=False),
+            self.assertRaisesRegex(esp_emu.EmuError, "no native esp-emu"),
+        ):
+            esp_emu.start_instance(fw, name="demo", engine="native")
+
+    def test_one_emulator_at_a_time_has_an_instance(self) -> None:
+        fw = self.dir / "fw.bin"
+        fw.write_bytes(_fake_firmware(0x0012))
+        flash = esp_emu.instance_dir("demo") / "flash.bin"
+
+        def refused(call, **options) -> None:
+            with self.assertRaisesRegex(esp_emu.EmuError, "'demo' is already running"):
+                call(fw, name="demo", fresh=True, **options)
+            self.assertFalse(flash.exists())
+
+        with (
+            mock.patch.object(emu_install, "native_emu_supported", return_value=True),
+            mock.patch.object(emu_install, "ensure_installed"),
+            mock.patch.object(emu_install, "find_esp_emu", return_value=Path("esp-emu")),
+        ):
+            # Beside one that `start` left running.
+            other = self._spawn()
+            starts = {"pid": emu_display.process_start(other.pid)}
+            self._save(engine="native", pid=other.pid, processStarts=starts)
+            refused(esp_emu.run_foreground)
+            refused(esp_emu.start_instance)
+            (esp_emu.instance_dir("demo") / "state.json").unlink()
+            # Beside a `run`, which keeps no state.
+            with esp_emu._own_instance("demo"):
+                refused(esp_emu.run_foreground)
+                refused(esp_emu.start_instance)
+
+    @unittest.skipIf(os.name == "nt", "the native engine doesn't run on Windows")
+    def test_an_emulator_keeps_its_instance_when_mcuctl_is_gone(self) -> None:
+        with esp_emu._own_instance("demo") as fd:
+            proc = esp_emu._spawn_detached(
+                [sys.executable, "-c", "import time; time.sleep(60)"], self.dir / "log", lock_fd=fd
+            )
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.kill)
+        with self.assertRaises(esp_emu.EmuError), esp_emu._own_instance("demo"):
+            pass
+        proc.kill()
+        proc.wait()
+        with esp_emu._own_instance("demo"):
+            pass
+
+    def test_console_and_control_ports_are_ones_no_browser_opens(self) -> None:
+        ports = esp_emu._alloc_unbrowsable_ports(2)
+        self.assertEqual(len(set(ports)), 2)
+        self.assertLessEqual(set(ports), set(esp_emu._UNBROWSABLE_PORTS))
+        with (
+            socket.create_server(("127.0.0.1", ports[0])),
+            mock.patch.object(esp_emu, "_UNBROWSABLE_PORTS", tuple(ports)),
+        ):
+            self.assertEqual(esp_emu._alloc_unbrowsable_ports(1), [ports[1]])
+            with self.assertRaisesRegex(esp_emu.EmuError, "is taken"):
+                esp_emu._alloc_unbrowsable_ports(2)
 
     def test_an_unreachable_release_list_is_an_error(self) -> None:
         with (
@@ -1260,6 +1323,20 @@ class DisplayServerAccessTests(unittest.TestCase):
             self.assertEqual(esp_emu.read_flash("emu://w", 0x0FFF, 6), b"\xffAPP!\xff")
             with self.assertRaisesRegex(esp_emu.EmuError, "don't fit"):
                 esp_emu.write_flash("emu://w", 0x8FFE, image)
+
+    def test_a_page_that_never_saves_is_an_error(self) -> None:
+        image = self.flash.with_name("app.bin")
+        image.write_bytes(b"APP!")
+        self.srv._wasm_ready_event.set()
+        with (
+            mock.patch.object(esp_emu, "_running_instance", return_value=self.inst),
+            mock.patch.object(self.srv._flash_saved_event, "wait", return_value=False),
+        ):
+            with self.assertRaisesRegex(esp_emu.EmuError, "didn't save its flash"):
+                esp_emu.write_flash("emu://w", 0, image)
+            with self.assertRaisesRegex(esp_emu.EmuError, "didn't save its flash"):
+                esp_emu.read_flash("emu://w", 0, 4)
+        self.assertEqual(self.flash.read_bytes(), bytes(0x9000))
 
     @unittest.skipIf(os.name == "nt", "the native engine doesn't run on Windows")
     def test_native_flash_and_ptable_paths_have_no_spaces(self) -> None:

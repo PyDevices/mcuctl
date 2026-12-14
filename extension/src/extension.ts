@@ -405,7 +405,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     const extraLine = await vscode.window.showInputBox({
       title: "Optional esp-emu flags (leave blank for autodetect)",
-      prompt: "Pass any esp-emu CLI flags (e.g. --fresh --psram-size 32M --csi-sensor ov5647 --i2s-wav out.wav)",
+      prompt: "Pass esp-emu CLI flags (e.g. --fresh --psram-size 32M --csi-sensor ov5647)",
       placeHolder: "Optional extra flags…",
     });
     if (extraLine === undefined) {

@@ -51,6 +51,20 @@ On Windows and Intel Macs it takes these: `--chip`, `--console`, `--csi-fps`,
 `--wifi-ssid`. `start` refuses any other, and `--hosted-slave` and `--mirror`
 too.
 
+## Who else can reach it
+
+An emulator listens on your computer only, never on your network. Any program
+on the computer can open its serial port and run code in the firmware, as on a
+board you've plugged in. On Linux and Apple Silicon it can also use esp-emu's
+control port, which reads and writes files as you, so don't run an emulator on
+a computer you share with people you don't trust.
+
+A website can't open either port: mcuctl picks numbers that browsers refuse to
+connect to. If you choose your own with `--uart-tcp` or `--control-tcp`, take
+one of 1719, 1720, 1723, 3659, 4045, 5060, 5061, 6566, 6665 to 6669, 6697 and
+10080 to keep it that way. Those 15 are also the limit on how many emulators
+can run at once: seven on Linux and Apple Silicon.
+
 ## What it can tell you
 
 Use it to find out whether an image boots, whether its modules import, whether

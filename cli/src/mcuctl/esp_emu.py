@@ -14,9 +14,11 @@ what was autodetected; the WebAssembly engine takes the ones in ``_WASM_FLAGS``.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
 import os
+import random
 import re
 import secrets
 import shutil
@@ -29,7 +31,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from . import emu_detect, emu_display, emu_fat32, emu_install
 
@@ -39,6 +41,13 @@ DEFAULT_INSTANCE = "default"
 _SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 # How long each helper gets to open its port. A busy computer needs most of it.
 _START_TIMEOUT = 20.0
+# Ports that Chromium, Firefox and WebKit all refuse to open, for a page of any site.
+# esp-emu obeys commands that arrive inside an HTTP request, ones that write files on
+# this computer included, so its control channel and the serial port must be out of a
+# page's reach. The Fetch standard lists 4190 and 6679 too, but Chromium opens those.
+_UNBROWSABLE_PORTS = (
+    1719, 1720, 1723, 3659, 4045, 5060, 5061, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080,
+)  # fmt: skip
 _PROCESS_KEYS = ("pid", "slavePid", "relayPid", "displayPid")
 _REDACT_FLAGS = frozenset({"--wifi-password", "--wifi-fw-ap-password", "--token"})
 _PSRAM_BYTES = {
@@ -124,6 +133,76 @@ def _alloc_ports(count: int) -> list[int]:
 
 def _alloc_port() -> int:
     return _alloc_ports(1)[0]
+
+
+def _alloc_unbrowsable_ports(count: int) -> list[int]:
+    """Find ``count`` free ports that no web page can reach; call it under `_file_lock`."""
+    free: list[int] = []
+    for port in random.sample(_UNBROWSABLE_PORTS, len(_UNBROWSABLE_PORTS)):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if os.name != "nt":  # there it would share a port that is in use
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        free.append(port)
+        if len(free) == count:
+            return free
+    raise EmuError(
+        f"every port an emulator's console may use is taken "
+        f"({', '.join(map(str, _UNBROWSABLE_PORTS))}); stop an emulator with `mcuctl emu stop`"
+    )
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path, *, wait: bool) -> Iterator[int]:
+    """Lock ``path``, giving its file descriptor; ``BlockingIOError`` if it is held.
+
+    Outside Windows, a process given the descriptor keeps the lock until it ends too.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as e:
+                    if not wait:
+                        raise BlockingIOError(f"{path} is locked") from e
+                    time.sleep(0.1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _own_instance(inst_name: str) -> Iterator[int]:
+    """Take an instance's saved flash for one emulator, or say that another has it."""
+    inst_path = instance_dir(inst_name)
+    busy = EmuError(
+        f"emulator instance {inst_name!r} is already running; "
+        "stop it first or choose another --name"
+    )
+    with contextlib.ExitStack() as stack:
+        try:
+            fd = stack.enter_context(_file_lock(inst_path / "lock", wait=False))
+        except BlockingIOError:
+            raise busy from None
+        existing = _read_state(inst_path / "state.json")
+        if existing and _is_instance_running(existing):
+            raise busy
+        if existing:
+            _terminate_instance(existing)
+        yield fd
 
 
 def _wait_tcp(port: int, timeout: float = 8.0, proc: Optional[subprocess.Popen] = None) -> bool:
@@ -567,8 +646,11 @@ def _spawn_detached(
     log_path: Path,
     env: Optional[dict[str, str]] = None,
     fifos: Optional[tuple[Path, Path]] = None,
+    lock_fd: Optional[int] = None,
 ) -> subprocess.Popen:
     """Start ``argv`` in its own session, logging to ``log_path``.
+
+    It holds the lock of ``lock_fd``, from `_file_lock`, for as long as it runs.
 
     With ``fifos`` the process reads its stdin from the first and writes its stdout
     to the second; only stderr goes to the log.
@@ -588,6 +670,8 @@ def _spawn_detached(
             )
         else:
             kwargs["start_new_session"] = True
+            if lock_fd is not None:
+                kwargs["pass_fds"] = (lock_fd,)
         if fifos is None:
             return subprocess.Popen(argv, **kwargs)
         # Opened for both directions, so the open doesn't wait for the other end.
@@ -757,19 +841,22 @@ def start_instance(firmware_path: Path, **options: Any) -> dict[str, Any]:
     process it had already started.
     """
     started: dict[str, subprocess.Popen] = {}
-    try:
-        return _start_instance(firmware_path, started, **options)
-    except BaseException:
-        for proc in started.values():
-            _terminate_pid(proc.pid)
-        raise
+    name = sanitize_name(str(options.pop("name", DEFAULT_INSTANCE)))
+    with _own_instance(name) as lock_fd:
+        try:
+            return _start_instance(firmware_path, started, name=name, lock_fd=lock_fd, **options)
+        except BaseException:
+            for proc in started.values():
+                _terminate_pid(proc.pid)
+            raise
 
 
 def _start_instance(
     firmware_path: Path,
     started: dict[str, subprocess.Popen],
     *,
-    name: str = DEFAULT_INSTANCE,
+    name: str,
+    lock_fd: int,
     engine: str = "auto",
     fresh: bool = False,
     ephemeral: bool = False,
@@ -785,18 +872,9 @@ def _start_instance(
     virtual parts before launching. Never mutates ``firmware_path``.
     """
     log = on_log or (lambda _m: None)
-    inst_name = sanitize_name(name)
+    inst_name = name
     inst_path = instance_dir(inst_name)
     state_file = inst_path / "state.json"
-
-    existing = _read_state(state_file)
-    if existing and _is_instance_running(existing):
-        raise EmuError(
-            f"emulator instance {inst_name!r} is already running "
-            f"(emu://{inst_name}); stop it first or choose another --name"
-        )
-    if existing:
-        _terminate_instance(existing)
 
     extra = list(extra_args or [])
     chip_override = _flag_value(extra, "--chip") or ""
@@ -811,8 +889,10 @@ def _start_instance(
     if chosen_engine == "auto":
         chosen_engine = "native" if emu_install.native_emu_supported() else "wasm"
     if chosen_engine == "native" and not emu_install.native_emu_supported():
-        log("native esp-emu is unavailable on this platform; falling back to WASM + relay")
-        chosen_engine = "wasm"
+        raise EmuError(
+            "there is no native esp-emu for this computer (it runs on Linux and Apple Silicon); "
+            "leave --engine out to use the WebAssembly one"
+        )
     if chosen_engine not in ("native", "wasm"):
         raise EmuError(f"unknown engine {engine!r} (expected auto, native, or wasm)")
 
@@ -868,173 +948,178 @@ def _start_instance(
         else:
             raise EmuError(f"--sd-dir path does not exist: {sd_src}")
 
-    if chosen_engine == "native":
-        uart_port, http_port, webrepl_port, display_port, control_port, cosim_port = _alloc_ports(6)
-        relay_port = 0
-    else:
-        uart_port, http_port, webrepl_port, display_port, relay_port = _alloc_ports(5)
-        control_port = 0
-        cosim_port = 0
-    hosted_sock: Optional[Path] = None
-    redacted_argv: list[str] = []
+    # Two starts at once mustn't pick the same ports: hold the lock until they listen.
+    with _file_lock(instances_root() / "ports.lock", wait=True):
+        if chosen_engine == "native":
+            http_port, webrepl_port, display_port, cosim_port = _alloc_ports(4)
+            uart_port, control_port = _alloc_unbrowsable_ports(2)
+            relay_port = 0
+        else:
+            http_port, webrepl_port, display_port, relay_port = _alloc_ports(4)
+            (uart_port,) = _alloc_unbrowsable_ports(1)
+            control_port = 0
+            cosim_port = 0
+        hosted_sock: Optional[Path] = None
+        redacted_argv: list[str] = []
 
-    if chosen_engine == "native":
-        assert emu_exe is not None
-        # A port the caller chose wins, and it is the one to talk to.
-        uart_port = _user_port(extra, "--uart-tcp") or uart_port
-        control_port = _user_port(extra, "--control-tcp") or control_port
-        cosim_port = _user_port(extra, "--cosim-tcp") or cosim_port
-        if hosted_slave is not None:
-            hosted_sock = inst_path / "hosted.sock"
-            started["slavePid"] = _start_hosted_slave(
+        if chosen_engine == "native":
+            assert emu_exe is not None
+            # A port the caller chose wins, and it is the one to talk to.
+            uart_port = _user_port(extra, "--uart-tcp") or uart_port
+            control_port = _user_port(extra, "--control-tcp") or control_port
+            cosim_port = _user_port(extra, "--cosim-tcp") or cosim_port
+            if hosted_slave is not None:
+                hosted_sock = inst_path / "hosted.sock"
+                started["slavePid"] = _start_hosted_slave(
+                    emu_exe,
+                    hosted_slave,
+                    detected,
+                    hosted_sock,
+                    fresh=fresh or ephemeral,
+                    http_port=http_port,
+                    webrepl_port=webrepl_port,
+                    extra=extra,
+                )
+
+            usb_console = _uses_usb_console(detected, extra)
+            fifos = _make_console_fifos(inst_path) if usb_console else None
+            argv = build_native_argv(
                 emu_exe,
-                hosted_slave,
                 detected,
-                hosted_sock,
-                fresh=fresh or ephemeral,
+                flash_bin,
+                uart_port=0 if usb_console else uart_port,
+                control_port=control_port,
+                cosim_port=cosim_port,
                 http_port=http_port,
                 webrepl_port=webrepl_port,
-                extra=extra,
+                sd_image=sd_img,
+                save_state=not ephemeral,
+                hosted_sock=hosted_sock,
+                extra_args=extra,
             )
+            redacted_argv = _redact_argv(argv)
+            console_log = inst_path / "console.log"
+            proc = started["pid"] = _spawn_detached(argv, console_log, fifos=fifos, lock_fd=lock_fd)
+            if not _wait_tcp(control_port, timeout=_START_TIMEOUT, proc=proc):
+                raise _start_error("esp-emu", proc, console_log)
 
-        usb_console = _uses_usb_console(detected, extra)
-        fifos = _make_console_fifos(inst_path) if usb_console else None
-        argv = build_native_argv(
-            emu_exe,
-            detected,
-            flash_bin,
-            uart_port=0 if usb_console else uart_port,
-            control_port=control_port,
-            cosim_port=cosim_port,
-            http_port=http_port,
-            webrepl_port=webrepl_port,
-            sd_image=sd_img,
-            save_state=not ephemeral,
-            hosted_sock=hosted_sock,
-            extra_args=extra,
+            display_cfg = {
+                "name": inst_name,
+                "chip": detected.chip,
+                "engine": "native",
+                "displayPort": display_port,
+                "uartPort": uart_port,
+                "controlPort": control_port,
+                "cosimPort": cosim_port,
+                "httpPort": http_port,
+                "webreplPort": webrepl_port,
+                "displayKind": detected.display_kind,
+                "lcdCs": detected.lcd_cs,
+                "lcdDc": detected.lcd_dc,
+                "lcdSck": detected.lcd_sck,
+                "lcdMosi": detected.lcd_mosi,
+                "flashPath": str(flash_bin),
+                "elfPath": detected.elf_path,
+                "sdPath": str(sd_img) if sd_img else None,
+                "stdinFifo": str(fifos[0]) if fifos else None,
+                "stdoutFifo": str(fifos[1]) if fifos else None,
+                "consoleLog": str(console_log) if fifos else None,
+                "watchPid": proc.pid,
+            }
+        else:
+            relay_token = secrets.token_urlsafe(24)
+            relay_argv = [
+                str(relay_exe),
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                str(relay_port),
+                "--token",
+                relay_token,
+                "--allow-private",
+                "--forward",
+                f"{http_port}:80",
+                "--forward",
+                f"{webrepl_port}:8266",
+            ]
+            relay_log = inst_path / "relay.log"
+            relay_proc = started["relayPid"] = _spawn_detached(relay_argv, relay_log)
+            if not _wait_tcp(relay_port, timeout=_START_TIMEOUT, proc=relay_proc):
+                raise _start_error("esp-emu-relay", relay_proc, relay_log)
+            redacted_argv = _redact_argv(relay_argv)
+
+            psram_str = _flag_value(extra, "--psram-size") or detected.psram_size or ""
+            sd_opts = detected.sd_spec or ""
+            if sd_img is None and raw_sd:
+                sd_img, sd_opts = _sd_image(raw_sd)
+            efuse_override = _flag_value(extra, "--efuse")
+            efuse_path = (
+                str(Path(efuse_override).expanduser().resolve()) if efuse_override else detected.efuse_path
+            )
+            i2c_devs = list(detected.i2c_devs)
+            for spec in _flag_values(extra, "--i2c-dev"):
+                if spec not in i2c_devs:
+                    i2c_devs.append(spec)
+
+            wasm_cfg: dict[str, Any] = {
+                "relayUrl": f"ws://127.0.0.1:{relay_port}/?token={relay_token}",
+                "psramBytes": _PSRAM_BYTES[psram_str.upper()] if psram_str else 0,
+                "csiSensor": _flag_value(extra, "--csi-sensor") or detected.csi_sensor,
+                "csiFps": int(csi_fps) if csi_fps else None,
+                "console": _flag_value(extra, "--console") or detected.console,
+                "hasElf": bool(detected.elf_path),
+                "hasEfuse": bool(efuse_path),
+                "skipRom": "--skip-rom" in user_flags,
+                "ephemeral": bool(ephemeral),
+                "i2cDevs": i2c_devs,
+                "i2cBuses": {
+                    str(k): {"scl": v[0], "sda": v[1]} for k, v in sorted(detected.i2c_buses.items())
+                },
+                "sdUrl": "/api/sd.img" if sd_img else None,
+                "sdOptions": sd_opts,
+                "wifiSsid": _flag_value(extra, "--wifi-ssid") or detected.wifi_ssid,
+                "wifiPassword": _flag_value(extra, "--wifi-password")
+                if "--wifi-password" in user_flags
+                else detected.wifi_password,
+                "wifiAuth": _flag_value(extra, "--wifi-auth"),
+                "wifiSaePwe": _flag_value(extra, "--wifi-sae-pwe"),
+            }
+            display_cfg = {
+                "name": inst_name,
+                "chip": detected.chip,
+                "engine": "wasm",
+                "displayPort": display_port,
+                "uartPort": uart_port,
+                "controlPort": 0,
+                "cosimPort": 0,
+                "httpPort": http_port,
+                "webreplPort": webrepl_port,
+                "displayKind": detected.display_kind,
+                "lcdCs": detected.lcd_cs,
+                "lcdDc": detected.lcd_dc,
+                "lcdSck": detected.lcd_sck,
+                "lcdMosi": detected.lcd_mosi,
+                "flashPath": str(flash_bin),
+                "elfPath": detected.elf_path,
+                "efusePath": efuse_path,
+                "sdPath": str(sd_img) if sd_img else None,
+                "wasmWww": str(wasm_www),
+                "wasmConfig": wasm_cfg,
+                "watchPid": relay_proc.pid,
+            }
+
+        # Start detached display helper server
+        disp_cfg_path = inst_path / "display.json"
+        _write_state(disp_cfg_path, display_cfg)
+        disp_log = inst_path / "display.log"
+        disp_proc = started["displayPid"] = _spawn_detached(
+            [_own_python_for_helper(), "-m", "mcuctl.emu_display", str(disp_cfg_path)],
+            disp_log,
+            env=_helper_env(),
+            lock_fd=lock_fd if chosen_engine == "wasm" else None,
         )
-        redacted_argv = _redact_argv(argv)
-        console_log = inst_path / "console.log"
-        proc = started["pid"] = _spawn_detached(argv, console_log, fifos=fifos)
-        if not _wait_tcp(control_port, timeout=_START_TIMEOUT, proc=proc):
-            raise _start_error("esp-emu", proc, console_log)
-
-        display_cfg = {
-            "name": inst_name,
-            "chip": detected.chip,
-            "engine": "native",
-            "displayPort": display_port,
-            "uartPort": uart_port,
-            "controlPort": control_port,
-            "cosimPort": cosim_port,
-            "httpPort": http_port,
-            "webreplPort": webrepl_port,
-            "displayKind": detected.display_kind,
-            "lcdCs": detected.lcd_cs,
-            "lcdDc": detected.lcd_dc,
-            "lcdSck": detected.lcd_sck,
-            "lcdMosi": detected.lcd_mosi,
-            "flashPath": str(flash_bin),
-            "elfPath": detected.elf_path,
-            "sdPath": str(sd_img) if sd_img else None,
-            "stdinFifo": str(fifos[0]) if fifos else None,
-            "stdoutFifo": str(fifos[1]) if fifos else None,
-            "consoleLog": str(console_log) if fifos else None,
-            "watchPid": proc.pid,
-        }
-    else:
-        relay_token = secrets.token_urlsafe(24)
-        relay_argv = [
-            str(relay_exe),
-            "--bind",
-            "127.0.0.1",
-            "--port",
-            str(relay_port),
-            "--token",
-            relay_token,
-            "--allow-private",
-            "--forward",
-            f"{http_port}:80",
-            "--forward",
-            f"{webrepl_port}:8266",
-        ]
-        relay_log = inst_path / "relay.log"
-        relay_proc = started["relayPid"] = _spawn_detached(relay_argv, relay_log)
-        if not _wait_tcp(relay_port, timeout=_START_TIMEOUT, proc=relay_proc):
-            raise _start_error("esp-emu-relay", relay_proc, relay_log)
-        redacted_argv = _redact_argv(relay_argv)
-
-        psram_str = _flag_value(extra, "--psram-size") or detected.psram_size or ""
-        sd_opts = detected.sd_spec or ""
-        if sd_img is None and raw_sd:
-            sd_img, sd_opts = _sd_image(raw_sd)
-        efuse_override = _flag_value(extra, "--efuse")
-        efuse_path = (
-            str(Path(efuse_override).expanduser().resolve()) if efuse_override else detected.efuse_path
-        )
-        i2c_devs = list(detected.i2c_devs)
-        for spec in _flag_values(extra, "--i2c-dev"):
-            if spec not in i2c_devs:
-                i2c_devs.append(spec)
-
-        wasm_cfg: dict[str, Any] = {
-            "relayUrl": f"ws://127.0.0.1:{relay_port}/?token={relay_token}",
-            "psramBytes": _PSRAM_BYTES[psram_str.upper()] if psram_str else 0,
-            "csiSensor": _flag_value(extra, "--csi-sensor") or detected.csi_sensor,
-            "csiFps": int(csi_fps) if csi_fps else None,
-            "console": _flag_value(extra, "--console") or detected.console,
-            "hasElf": bool(detected.elf_path),
-            "hasEfuse": bool(efuse_path),
-            "skipRom": "--skip-rom" in user_flags,
-            "ephemeral": bool(ephemeral),
-            "i2cDevs": i2c_devs,
-            "i2cBuses": {
-                str(k): {"scl": v[0], "sda": v[1]} for k, v in sorted(detected.i2c_buses.items())
-            },
-            "sdUrl": "/api/sd.img" if sd_img else None,
-            "sdOptions": sd_opts,
-            "wifiSsid": _flag_value(extra, "--wifi-ssid") or detected.wifi_ssid,
-            "wifiPassword": _flag_value(extra, "--wifi-password")
-            if "--wifi-password" in user_flags
-            else detected.wifi_password,
-            "wifiAuth": _flag_value(extra, "--wifi-auth"),
-            "wifiSaePwe": _flag_value(extra, "--wifi-sae-pwe"),
-        }
-        display_cfg = {
-            "name": inst_name,
-            "chip": detected.chip,
-            "engine": "wasm",
-            "displayPort": display_port,
-            "uartPort": uart_port,
-            "controlPort": 0,
-            "cosimPort": 0,
-            "httpPort": http_port,
-            "webreplPort": webrepl_port,
-            "displayKind": detected.display_kind,
-            "lcdCs": detected.lcd_cs,
-            "lcdDc": detected.lcd_dc,
-            "lcdSck": detected.lcd_sck,
-            "lcdMosi": detected.lcd_mosi,
-            "flashPath": str(flash_bin),
-            "elfPath": detected.elf_path,
-            "efusePath": efuse_path,
-            "sdPath": str(sd_img) if sd_img else None,
-            "wasmWww": str(wasm_www),
-            "wasmConfig": wasm_cfg,
-            "watchPid": relay_proc.pid,
-        }
-
-    # Start detached display helper server
-    disp_cfg_path = inst_path / "display.json"
-    _write_state(disp_cfg_path, display_cfg)
-    disp_log = inst_path / "display.log"
-    disp_proc = started["displayPid"] = _spawn_detached(
-        [_own_python_for_helper(), "-m", "mcuctl.emu_display", str(disp_cfg_path)],
-        disp_log,
-        env=_helper_env(),
-    )
-    if not _wait_tcp(display_port, timeout=_START_TIMEOUT, proc=disp_proc):
-        raise _start_error("the display server", disp_proc, disp_log)
+        if not _wait_tcp(display_port, timeout=_START_TIMEOUT, proc=disp_proc):
+            raise _start_error("the display server", disp_proc, disp_log)
 
     state: dict[str, Any] = {
         "name": inst_name,
@@ -1076,6 +1161,7 @@ def _start_instance(
 def stop_instance(name: str = "", *, stop_all: bool = False) -> dict[str, Any]:
     """Stop one running emulator instance (or all when ``stop_all=True``)."""
     stopped: list[str] = []
+    unsaved: list[str] = []
     if stop_all:
         targets = list_instances(include_stopped=False)
     else:
@@ -1102,8 +1188,8 @@ def stop_instance(name: str = "", *, stop_all: bool = False) -> dict[str, Any]:
                 )
                 with urllib.request.urlopen(req, timeout=6.0):
                     pass
-            except Exception:
-                pass
+            except OSError:
+                unsaved.append(inst_name)
         _terminate_instance(inst)
         inst["running"] = False
         inst["processStarts"] = {}
@@ -1113,7 +1199,12 @@ def stop_instance(name: str = "", *, stop_all: bool = False) -> dict[str, Any]:
         if st_path.parent.is_dir():
             _write_state(st_path, inst)
         stopped.append(inst_name)
-    return {"ok": True, "stopped": stopped}
+    res: dict[str, Any] = {"ok": True, "stopped": stopped}
+    if unsaved:
+        res["note"] = (
+            f"the display page didn't answer, so the last files written may be lost: {', '.join(unsaved)}"
+        )
+    return res
 
 
 def control_instance(command: str, name: str = "") -> dict[str, Any]:
@@ -1501,69 +1592,70 @@ def run_foreground(
         elf_override=elf_override,
     )
 
-    inst_path = instance_dir(sanitize_name(name))
-    inst_path.mkdir(parents=True, exist_ok=True)
-    flash_bin = inst_path / "flash.bin"
-    flash_info = prepare_flash_image(
-        Path(detected.firmware_path),
-        flash_bin,
-        bootloader_offset=detected.bootloader_offset,
-        needs_padding=detected.needs_padding,
-        flash_size_bytes=detected.flash_size_bytes,
-        fresh=fresh or ephemeral,
-    )
-    if flash_info["reused"]:
-        # A board_config saved on an earlier run is only in the working copy.
-        detected = emu_detect.inspect_firmware(
-            firmware_path,
-            chip_override=chip_override,
-            elf_override=elf_override,
-            working_flash=flash_bin,
-        )
-
-    sd_img: Optional[Path] = None
-    if sd_dir is not None:
-        sd_src = Path(sd_dir).expanduser().resolve()
-        if sd_src.is_file():
-            sd_img = sd_src
-        elif sd_src.is_dir():
-            sd_img = inst_path / "sd.img"
-            emu_fat32.build_fat32_image(sd_img, sd_src)
-        else:
-            raise EmuError(f"--sd-dir path does not exist: {sd_src}")
-
-    slave_proc: Optional[subprocess.Popen] = None
-    hosted_sock: Optional[Path] = None
-    if hosted_slave is not None:
-        hosted_sock = inst_path / "hosted.sock"
-        slave_proc = _start_hosted_slave(
-            emu_exe,
-            hosted_slave,
-            detected,
-            hosted_sock,
+    inst_name = sanitize_name(name)
+    inst_path = instance_dir(inst_name)
+    with _own_instance(inst_name) as lock_fd:
+        flash_bin = inst_path / "flash.bin"
+        flash_info = prepare_flash_image(
+            Path(detected.firmware_path),
+            flash_bin,
+            bootloader_offset=detected.bootloader_offset,
+            needs_padding=detected.needs_padding,
+            flash_size_bytes=detected.flash_size_bytes,
             fresh=fresh or ephemeral,
+        )
+        if flash_info["reused"]:
+            # A board_config saved on an earlier run is only in the working copy.
+            detected = emu_detect.inspect_firmware(
+                firmware_path,
+                chip_override=chip_override,
+                elf_override=elf_override,
+                working_flash=flash_bin,
+            )
+
+        sd_img: Optional[Path] = None
+        if sd_dir is not None:
+            sd_src = Path(sd_dir).expanduser().resolve()
+            if sd_src.is_file():
+                sd_img = sd_src
+            elif sd_src.is_dir():
+                sd_img = inst_path / "sd.img"
+                emu_fat32.build_fat32_image(sd_img, sd_src)
+            else:
+                raise EmuError(f"--sd-dir path does not exist: {sd_src}")
+
+        slave_proc: Optional[subprocess.Popen] = None
+        hosted_sock: Optional[Path] = None
+        if hosted_slave is not None:
+            hosted_sock = inst_path / "hosted.sock"
+            slave_proc = _start_hosted_slave(
+                emu_exe,
+                hosted_slave,
+                detected,
+                hosted_sock,
+                fresh=fresh or ephemeral,
+                http_port=0,
+                webrepl_port=0,
+                extra=extra,
+            )
+
+        argv = build_native_argv(
+            emu_exe,
+            detected,
+            flash_bin,
+            uart_port=0,
+            control_port=0,
+            cosim_port=0,
             http_port=0,
             webrepl_port=0,
-            extra=extra,
+            sd_image=sd_img,
+            save_state=not ephemeral,
+            hosted_sock=hosted_sock,
+            extra_args=extra,
         )
-
-    argv = build_native_argv(
-        emu_exe,
-        detected,
-        flash_bin,
-        uart_port=0,
-        control_port=0,
-        cosim_port=0,
-        http_port=0,
-        webrepl_port=0,
-        sd_image=sd_img,
-        save_state=not ephemeral,
-        hosted_sock=hosted_sock,
-        extra_args=extra,
-    )
-    try:
-        proc = subprocess.run(argv)
-        return proc.returncode
-    finally:
-        if slave_proc is not None:
-            _terminate_pid(slave_proc.pid)
+        try:
+            proc = subprocess.run(argv, pass_fds=(lock_fd,))
+            return proc.returncode
+        finally:
+            if slave_proc is not None:
+                _terminate_pid(slave_proc.pid)

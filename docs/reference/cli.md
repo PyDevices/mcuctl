@@ -89,8 +89,10 @@ See [Firmware build options](firmware-build-options.md).
 Runs ESP32 series firmware locally using `esp-emu` (native on Linux and Apple
 Silicon, or `esp-emu-wasm` with `esp-emu-relay` elsewhere). Required binaries
 are downloaded and SHA-256 verified on first run. `mcuctl emu FIRMWARE.bin` is
-shorthand for `mcuctl emu start FIRMWARE.bin`. Any extra flags are forwarded
-verbatim to `esp-emu` and override autodetected defaults.
+shorthand for `mcuctl emu start FIRMWARE.bin`. Extra flags go to `esp-emu` and
+override autodetected defaults; on Windows and Intel Macs `start` takes
+[some of them](../guides/run-firmware-without-a-board.md#pass-esp-emu-its-own-flags)
+and refuses the rest.
 [Run firmware without a board](../guides/run-firmware-without-a-board.md) shows it in use.
 
 | Command | What it does |

@@ -1878,14 +1878,19 @@ class EmuDisplayServer:
         }
 
     def flush_flash(self) -> bool:
-        """Have the page that runs the chip save its flash; True once it has."""
+        """Have the page that runs the chip save its flash; False when it keeps none.
+
+        ``TimeoutError`` when the page doesn't answer.
+        """
         if self.engine != "wasm" or self.flash_path is None or self.wasm_config.get("ephemeral"):
             return False
         if not self._wasm_ready_event.is_set():
             return False
         self._flash_saved_event.clear()
         self._flush_flash_seq += 1
-        return self._flash_saved_event.wait(5.0)
+        if not self._flash_saved_event.wait(5.0):
+            raise TimeoutError("the display page didn't save its flash within 5 seconds")
+        return True
 
     def _replace_flash(self, data: bytes) -> None:
         assert self.flash_path is not None
@@ -2119,7 +2124,10 @@ class EmuDisplayServer:
                         self._send_json(409, {"ok": False, "error": "the flash was written since"})
                     return
                 if path == "/api/flush-flash":
-                    self._send_json(200, {"ok": True, "flushed": owner.flush_flash()})
+                    try:
+                        self._send_json(200, {"ok": True, "flushed": owner.flush_flash()})
+                    except TimeoutError as e:
+                        self._send_json(504, {"ok": False, "error": str(e)})
                     return
                 if path == "/api/write-flash":
                     query = urllib.parse.parse_qs(parsed.query)
