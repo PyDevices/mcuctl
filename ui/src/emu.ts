@@ -477,6 +477,20 @@ export class EmuDisplayHost {
     this.onToggle(false);
   }
 
+  closeDesktop(names?: string[]): void {
+    const tauri = (globalThis as any).__TAURI__;
+    if (!inDesktopApp || !tauri?.core?.invoke) {
+      return;
+    }
+    if (names && names.length) {
+      for (const n of names) {
+        void tauri.core.invoke("close_esp_emu_window", { name: n }).catch(() => {});
+      }
+    } else {
+      void tauri.core.invoke("close_esp_emu_window", {}).catch(() => {});
+    }
+  }
+
   clear(): void {
     this.stopActionPoll();
     this.current = null;

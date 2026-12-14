@@ -302,16 +302,23 @@ async function stopEmuFlow(): Promise<void> {
     }
     targetName = pick;
   }
-  if (board.connected && board.device.startsWith("emu://")) {
+  if (board.connected && (targetName === "__all__" || board.device === `emu://${targetName}`)) {
     await disconnectFlow();
   }
   const stopped: { stopped?: string[] } = await rpc.call(
     "emu_stop",
     targetName === "__all__" ? { all: true } : { name: targetName }
   );
-  emuDisplay.clear();
-  emuDisplayToggle.hidden = true;
-  toast(`Stopped emulator: ${(stopped.stopped || []).join(", ") || "none"}`);
+  const stoppedNames = stopped.stopped || [];
+  emuDisplay.closeDesktop(targetName === "__all__" ? undefined : (stoppedNames.length ? stoppedNames : [targetName]));
+  const rest: { instances?: EmuInstance[] } = await rpc.call("emu_list", { all: false }).catch(() => ({}));
+  if (!(rest.instances || []).length) {
+    emuDisplay.clear();
+    emuDisplayToggle.hidden = true;
+  } else if (emuDisplay.activeInstance && stoppedNames.includes(emuDisplay.activeInstance.name)) {
+    emuDisplay.clear();
+  }
+  toast(`Stopped emulator: ${stoppedNames.join(", ") || "none"}`);
 }
 
 async function connectFlow(): Promise<void> {

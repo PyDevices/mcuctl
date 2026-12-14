@@ -298,8 +298,16 @@ fn emu_alive(ready: bool, emu: State<'_, Arc<Emu>>) {
     }
 }
 
+fn esp_emu_window_label(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    format!("esp-emu-{}", if clean.is_empty() { "default" } else { &clean })
+}
+
 #[tauri::command]
-fn open_esp_emu_window(
+async fn open_esp_emu_window(
     app: AppHandle,
     name: String,
     url: String,
@@ -310,11 +318,7 @@ fn open_esp_emu_window(
     if parsed.scheme() != "http" || (host != "127.0.0.1" && host != "localhost") {
         return Err("refusing non-loopback emulator display URL".into());
     }
-    let clean: String = name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-        .collect();
-    let label = format!("esp-emu-{}", if clean.is_empty() { "default" } else { &clean });
+    let label = esp_emu_window_label(&name);
     if let Some(w) = app.get_webview_window(&label) {
         let _ = w.navigate(parsed);
         let _ = w.unminimize();
@@ -330,6 +334,23 @@ fn open_esp_emu_window(
         .background_color(tauri::window::Color(20, 22, 26, 255))
         .build()
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn close_esp_emu_window(app: AppHandle, name: Option<String>) -> Result<(), String> {
+    if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
+        let label = esp_emu_window_label(n.trim());
+        if let Some(w) = app.get_webview_window(&label) {
+            let _ = w.close();
+        }
+    } else {
+        for (label, win) in app.webview_windows() {
+            if label.starts_with("esp-emu-") {
+                let _ = win.close();
+            }
+        }
+    }
     Ok(())
 }
 
@@ -690,7 +711,8 @@ fn main() {
             emu_fit,
             emu_pin,
             emu_alive,
-            open_esp_emu_window
+            open_esp_emu_window,
+            close_esp_emu_window
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
