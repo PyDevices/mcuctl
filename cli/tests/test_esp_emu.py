@@ -422,6 +422,8 @@ class EmuDisplayTests(unittest.TestCase):
 
     def test_spi_lcd_model_renders_pixels(self):
         lcd = emu_display._SpiLcdModel(dc_pin=9)
+        # INVON suits the panel's glass and leaves the picture alone
+        lcd.transfer({3: bytes([0x21]), 5: 0})
         # CASET 0..1, RASET 0..0, RAMWR, 2 pixels (red 0xF800, blue 0x001F)
         lcd.transfer({3: bytes([0x2A]), 5: 0})
         lcd.transfer({3: bytes([0, 0, 0, 1]), 5: 1 << 9})

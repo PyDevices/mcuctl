@@ -200,7 +200,11 @@ _MAX_LCD_SIDE = 512
 
 
 class _SpiLcdModel:
-    """Minimal ST7789 / ILI9341 / QSPI panel framebuffer tracker."""
+    """Minimal ST7789 / ILI9341 / QSPI panel framebuffer tracker.
+
+    Inversion (INVON, INVOFF) is ignored. A driver turns it on for glass that shows
+    colours inverted, so the colours it sends are the ones a viewer sees.
+    """
 
     def __init__(self, dc_pin: Optional[int]) -> None:
         self.dc_pin = dc_pin
@@ -215,7 +219,6 @@ class _SpiLcdModel:
         self.ys, self.ye = 0, _MAX_LCD_SIDE - 1
         self.x = self.y = 0
         self.width = self.height = 0
-        self.inverted = False
         self.odd = b""
         self.windows = 0
 
@@ -255,10 +258,6 @@ class _SpiLcdModel:
         elif c == 0x2C:
             self.x, self.y = self.xs, self.ys
             self.odd = b""
-        elif c == 0x21:
-            self.inverted = True
-        elif c == 0x20:
-            self.inverted = False
 
     def _data(self, tx: bytes) -> None:
         if self.cmd in (0x2C, 0x3C):
@@ -277,11 +276,9 @@ class _SpiLcdModel:
         buf = self.odd + tx
         n = len(buf) & ~1
         self.odd = buf[n:]
-        fb, inv = self.fb, self.inverted
+        fb = self.fb
         for i in range(0, n, 2):
             p = (buf[i] << 8) | buf[i + 1]
-            if inv:
-                p ^= 0xFFFF
             if self.x < _MAX_LCD_SIDE and self.y < _MAX_LCD_SIDE:
                 o = (self.y * _MAX_LCD_SIDE + self.x) * 3
                 fb[o] = ((p >> 8) & 0xF8) | (p >> 13)
