@@ -128,6 +128,164 @@ class _HoldHome(unittest.TestCase):
         self.tmp.cleanup()
 
 
+class RawExecTests(_HoldHome):
+    """A board with room for one window. Overflow disappears without an error."""
+
+    window = 128
+    supported = True
+    credit = b"\x01"
+    ack = b"\x04"
+    drop = 0
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.home = hold.hold_dir("board")
+        self.home.mkdir(parents=True)
+        self.received = bytearray()
+        self.pending = bytearray()
+        self.pasting = False
+        self.ran = False
+        self.writes = []
+        self.read_stream = hold.read_stream
+        for patch in (
+            mock.patch.object(hold, "ask_lease"),
+            mock.patch.object(hold, "holder_pid", return_value=1),
+            mock.patch.object(hold, "write", self.write),
+            mock.patch.object(hold, "read_stream", self.read),
+        ):
+            patch.start()
+            self.patches.append(patch)
+
+    def reply(self, data: bytes) -> None:
+        with (self.home / hold.STREAM).open("ab") as stream:
+            stream.write(data)
+
+    def read(self, key: str, start: int, end: int | None = None) -> bytes:
+        # Only drain the buffer when the host waits for a fresh credit.
+        if self.pending and start == hold.stream_size(key):
+            self.received.extend(self.pending)
+            if len(self.pending) == self.window:
+                self.reply(self.credit)
+            self.pending.clear()
+        return self.read_stream(key, start, end)
+
+    def write(self, key: str, data: bytes) -> int:
+        offset = hold.stream_size(key)
+        self.writes.append(data)
+        if data == b"\x01":
+            self.reply(hold.RAW_BANNER.encode())
+        elif data == b"\x05A\x01":
+            self.pasting = self.supported
+            if self.supported:
+                self.reply(b"R\x01" + self.window.to_bytes(2, "little") + b"\x01")
+            else:
+                self.reply(b"R\x00>")
+        elif data == b"\x02":
+            self.reply(b"\r\n>>> ")
+        elif data == b"\x03":
+            self.reply(b"\x04\x04KeyboardInterrupt\x04>")
+        elif data == b"\x04":
+            if self.credit.endswith(b"\x04"):
+                self.reply(b"\x04SyntaxError\x04>")
+            elif self.ack:
+                self.received.extend(self.pending)
+                self.ran = True
+                prefix = self.ack if self.pasting else b"OK"
+                count = self.received.count(b"n += 1")
+                self.reply(prefix + f"N {count} OK\r\n".encode() + b"\x04\x04>")
+        elif self.pasting:
+            self.pending.extend(data[self.drop : self.window - len(self.pending)])
+        else:
+            self.received.extend(data[: self.window])
+        return offset
+
+    def test_busy_board_runs_every_line(self) -> None:
+        # Each increment fits in 64 bytes. Dropping a pair still leaves valid code.
+        code = (
+            "n = 0".ljust(127) + "\n"
+            + ("n += 1".ljust(63) + "\n") * 76
+            + "print('N', n, 'OK')"
+        )
+        result = hold.raw_exec("board", code, timeout=1)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["output"], "N 76 OK\n")
+        self.assertEqual(self.received.rstrip(), code.encode())
+        self.assertEqual(self.writes[-1], b"\x02")
+        self.assertFalse((self.home / hold.RAW_FLAG).exists())
+        self.assertEqual(result["next"], hold.get_cursor("board"))
+        self.assertEqual(result["next"], hold.stream_size("board"))
+        self.assertGreaterEqual(result["elapsed_ms"], 0)
+
+    def test_binary_window_and_utf8_across_windows(self) -> None:
+        self.window = 269  # Low byte is CR, which clean() would strip.
+        code = "#" + "é" * 133 + "aé\nn += 1"
+        result = hold.raw_exec("board", code, timeout=0.1)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.received.rstrip(), code.encode())
+
+    def test_embedded_paste_terminators_never_reach_the_board(self) -> None:
+        for char in ("\x03", "\x04"):
+            with self.assertRaisesRegex(hold.HoldError, "end raw-paste"):
+                hold.raw_exec("board", f"pass\n#{char}\nprint(42)")
+        self.assertFalse(self.writes)
+
+    def test_early_stop_is_acknowledged_and_reported(self) -> None:
+        self.credit = b"\x04"
+        result = hold.raw_exec("board", "pass\n" * 60, timeout=0.1)
+        self.assertFalse(result["ok"])
+        self.assertIn("stopped", result["error"])
+        self.assertIn("SyntaxError", result["error"])
+        self.assertIn(b"\x04", self.writes)
+        self.assertFalse(self.ran)
+        self.assertEqual(len(self.received), self.window)
+
+    def test_stop_with_last_credit_is_not_an_ack(self) -> None:
+        self.credit = b"\x01\x04"
+        result = hold.raw_exec("board", "pass", timeout=0.1)
+        self.assertFalse(result["ok"])
+        self.assertIn("stopped", result["error"])
+        self.assertFalse(self.ran)
+
+    def test_missing_credit_never_finishes_the_paste(self) -> None:
+        self.credit = b""
+        result = hold.raw_exec("board", "pass\n" * 60, timeout=0.02)
+        self.assertFalse(result["ok"])
+        self.assertIn("credit", result["error"])
+        self.assertIn("hold interrupt", result["error"])
+        self.assertEqual(len(self.received), self.window)
+        self.assertNotIn(b"\x04", self.writes)
+        self.assertTrue((self.home / hold.RAW_FLAG).exists())
+        self.assertTrue(hold.interrupt("board")["ok"])
+        self.assertFalse((self.home / hold.RAW_FLAG).exists())
+
+    def test_missing_credit_for_short_tail_prevents_execution(self) -> None:
+        self.drop = 1
+        result = hold.raw_exec("board", "print(42)", timeout=0.02)
+        self.assertFalse(result["ok"])
+        self.assertIn("credit", result["error"])
+        self.assertEqual(len(self.received), self.window - 1)
+        self.assertNotIn(b"\x04", self.writes)
+        self.assertFalse(self.ran)
+
+    def test_missing_final_ack(self) -> None:
+        self.ack = b""
+        result = hold.raw_exec("board", "pass", timeout=0.02)
+        self.assertFalse(result["ok"])
+        self.assertIn("acknowledgement", result["error"])
+        self.assertIn("hold interrupt", result["error"])
+        self.assertTrue((self.home / hold.RAW_FLAG).exists())
+
+    def test_unsupported_raw_paste_sends_no_source(self) -> None:
+        self.supported = False
+        result = hold.raw_exec("board", "print(42)", timeout=0.1)
+        self.assertFalse(result["ok"])
+        self.assertIn("does not support raw-paste", result["error"])
+        self.assertFalse(self.received)
+        self.assertFalse(self.ran)
+        self.assertEqual(self.writes[-1], b"\x02")
+        self.assertFalse((self.home / hold.RAW_FLAG).exists())
+
+
 @unittest.skipIf(sys.platform == "win32", "POSIX pseudo terminal")
 class CPythonReplTests(_HoldHome):
     def test_start_ask_read_stop(self):
