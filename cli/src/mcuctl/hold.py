@@ -331,12 +331,14 @@ def marked(output: str, marker: str) -> list[str]:
     return found
 
 
-def parse_raw_reply(text: str) -> Optional[dict[str, Any]]:
-    """A raw-REPL exec's result once complete: ``OK<out>\\x04<err>\\x04>``."""
-    k = text.find("OK")
-    if k < 0:
-        return None
-    rest = text[k + 2 :]
+def parse_raw_reply(text: str, *, paste: bool = False) -> Optional[dict[str, Any]]:
+    """Split stdout and stderr. Only plain raw REPL prefixes stdout with OK."""
+    rest = text
+    if not paste:
+        k = text.find("OK")
+        if k < 0:
+            return None
+        rest = text[k + 2 :]
     a = rest.find("\x04")
     if a < 0:
         return None
@@ -1049,6 +1051,67 @@ def raw_exec(key: str, code: str, timeout: float = 30.0) -> dict[str, Any]:
         return _raw_exec(key, code, timeout)
 
 
+def _raw_paste(key: str, data: bytes, timeout: float) -> tuple[Optional[int], str]:
+    """Return the start of stdout (if any) and any reason the board refused the paste."""
+    offset = write(key, b"\x05A\x01")
+
+    def take(size: int, what: str) -> bytes:
+        # The window is binary. Decoding it or stripping CR can change its value.
+        nonlocal offset
+        deadline = time.monotonic() + timeout
+        while True:
+            part = read_stream(key, offset, offset + size)
+            if len(part) == size:
+                offset += size
+                return part
+            if time.monotonic() >= deadline:
+                raise HoldError(f"no raw-paste {what} after {timeout:g} s")
+            if holder_pid(key) is None:
+                raise HoldError(f"the holder stopped before the raw-paste {what} arrived")
+            time.sleep(0.002)
+
+    reply = take(2, "response")
+    if reply in (b"R\x00", b"ra"):
+        # Older firmware starts printing the raw REPL banner again.
+        # Plain raw REPL doesn't echo or report a length before Ctrl-D runs it.
+        return None, "the board does not support raw-paste. Cannot verify delivery, so no code was sent"
+    if reply != b"R\x01":
+        raise HoldError(f"unexpected raw-paste response {reply!r}")
+    window = int.from_bytes(take(2, "window"), "little")
+    if not window:
+        raise HoldError("the board offered a raw-paste window of 0 bytes")
+
+    # As in paced_raw_paste_write, discard the second window granted with
+    # the header. Pad the tail so even the last source byte earns a credit
+    # before Ctrl-D can run the program.
+    sent = 0
+    while True:
+        credit = take(1, "credit")
+        # A parse error can follow the last byte of a window. Its stop
+        # can arrive with the credit, before we send anything else.
+        if credit == b"\x01" and stream_size(key) > offset:
+            credit = take(1, "stop")
+            if credit != b"\x04":
+                raise HoldError(f"unexpected byte after raw-paste credit {credit!r}")
+        if credit == b"\x04":
+            write(key, b"\x04")  # Release the reader so it can print the traceback.
+            return offset, "the board stopped reading during raw-paste"
+        if credit != b"\x01":
+            raise HoldError(f"unexpected raw-paste credit {credit!r}")
+        if sent >= len(data):
+            break
+        write(key, data[sent : sent + window].ljust(window, b" "))
+        sent += window
+
+    before_eof = write(key, b"\x04")
+    ack = take(1, "acknowledgement")
+    if ack != b"\x04":
+        raise HoldError(f"unexpected raw-paste acknowledgement {ack!r}")
+    if before_eof >= offset:
+        return offset, "the board stopped reading during raw-paste"
+    return offset, ""
+
+
 def _raw_exec(key: str, code: str, timeout: float) -> dict[str, Any]:
     endpoint = _read_json(hold_dir(key) / STATE).get("endpoint") or {}
     if endpoint.get("console") == "conpty":
@@ -1056,6 +1119,13 @@ def _raw_exec(key: str, code: str, timeout: float) -> dict[str, Any]:
             "a Windows pseudo console drops the raw REPL's Ctrl-D framing, so `hold exec` "
             "can't tell where a result ends there; use `hold ask` (multi-line code goes in paste mode)"
         )
+    # emu:// resolves to a socket:// port and can stall during raw-paste.
+    # WebREPL has TCP flow control without a Wi-Fi round trip per window.
+    # A local interpreter's pseudo terminal already blocks when full.
+    port = endpoint.get("port")
+    paste = bool(port) and "://" not in port
+    if "\x03" in code or "\x04" in code:
+        raise HoldError("Ctrl-C and Ctrl-D end raw-paste or disrupt plain raw REPL input")
     t0 = time.monotonic()
     since = write(key, b"\x01")
     got, text, _ = wait_for(key, since, lambda t: RAW_BANNER in t, min(timeout, 5.0))
@@ -1065,13 +1135,30 @@ def _raw_exec(key: str, code: str, timeout: float) -> dict[str, Any]:
             "`mcuctl hold interrupt` first if it is busy"
         )
     (hold_dir(key) / RAW_FLAG).write_text("1")
-    start = stream_size(key)
-    data = code.encode("utf-8")
-    for i in range(0, len(data), 256):
-        write(key, data[i : i + 256])
-        time.sleep(0.01)
-    write(key, b"\x04")
-    got, text, end = wait_for(key, start, lambda t: parse_raw_reply(t), timeout)
+    try:
+        data = code.encode("utf-8")
+        if paste:
+            start, refusal = _raw_paste(key, data, timeout)
+        else:
+            start, refusal = stream_size(key), ""
+            for i in range(0, len(data), 256):
+                write(key, data[i : i + 256])
+                time.sleep(0.01)
+            write(key, b"\x04")
+    except (HoldError, OSError) as exc:
+        return {
+            "ok": False,
+            "error": f"{exc}. Use `mcuctl hold interrupt` to return to the friendly REPL",
+            "output": "",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+    if start is None:
+        got = {"output": "", "error": refusal}
+    else:
+        got, text, _ = wait_for(key, start, lambda t: parse_raw_reply(t, paste=paste), timeout)
+        if refusal:
+            detail = got["error"] if got else ""
+            got = {"output": "", "error": f"{refusal}. {detail}".rstrip()}
     elapsed = int((time.monotonic() - t0) * 1000)
     if not got:
         return {
