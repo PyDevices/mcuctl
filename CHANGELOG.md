@@ -1,3 +1,8 @@
+## v0.3.1rc6 (2026-12-15)
+
+- romfs deploy: --from-release puts the OmniPython library on a stock board (#343)
+- emu: stopping an emulator ends its session, however the address is written (#342)
+
 ## v0.3.1rc5 (2026-12-14)
 
 - emu: stopping one emulator leaves a session on another alone (#339)
