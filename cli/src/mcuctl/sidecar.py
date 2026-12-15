@@ -482,6 +482,7 @@ def _bound_write_timeout(transport: Any, secs: float = WRITE_TIMEOUT_SECS) -> No
 #: seconds. mpremote's timeouts are between bytes, so a board that prints
 #: forever never trips them. ``MCUCTL_CONNECT_DEADLINE`` overrides it.
 CONNECT_DEADLINE_SECS = 45.0
+CONNECT_CONSOLE_LIMIT = 2048
 
 
 def connect_deadline_secs() -> float:
@@ -496,22 +497,31 @@ class ConnectDeadlineError(RuntimeError):
 
 
 class _DeadlineSerial:
-    """A serial port that refuses everything once a deadline has passed.
+    """Bound a connect attempt and retain its recent console output.
 
     Wraps the port only while connect takes control, so a flood of output that
     keeps mpremote's per-byte timeout from ever firing still ends the attempt.
     After the deadline even a line-control write (the reset path) is refused.
     """
 
-    def __init__(self, inner: Any, deadline: float) -> None:
+    def __init__(self, inner: Any, deadline: float, console_tail: bytearray) -> None:
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "_deadline", deadline)
+        object.__setattr__(self, "_console_tail", console_tail)
 
     def _check(self) -> None:
         import time
 
         if time.monotonic() >= self._deadline:
             raise ConnectDeadlineError("connect deadline passed")
+
+    def read(self, size: int = 1) -> bytes:
+        self._check()
+        data = self._inner.read(size)
+        if data:
+            self._console_tail.extend(data[-CONNECT_CONSOLE_LIMIT:])
+            del self._console_tail[:-CONNECT_CONSOLE_LIMIT]
+        return data
 
     def __getattr__(self, name: str) -> Any:
         self._check()
@@ -546,6 +556,13 @@ def connect_deadline_message(device: str, secs: float) -> str:
         f"its native USB for serial can't be reset from the host: press its RESET "
         f"button, then try again."
     )
+
+
+def _connect_console_message(console_tail: bytearray) -> str:
+    if not console_tail:
+        return "No console output received while waiting for the REPL."
+    text = console_tail.decode("utf-8", errors="replace")
+    return f"Console output while waiting for the REPL (last {len(console_tail)} bytes):\n{text}"
 
 
 def is_eof_timeout_error(exc: BaseException) -> bool:
@@ -1625,6 +1642,7 @@ class Session:
             self.filesystem_warning = None
             self.boot_warning = None
             last_probe_err: Optional[Exception] = None
+            console_tail = bytearray()
             for attempt in range(1, max(1, attempts) + 1):
                 last = attempt >= max(1, attempts)
                 # (Re)open the serial transport for this attempt.
@@ -1659,7 +1677,7 @@ class Session:
                     holder, attr = _serial_holder(self.transport)
                     if holder is not None and not network:
                         raw_serial = object.__getattribute__(holder, attr)
-                        bounded = _DeadlineSerial(raw_serial, time.monotonic() + secs)
+                        bounded = _DeadlineSerial(raw_serial, time.monotonic() + secs, console_tail)
                         object.__setattr__(holder, attr, bounded)
                     try:
                         rtc = self._probe_micropython(self.transport)
@@ -1674,7 +1692,14 @@ class Session:
                             pass
                         self.transport = None
                         self.device = None
-                        raise RuntimeError(connect_deadline_message(device, secs)) from e
+                        message = (
+                            connect_deadline_message(device, secs)
+                            if console_tail
+                            else f"{device} did not answer the REPL within {secs:g} s."
+                        )
+                        raise RuntimeError(
+                            f"{message}\n{_connect_console_message(console_tail)}"
+                        ) from e
                     trace("attempt %d: probe failed: %s" % (attempt, str(e).splitlines()[0][:80]))
                     try:
                         self.transport.close()
@@ -1691,9 +1716,16 @@ class Session:
                         time.sleep(retry_delay)
                         continue
                     self.device = None
-                    raise RuntimeError(
-                        self._friendly_probe_error(device, e)
-                    ) from e
+                    message = self._friendly_probe_error(device, e)
+                    # mpremote raises this when the raw REPL prompt times out.
+                    cause = e.__cause__ or e
+                    if (
+                        bounded is not None
+                        and isinstance(cause, TransportError)
+                        and str(cause) == "could not enter raw repl"
+                    ):
+                        message += f"\n{_connect_console_message(console_tail)}"
+                    raise RuntimeError(message) from e
                 self.device = device
                 self.last_device = device
                 if network:
