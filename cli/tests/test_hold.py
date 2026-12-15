@@ -133,6 +133,7 @@ class RawExecTests(_HoldHome):
 
     window = 128
     supported = True
+    unsupported_reply = b"R\x00>"
     credit = b"\x01"
     ack = b"\x04"
     drop = 0
@@ -141,6 +142,7 @@ class RawExecTests(_HoldHome):
         super().setUp()
         self.home = hold.hold_dir("board")
         self.home.mkdir(parents=True)
+        hold._write_json(self.home / hold.STATE, {"endpoint": {"port": "COM7"}})
         self.received = bytearray()
         self.pending = bytearray()
         self.pasting = False
@@ -179,8 +181,11 @@ class RawExecTests(_HoldHome):
             if self.supported:
                 self.reply(b"R\x01" + self.window.to_bytes(2, "little") + b"\x01")
             else:
-                self.reply(b"R\x00>")
+                self.reply(self.unsupported_reply)
         elif data == b"\x02":
+            if self.unsupported_reply == b"ra":
+                # The rest of the legacy banner can arrive after Ctrl-B.
+                self.reply(hold.RAW_BANNER[2:].encode())
             self.reply(b"\r\n>>> ")
         elif data == b"\x03":
             self.reply(b"\x04\x04KeyboardInterrupt\x04>")
@@ -198,6 +203,28 @@ class RawExecTests(_HoldHome):
         else:
             self.received.extend(data[: self.window])
         return offset
+
+    def test_only_serial_ports_use_raw_paste(self) -> None:
+        code = "n += 1\n" * 40
+        for device, endpoint, paste in (
+            ("COM7", {"port": "COM7"}, True),
+            ("/dev/ttyACM0", {"port": "/dev/ttyACM0"}, True),
+            ("emu://demo", {"port": "socket://127.0.0.1:6666"}, False),
+            ("ws://board", {"url": "ws://board"}, False),
+            ("micropython", {"argv": ["micropython"], "pid": 123}, False),
+        ):
+            with self.subTest(device=device):
+                hold._write_json(self.home / hold.STATE, {"device": device, "endpoint": endpoint})
+                self.writes.clear()
+                self.received.clear()
+                self.pasting = False
+                self.window = 128 if paste else 256
+                result = hold.raw_exec("board", code, timeout=0.1)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["output"], "N 40 OK\n")
+                self.assertEqual(b"\x05A\x01" in self.writes, paste)
+                if not paste:
+                    self.assertEqual(self.writes[1:-2], [code[:256].encode(), code[256:].encode()])
 
     def test_busy_board_runs_every_line(self) -> None:
         # Each increment fits in 64 bytes. Dropping a pair still leaves valid code.
@@ -283,6 +310,18 @@ class RawExecTests(_HoldHome):
         self.assertFalse(self.received)
         self.assertFalse(self.ran)
         self.assertEqual(self.writes[-1], b"\x02")
+        self.assertFalse((self.home / hold.RAW_FLAG).exists())
+
+    def test_legacy_banner_restores_friendly_prompt_without_sending_source(self) -> None:
+        self.supported = False
+        self.unsupported_reply = b"ra"
+        result = hold.raw_exec("board", "print(42)", timeout=0.1)
+        self.assertFalse(result["ok"])
+        self.assertIn("does not support raw-paste", result["error"])
+        self.assertEqual(self.writes, [b"\x01", b"\x05A\x01", b"\x02"])
+        self.assertNotIn("warning", result)
+        self.assertEqual(result["output"], "")
+        self.assertEqual(hold.get_cursor("board"), hold.stream_size("board"))
         self.assertFalse((self.home / hold.RAW_FLAG).exists())
 
 

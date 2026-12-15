@@ -1071,7 +1071,8 @@ def _raw_paste(key: str, data: bytes, timeout: float) -> tuple[Optional[int], st
             time.sleep(0.002)
 
     reply = take(2, "response")
-    if reply == b"R\x00":
+    if reply in (b"R\x00", b"ra"):
+        # Older firmware starts printing the raw REPL banner again.
         # Plain raw REPL doesn't echo or report a length before Ctrl-D runs it.
         return None, "the board does not support raw-paste. Cannot verify delivery, so no code was sent"
     if reply != b"R\x01":
@@ -1118,8 +1119,13 @@ def _raw_exec(key: str, code: str, timeout: float) -> dict[str, Any]:
             "a Windows pseudo console drops the raw REPL's Ctrl-D framing, so `hold exec` "
             "can't tell where a result ends there; use `hold ask` (multi-line code goes in paste mode)"
         )
+    # emu:// resolves to a socket:// port and can stall during raw-paste.
+    # WebREPL has TCP flow control without a Wi-Fi round trip per window.
+    # A local interpreter's pseudo terminal already blocks when full.
+    port = endpoint.get("port")
+    paste = bool(port) and "://" not in port
     if "\x03" in code or "\x04" in code:
-        raise HoldError("Ctrl-C and Ctrl-D end raw-paste and cannot be sent as source")
+        raise HoldError("Ctrl-C and Ctrl-D end raw-paste or disrupt plain raw REPL input")
     t0 = time.monotonic()
     since = write(key, b"\x01")
     got, text, _ = wait_for(key, since, lambda t: RAW_BANNER in t, min(timeout, 5.0))
@@ -1130,7 +1136,15 @@ def _raw_exec(key: str, code: str, timeout: float) -> dict[str, Any]:
         )
     (hold_dir(key) / RAW_FLAG).write_text("1")
     try:
-        start, refusal = _raw_paste(key, code.encode("utf-8"), timeout)
+        data = code.encode("utf-8")
+        if paste:
+            start, refusal = _raw_paste(key, data, timeout)
+        else:
+            start, refusal = stream_size(key), ""
+            for i in range(0, len(data), 256):
+                write(key, data[i : i + 256])
+                time.sleep(0.01)
+            write(key, b"\x04")
     except (HoldError, OSError) as exc:
         return {
             "ok": False,
@@ -1141,7 +1155,7 @@ def _raw_exec(key: str, code: str, timeout: float) -> dict[str, Any]:
     if start is None:
         got = {"output": "", "error": refusal}
     else:
-        got, text, _ = wait_for(key, start, lambda t: parse_raw_reply(t, paste=True), timeout)
+        got, text, _ = wait_for(key, start, lambda t: parse_raw_reply(t, paste=paste), timeout)
         if refusal:
             detail = got["error"] if got else ""
             got = {"output": "", "error": f"{refusal}. {detail}".rstrip()}
