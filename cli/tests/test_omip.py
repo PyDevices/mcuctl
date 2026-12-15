@@ -72,6 +72,7 @@ class FolderBoard:
         self.writes: list[str] = []
         # What the firmware has, by module name, and what it left out on purpose.
         self.firmware: dict[str, str] = {}
+        self.builtins: dict[str, str] = {}
         self.left_out: tuple[str, ...] = ()
         self.frozen_wins = True
         # The firmware's firmware_info: each package it froze in, with its version.
@@ -107,7 +108,7 @@ class FolderBoard:
         if code.startswith(prefix):
             names = ast.literal_eval(code[len(prefix):])[0]
             self.found = None if not self.frozen_wins else (
-                [self.firmware.get(n) for n in names], self.left_out
+                [self.firmware.get(n) for n in names], self.left_out, self.builtins
             )
             return b"\r\nupysh is intended to be imported using:\r\n"
         return b""
@@ -355,6 +356,32 @@ class FrozenOnTheBoard(Base):
         result = self.session.omip_install(["pyg"])
         self.assertEqual(self.on_board(), {})
         self.assertIn("Skipping pyg: it stands in for pygmod", result["output"])
+
+    def test_a_second_app_checks_the_builtin_version_instead_of_the_stand_in(self) -> None:
+        add_package(self.ours_root, "6", "pygraphics", {"pygraphics.mpy": b"py"}, stands_in_for="pygraphics", version="0.1")
+        add_package(self.ours_root, "6", "home", {"home.mpy": b"h"}, deps=[["pygraphics", "latest"]])
+        add_package(self.ours_root, "6", "spectrum", {"meter.mpy": b"m"}, deps=[["pygraphics", ">=0.1.7.dev0"]])
+        self.board.firmware = {"pygraphics": "built-in"}
+        self.board.builtins = {"pygraphics": "0.3.1rc1"}
+        self.session.omip_install(["home", "spectrum"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/home.mpy", "/lib/meter.mpy"])
+
+    def test_a_builtin_must_meet_the_requirement_even_when_the_index_does(self) -> None:
+        add_package(self.ours_root, "6", "pyg", {"pyg.mpy": b"py"}, stands_in_for="pygmod")
+        add_package(self.ours_root, "6", "meter", {"meter.mpy": b"m"}, deps=[["pyg", ">=0.2"]])
+        self.board.firmware = {"pygmod": "built-in"}
+        for version in ("0.1", ""):
+            with self.subTest(version=version):
+                self.board.builtins = {"pygmod": version}
+                with self.assertRaisesRegex(omip.OmipError, "firmware.*built-in.*Flash a firmware with pyg 0.2"):
+                    self.session.omip_install(["meter"])
+                self.assertEqual(self.board.writes, [])
+
+    def test_a_second_package_can_require_a_version_already_planned(self) -> None:
+        add_package(self.ours_root, "6", "helper", {"helper.mpy": b"h"})
+        add_package(self.ours_root, "6", "meter", {"meter.mpy": b"m"}, deps=[["helper", ">=1.0"]])
+        self.session.omip_install(["helper", "meter"])
+        self.assertEqual(sorted(self.on_board()), ["/lib/helper.mpy", "/lib/meter.mpy"])
 
     def test_a_stand_in_is_copied_when_the_firmware_lacks_the_module(self):
         add_package(self.ours_root, "6", "pyg", {"pyg/__init__.mpy": b"py"}, stands_in_for="pygmod")
