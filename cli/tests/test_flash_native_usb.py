@@ -13,11 +13,14 @@ its bootloader and flash the ROM's port (303A:1001) it comes back on.
 from __future__ import annotations
 
 import io
+import json
+import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest import mock
 
-from mcuctl import cli
+from mcuctl import cli, firmware, firmware_download
 
 CDC = {"device": "COM104", "vid": 0x303A, "pid": 0x4001, "serial_number": "C04E3003F6300000"}
 OTHER_CDC = {"device": "COM105", "vid": 0x303A, "pid": 0x4001, "serial_number": "70041DAD86C40000"}
@@ -121,6 +124,97 @@ class NativeUsbFlash(unittest.TestCase):
             run_flash(BASE + ["-d", "COM104"], client)
 
 
+class DownloadedFlash(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "files").mkdir()
+        (self.root / "pages").mkdir()
+        cache = mock.patch.object(firmware_download, "CACHE_ROOT", self.root)
+        cache.start()
+        self.addCleanup(cache.stop)
+
+    def artifact(self, name):
+        path = self.root / "files" / name
+        path.touch()
+        return path
+
+    def run_flash(self, path, *options):
+        ns = cli.build_parser().parse_args(
+            ["firmware", "flash", "--artifact", str(path), "-d", "COM119", *options]
+        )
+        cli.cmd_firmware(ns)
+
+    def test_cached_manifest_port_reaches_the_flasher(self):
+        path = self.artifact("release-image.bin")
+        manifest = {"builds": [{"id": "mp-p4x-eye", "chip": "esp32p4", "files": [{"name": path.name}]}]}
+        (self.root / "pages" / "omnipython-v0.9.1rc6.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.check_esp32_flash(path)
+
+    def test_cached_release_filename_supplies_the_port_without_a_manifest(self):
+        path = self.artifact("omnipython-mp-esp32_generic_p4-p4x_eye-staged-0.9.1rc6-20261211.bin")
+        self.check_esp32_flash(path)
+
+    def test_engine_prefers_the_manifest_and_dispatches_a_uf2(self):
+        path = self.artifact("omnipython-mp-esp32_generic_s3-release-20261211.uf2")
+        manifest = {"builds": [{"chip": "rp2040", "files": [{"name": path.name}]}]}
+        (self.root / "pages" / "omnipython-test.json").write_text(json.dumps(manifest), encoding="utf-8")
+        ns = firmware.build_parser().parse_args(["flash", "--artifact", str(path)])
+        with mock.patch.object(firmware, "locate_build_system", return_value=None), \
+                mock.patch.object(firmware, "flash_uf2") as flash:
+            ns.func(ns)
+        self.assertEqual(ns.port, "rp2")
+        flash.assert_called_once_with(ns, path)
+
+    def test_inferred_esp32_uf2_skips_serial_bootloader(self):
+        path = self.artifact("omnipython-mp-esp32_generic_s3-release-20261211.uf2")
+        with mock.patch.object(cli, "_enter_esp_rom") as rom, \
+                mock.patch.object(cli, "_engine_stream", return_value={"ok": True}) as engine, \
+                redirect_stdout(io.StringIO()):
+            self.run_flash(path)
+        rom.assert_not_called()
+        self.assertIn("--uf2", engine.call_args.args[1])
+
+    def test_official_download_uses_the_board_index_and_page(self):
+        path = self.artifact("RPI_PICO-20260824-v1.29.0.uf2")
+        index = self.root / "index"
+        index.mkdir()
+        (index / "micropython-boards.json").write_text('[{"id": "RPI_PICO", "port": "rp2"}]', encoding="utf-8")
+        (self.root / "pages" / "RPI_PICO.html").write_text(
+            f'<a href="/resources/firmware/{path.name}">UF2</a>', encoding="utf-8"
+        )
+        self.assertEqual(firmware_download.infer_flash_port(str(path)), "rp2")
+
+    def check_esp32_flash(self, path):
+        def run_engine(cmd, extra):
+            ns = firmware.build_parser().parse_args([cmd, *extra])
+            ns.func(ns)
+            return {"ok": True}
+
+        with mock.patch.object(cli, "_engine_stream", side_effect=run_engine), \
+                mock.patch.object(cli, "_enter_esp_rom", return_value="COM120") as rom, \
+                mock.patch.object(firmware, "locate_build_system", return_value=None), \
+                mock.patch.object(firmware, "flash_esp32") as flash, \
+                redirect_stdout(io.StringIO()):
+            self.run_flash(path)
+        rom.assert_called_once()
+        flash.assert_called_once()
+        ns, _, artifact = flash.call_args.args
+        self.assertEqual((ns.port, ns.device, artifact), ("esp32", "COM120", path))
+
+    def test_unknown_artifact_gets_a_cli_error_before_the_engine_runs(self):
+        path = self.artifact("unknown.bin")
+        with mock.patch.object(cli, "_engine_stream", return_value={"ok": False}) as engine, \
+                mock.patch.object(cli, "_enter_esp_rom") as rom, \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr, \
+                self.assertRaises(SystemExit):
+            self.run_flash(path)
+        self.assertIn("mcuctl firmware flash needs --port", stderr.getvalue())
+        engine.assert_not_called()
+        rom.assert_not_called()
+
+
 class ResetModes(unittest.TestCase):
     def test_before_and_after_reach_the_engine(self):
         client = FakeClient([[ROM]])
@@ -129,8 +223,6 @@ class ResetModes(unittest.TestCase):
         self.assertEqual(extra[extra.index("--after") + 1], "watchdog-reset")
 
     def test_engine_accepts_what_the_cli_passes(self):
-        from mcuctl import firmware
-
         ns = firmware.build_parser().parse_args(
             ["flash", "--port", "esp32", "--before", "no-reset", "--after", "watchdog-reset"]
         )

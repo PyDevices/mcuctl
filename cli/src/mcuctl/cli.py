@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import __version__, ble, boards, config, hold, package_search, webrepl, wifiboard
+from .firmware_download import FLASH_PORT_ERROR, FLASH_PORT_HELP, infer_flash_port
 
 
 def _linux_home() -> Path:
@@ -2713,6 +2714,12 @@ def cmd_firmware(ns: argparse.Namespace) -> None:
         out(res)
         return
     if sub == "flash":
+        if not ns.port:
+            ns.port = infer_flash_port(ns.artifact)
+            if not ns.port:
+                _die(FLASH_PORT_ERROR, code=2)
+            if ns.artifact.lower().endswith(".uf2"):
+                ns.uf2 = True
         extra = _sel_args(ns)
         if ns.device:
             extra += ["--device", ns.device]
@@ -3487,7 +3494,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Where the image is written (default: from its header, else 0x0)")
     fwp.set_defaults(func=cmd_firmware)
 
-    fwf = fwsub.add_parser("flash", parents=[fw_sel, device_opts], help="Flash a built or downloaded artifact")
+    fwf = fwsub.add_parser(
+        "flash", parents=[fw_sel, device_opts], help="Flash a built or downloaded artifact",
+        description=FLASH_PORT_HELP,
+    )
     fwf.add_argument("--artifact", help="Explicit firmware file (else last build)")
     fwf.add_argument("--family", default="", help="MCU family for flash offset (download mode)")
     fwf.add_argument("--offset", default="",
