@@ -42,6 +42,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from itertools import count
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import unquote, urlparse
@@ -55,6 +56,7 @@ MP_BOARD_JSON_PREFIX = (
 )
 
 OMNIPYTHON_BUILDS_REPO = "PyDevices/omnipython-builds"
+OMNIPYTHON_LIBRARY_REPO = "PyDevices/omnipython"
 GITHUB_API = "https://api.github.com"
 #: How many of a repo's newest releases a board's file list looks through.
 RELEASES_SCANNED = 10
@@ -170,6 +172,11 @@ def _fetch_cached(
     text = (fetch or default_fetch)(url, 30.0)
     _save_cached(cache, text)
     return text
+
+
+def _github_asset_url(release: dict[str, Any], asset: dict[str, Any]) -> str:
+    # A draft's public URL answers 404; its files are reached through the API.
+    return asset["url"] if release.get("draft") else asset["browser_download_url"]
 
 
 # --------------------------------------------------------------------------- #
@@ -368,17 +375,12 @@ class OmnipythonBuilds(FirmwareSource):
                 return a
         return None
 
-    @staticmethod
-    def _asset_url(release: dict[str, Any], asset: dict[str, Any]) -> str:
-        # A draft's public URL answers 404; its files are reached through the API.
-        return asset["url"] if release.get("draft") else asset["browser_download_url"]
-
     def _manifest(
         self, release: dict[str, Any], fetch: Optional[Fetcher], force: bool
     ) -> dict[str, Any]:
         asset = self._manifest_asset(release)
         text = _fetch_cached(
-            self._asset_url(release, asset),
+            _github_asset_url(release, asset),
             cache_root() / "pages" / f"omnipython-{_safe(str(release.get('tag_name')))}.json",
             PAGE_TTL_SEC,
             fetch,
@@ -465,7 +467,7 @@ class OmnipythonBuilds(FirmwareSource):
                         "name": name,
                         "version": tag,
                         "date": date,
-                        "url": self._asset_url(rel, asset),
+                        "url": _github_asset_url(rel, asset),
                         "kind": "dfu" if dfu else ("app-bin" if role == "app" else artifact_kind(name)),
                         "role": role,
                         "variant": "",
@@ -1040,6 +1042,88 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _download_checked(
+    url: str,
+    name: str,
+    expected: str,
+    *,
+    progress: Optional[Callable[[int, int], None]] = None,
+    on_url: Optional[Callable[[str], None]] = None,
+    force: bool = False,
+) -> tuple[Path, bool]:
+    cached = not force and cached_file(url, name=name).is_file()
+    if on_url and not cached:
+        on_url(url)
+    path = download_file(url, progress=progress, force=force, name=name)
+    if expected:
+        actual = _sha256(path)
+        if actual != expected:
+            if not cached:
+                path.unlink()
+            raise RuntimeError(
+                f"{path.name} has sha256 {actual}, but the release lists {expected}"
+                + (f"; the copy in {path.parent} is not the published file, run again with --force" if cached else "")
+            )
+    return path, cached
+
+
+def download_stock_romfs(
+    version: str = "", *, preview: bool = False, force: bool = False
+) -> tuple[Path, str, int, bool]:
+    """Find and download a stock library image, returning its tag and .mpy ABI."""
+    who = "token" if _github_token() else "anon"
+    index = cache_root() / "index"
+    scanned = []
+    per_page = 100
+    found_release = False
+    for page in count(1):
+        cache = index / f"omnipython-stock-romfs-{who}-{page}.json"
+        scanned.append(cache)
+        url = f"{GITHUB_API}/repos/{OMNIPYTHON_LIBRARY_REPO}/releases?per_page={per_page}&page={page}"
+        releases = json.loads(_fetch_cached(url, cache, PAGE_TTL_SEC, None, force))
+        if not isinstance(releases, list):
+            raise ValueError(f"the release list for {OMNIPYTHON_LIBRARY_REPO} isn't a list")
+        named_release = False
+        for release in releases:
+            tag = release["tag_name"]
+            if version:
+                if tag.removeprefix("v") != version.removeprefix("v"):
+                    continue
+                named_release = found_release = True
+            elif release.get("draft") or bool(release.get("prerelease")) != preview:
+                continue
+            asset_pattern = re.compile(rf"omnipython-stock-{re.escape(tag.removeprefix('v'))}-mpy([0-9]+)\.romfs")
+            for asset in release.get("assets") or []:
+                match = asset_pattern.fullmatch(asset["name"])
+                if not match or asset.get("state", "uploaded") != "uploaded":
+                    continue
+                digest = asset.get("digest") or ""
+                if not digest:
+                    raise RuntimeError(
+                        f"OmniPython {tag} lists no SHA-256 digest for {asset['name']}, so it can't be checked before writing"
+                    )
+                if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                    raise RuntimeError(f"OmniPython {tag} lists an invalid SHA-256 digest for {asset['name']}")
+                path, cached = _download_checked(
+                    _github_asset_url(release, asset), asset["name"],
+                    digest.removeprefix("sha256:"), force=force,
+                )
+                return path, tag, int(match[1]), cached
+        if named_release or len(releases) < per_page:
+            break
+
+    # An image can be attached after its release first appears.
+    for cache in scanned:
+        cache.unlink(missing_ok=True)
+    if version and not found_release:
+        raise RuntimeError(f"No OmniPython release named {version} was found")
+    if version:
+        raise RuntimeError(f"OmniPython release {version} has no stock ROMFS image")
+    if preview:
+        raise RuntimeError("No OmniPython pre-release carries a stock ROMFS image")
+    raise RuntimeError("No stable OmniPython release carries a stock ROMFS image. Use --preview to look for a pre-release.")
+
+
 def download_board(
     board: str,
     *,
@@ -1077,20 +1161,11 @@ def download_board(
             if d["kind"] == "dfu" and d["version"] == chosen["version"]
         ]
         return download_parts(entry, chosen, parts, mp_variant, progress=progress, on_url=on_url, force=force)
-    cached = not force and cached_file(chosen["url"], name=chosen["name"]).is_file()
-    if on_url and not cached:
-        on_url(chosen["url"])
-    path = download_file(chosen["url"], progress=progress, force=force, name=chosen["name"])
     expected = chosen.get("sha256") or ""
-    if expected:
-        actual = _sha256(path)
-        if actual != expected:
-            if not cached:
-                path.unlink()
-            raise RuntimeError(
-                f"{path.name} has sha256 {actual}, but the release lists {expected}"
-                + (f"; the copy in {path.parent} is not the published file, run again with --force" if cached else "")
-            )
+    path, cached = _download_checked(
+        chosen["url"], chosen["name"], expected,
+        progress=progress, on_url=on_url, force=force,
+    )
     st = path.stat()
     out: dict[str, Any] = {
         "ready": True,

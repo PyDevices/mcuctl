@@ -1383,6 +1383,8 @@ def cmd_edit(ns: argparse.Namespace) -> None:
 
 
 def cmd_romfs(ns: argparse.Namespace) -> None:
+    if ns.romfs_cmd == "deploy" and ns.from_release is None and (ns.preview or ns.force):
+        raise ValueError("--preview and --force require --from-release")
     client, mode = get_client()
     try:
         if ns.romfs_cmd == "build":
@@ -1401,16 +1403,10 @@ def cmd_romfs(ns: argparse.Namespace) -> None:
             # Erasing and writing a few megabytes over Wi-Fi outlasts the call timeout.
             if isinstance(client, TcpClient):
                 client.call_timeout = None
-            out(
-                client.call(
-                    "romfs_deploy",
-                    {
-                        "path": ns.path,
-                        "partition": ns.partition,
-                        "mpy": not ns.no_mpy,
-                    },
-                )
-            )
+            params = {"path": ns.path, "partition": ns.partition, "mpy": not ns.no_mpy}
+            if ns.from_release is not None:
+                params.update(from_release=ns.from_release, preview=ns.preview, force=ns.force)
+            out(client.call("romfs_deploy", params))
         else:
             raise SystemExit(f"unknown romfs command: {ns.romfs_cmd}")
     finally:
@@ -3393,10 +3389,20 @@ def build_parser() -> argparse.ArgumentParser:
     rom_query.set_defaults(path=None, output=None, partition=0, no_mpy=False)
     for name, what in (("build", "Build a .romfs image from a directory"), ("deploy", "Write a directory or .romfs image to the device")):
         rp = romsub.add_parser(name, parents=[rom_dev], help=what)
-        rp.add_argument("path", help="Source dir or .romfs image")
-        rp.add_argument("-o", "--output", help="Output file for build")
-        rp.add_argument("--partition", type=int, default=0)
-        rp.add_argument("--no-mpy", action="store_true")
+        if name == "deploy":
+            source = rp.add_mutually_exclusive_group(required=True)
+            source.add_argument("path", nargs="?", help="Source dir or .romfs image")
+            source.add_argument(
+                "--from-release", nargs="?", const="", metavar="VERSION",
+                help="Deploy the OmniPython stock library from a release to partition 0 (MicroPython 1.29+)",
+            )
+            rp.add_argument("--preview", action="store_true", help="Select a pre-release when no version is named")
+            rp.add_argument("--force", action="store_true", help="Refresh release information and download the image again")
+        else:
+            rp.add_argument("path", help="Source dir or .romfs image")
+        rp.add_argument("-o", "--output", help="Output file for build" if name == "build" else argparse.SUPPRESS)
+        rp.add_argument("--partition", type=int, default=0, help="ROMFS partition number (default: 0)")
+        rp.add_argument("--no-mpy", action="store_true", help="Keep Python source when building from a directory")
     rom.set_defaults(func=cmd_romfs)
 
     rpc = sub.add_parser("rpc", parents=[device_opts], help="Raw RPC method")

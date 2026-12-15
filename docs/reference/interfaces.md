@@ -72,7 +72,8 @@ Command Palette, under "MCU Control".
 | `df` | Disk Free | Disk Free | |
 | `mount`, `umount` | Mount Local Folder, Unmount | Mount Local Folder, Unmount | MicroPython only |
 | `romfs query` | ROMFS Query | ROMFS Query | |
-| `romfs build`, `romfs deploy` | — | — | Planned, on the [roadmap](https://github.com/PyDevices/mcuctl/blob/main/ROADMAP.md) |
+| `romfs build`, `romfs deploy PATH` | — | — | Planned, on the [roadmap](https://github.com/PyDevices/mcuctl/blob/main/ROADMAP.md) |
+| `romfs deploy --from-release [VERSION]` | — | — | Planned, on the [roadmap](https://github.com/PyDevices/mcuctl/blob/main/ROADMAP.md) |
 | `hash` | Hash Board File | Hash Board File | |
 | `clean` | Clean Up Board Debris | Clean Up Board Debris | |
 | `monitor`, `debug-tee` | — | — | Timed captures for scripts; the REPL pane is the live console |
