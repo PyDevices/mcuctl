@@ -16,6 +16,8 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -162,6 +164,35 @@ class CPythonReplTests(_HoldHome):
         i = hold.interrupt(self.key)
         self.assertTrue(i["ok"], i)
         self.assertIn("KeyboardInterrupt", i["output"])
+
+    def test_overlapping_asks_take_turns(self):
+        res = hold.start(
+            spawn=f"{sys.executable} -q -i", name="cpy3", env={"PYTHON_BASIC_REPL": "1"}
+        )
+        self.key = res["key"]
+        first = {}
+        slow = "import time; time.sleep(1.5); print('@@', 'first')"
+        t = threading.Thread(
+            target=lambda: first.update(hold.ask(self.key, slow, timeout=10, marker="@@"))
+        )
+        t.start()
+        time.sleep(0.3)  # the first ask is still running
+        second = hold.ask(self.key, "print('@@', 'second')", timeout=10, marker="@@")
+        t.join()
+        self.assertEqual(first.get("marked"), ["first"], first)
+        self.assertEqual(second["marked"], ["second"], second)
+
+    def test_a_second_ask_that_cannot_wait_is_busy(self):
+        res = hold.start(
+            spawn=f"{sys.executable} -q -i", name="cpy4", env={"PYTHON_BASIC_REPL": "1"}
+        )
+        self.key = res["key"]
+        t = threading.Thread(target=lambda: hold.ask(self.key, "import time; time.sleep(2)"))
+        t.start()
+        time.sleep(0.3)
+        with self.assertRaisesRegex(hold.HoldError, "busy"):
+            hold.ask(self.key, "1 + 1", timeout=0.5)
+        t.join()
 
 
 @unittest.skipUnless(shutil.which("micropython") and sys.platform != "win32", "Linux MicroPython")

@@ -76,6 +76,11 @@ line like `if x:` leaves the REPL waiting for the rest of the block; `ask` says
 that after half a second. One-line blocks (`for i in r: f(i)`) get the empty
 line that ends them.
 
+**Asks take turns.** Two `ask` or `exec` calls to one board, from two shells,
+never mix their typing. The second waits until the first has its prompt back,
+for up to its own `--timeout`, then fails with "busy: another ask is running".
+`interrupt` doesn't wait, so it can still stop an ask that hangs.
+
 **One holder per board.** While a holder has the board, other mcuctl commands on
 that device are refused with a pointer to `hold`, because the port is busy.
 Stop it with `mcuctl hold stop`, never `pkill -f`.

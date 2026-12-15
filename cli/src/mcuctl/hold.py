@@ -42,6 +42,7 @@ Nothing here soft-resets the board or enters the raw REPL, except
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import re
@@ -54,7 +55,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from . import config
 
@@ -641,6 +642,10 @@ def daemon_main(key: str) -> int:
     pump.stdin.write((json.dumps(pump_spec) + "\n").encode("utf-8"))
     pump.stdin.flush()
     wlock = threading.Lock()
+    # One ask at a time per board: a client leases this for the whole of an
+    # ask, from its first byte to the prompt, and it frees when that client's
+    # connection closes, even if the client dies.
+    ask_lock = threading.Lock()
     done = threading.Event()
     stream = open(d / STREAM, "ab")  # noqa: SIM115 (open for the holder's life)
     written = [0]  # bytes in the stream so far: the offsets clients see
@@ -693,6 +698,9 @@ def daemon_main(key: str) -> int:
                 conn.sendall(b'{"ok": false, "error": "bad token"}\n')
                 return
             op = req.get("op")
+            if op == "lease":
+                lease(conn, float(req.get("wait") or 0))
+                return
             reply: dict[str, Any] = {"ok": True}
             try:
                 if op == "write":
@@ -713,6 +721,25 @@ def daemon_main(key: str) -> int:
             except Exception as e:
                 reply = {"ok": False, "error": f"{type(e).__name__}: {e}"}
             conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+
+    def lease(conn: socket.socket, wait: float) -> None:
+        if not ask_lock.acquire(timeout=max(wait, 0)):
+            conn.sendall(
+                (
+                    json.dumps({"ok": False, "busy": True, "error": "busy: another ask is running"})
+                    + "\n"
+                ).encode("utf-8")
+            )
+            return
+        try:
+            conn.sendall(b'{"ok": true}\n')
+            conn.settimeout(None)
+            while conn.recv(1024):  # held until the client closes
+                pass
+        except OSError:
+            pass
+        finally:
+            ask_lock.release()
 
     def serve() -> None:
         while not done.is_set():
@@ -786,6 +813,40 @@ def _call(key: str, op: str, **params: Any) -> dict[str, Any]:
     return reply
 
 
+@contextlib.contextmanager
+def ask_lease(key: str, wait: float) -> Iterator[None]:
+    """Hold the board's ask lease for the ``with`` block.
+
+    Waits up to ``wait`` seconds while another ask runs, then raises a
+    "busy" HoldError. A holder that predates the lease has no lock to give,
+    so the block runs unleased there.
+    """
+    st = _read_json(hold_dir(key) / STATE)
+    if not holder_pid(key) or not st.get("port"):
+        raise HoldError(f"the holder for {key} is not running")
+    req = {"op": "lease", "wait": wait, "token": st["token"]}
+    s = socket.create_connection(("127.0.0.1", st["port"]), timeout=10)
+    try:
+        s.settimeout(wait + 10)
+        s.sendall((json.dumps(req) + "\n").encode("utf-8"))
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        reply = json.loads(buf.split(b"\n", 1)[0]) if buf.strip() else {}
+        if not reply.get("ok"):
+            err = reply.get("error") or "the holder gave no lease"
+            if not str(err).startswith("unknown op"):
+                if reply.get("busy"):
+                    err = f"{err} on {key} (waited {wait:g} s); try again when it has its prompt"
+                raise HoldError(err)
+        yield
+    finally:
+        s.close()
+
+
 def write(key: str, data: bytes) -> int:
     """Send bytes as typed; returns the stream offset at the moment they went."""
     return int(_call(key, "write", data_b64=base64.b64encode(data).decode("ascii"))["offset"])
@@ -857,7 +918,16 @@ _COMPOUND = re.compile(r"\s*(for|while|if|def|class|with|try|async|@)\b|.*:\s*$"
 
 
 def ask(key: str, line: str, timeout: float = 10.0, marker: Optional[str] = None) -> dict[str, Any]:
-    """Type ``line`` (paste mode if it has newlines) and wait for the prompt after it."""
+    """Type ``line`` (paste mode if it has newlines) and wait for the prompt after it.
+
+    Asks to one board run one at a time: a second waits up to ``timeout`` for
+    the first to finish, then fails "busy".
+    """
+    with ask_lease(key, timeout):
+        return _ask(key, line, timeout, marker)
+
+
+def _ask(key: str, line: str, timeout: float, marker: Optional[str]) -> dict[str, Any]:
     code = line.replace("\r\n", "\n")
     paste = "\n" in code.rstrip("\n")
     t0 = time.monotonic()
@@ -972,8 +1042,14 @@ def raw_exec(key: str, code: str, timeout: float = 30.0) -> dict[str, Any]:
 
     This is the one hold command that leaves the friendly REPL, and only
     because you asked. Good for a block too long to type, and for code whose
-    output must not be mixed with an echo.
+    output must not be mixed with an echo. It takes the board's ask lease, as
+    ``ask`` does.
     """
+    with ask_lease(key, timeout):
+        return _raw_exec(key, code, timeout)
+
+
+def _raw_exec(key: str, code: str, timeout: float) -> dict[str, Any]:
     endpoint = _read_json(hold_dir(key) / STATE).get("endpoint") or {}
     if endpoint.get("console") == "conpty":
         raise HoldError(
