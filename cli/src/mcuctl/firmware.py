@@ -52,6 +52,7 @@ from typing import Any, Optional
 
 from . import config, uf2
 from . import firmware_build as fb
+from .firmware_download import FLASH_PORT_ERROR, FLASH_PORT_HELP, infer_flash_port
 
 
 def _no_window_kwargs() -> dict:
@@ -1714,6 +1715,13 @@ def _uf2_no_volume(ns: argparse.Namespace, artifact: Path) -> None:
 
 
 def do_flash(ns: argparse.Namespace) -> None:
+    if not ns.port:
+        ns.port = infer_flash_port(ns.artifact)
+        if not ns.port:
+            emit_result(False, error=FLASH_PORT_ERROR)
+            return
+        if ns.artifact.lower().endswith(".uf2"):
+            ns.uf2 = True
     port = ns.port
     board = ns.board or ""
     variant = ns.variant or ""
@@ -2912,8 +2920,8 @@ def build_parser() -> argparse.ArgumentParser:
         add_mp(c)
         c.set_defaults(func=do_modules)
 
-    def add_target(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("--port", required=True)
+    def add_target(sp: argparse.ArgumentParser, *, port_required: bool = True) -> None:
+        sp.add_argument("--port", required=port_required)
         sp.add_argument("--board", default="")
         sp.add_argument("--variant", default="")
         sp.add_argument("--out-dir", dest="out_dir", default="",
@@ -2944,9 +2952,9 @@ def build_parser() -> argparse.ArgumentParser:
     add_target(cl)
     cl.set_defaults(func=do_clean)
 
-    f = sub.add_parser("flash")
+    f = sub.add_parser("flash", description=FLASH_PORT_HELP)
     add_mp(f, required=False)  # optional when --artifact is a downloaded file
-    add_target(f)
+    add_target(f, port_required=False)
     f.add_argument("--family", default="", help="MCU family for flash offset (download mode)")
     f.add_argument("--device", default="")
     f.add_argument("--artifact", default="")

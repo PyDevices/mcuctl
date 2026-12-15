@@ -85,6 +85,9 @@ PORT_ORDER = ("esp32", "rp2", "samd", "nrf", "mimxrt", "stm32")
 #: name each file's address (a board's ``.dfu`` from micropython.org isn't written).
 OMNIPYTHON_ONLY_PORTS = ("stm32",)
 
+FLASH_PORT_HELP = "Pass --port unless the port can be inferred from --artifact."
+FLASH_PORT_ERROR = "mcuctl firmware flash needs --port when the port cannot be inferred from --artifact."
+
 Fetcher = Callable[[str, float], str]
 
 
@@ -331,6 +334,10 @@ class MicroPythonOrg(FirmwareSource):
         return files
 
 
+def _omnipython_port(chip: str) -> str:
+    return next((p for p in ("esp32", "rp2", "stm32") if chip.startswith(p)), chip)
+
+
 class OmnipythonBuilds(FirmwareSource):
     """OmniPython's own firmware: the releases of ``PyDevices/omnipython-builds``.
 
@@ -405,7 +412,7 @@ class OmnipythonBuilds(FirmwareSource):
         if not ident:
             return None
         chip = str(build.get("chip") or "")
-        port = next((p for p in ("esp32", "rp2", "stm32") if chip.startswith(p)), chip)
+        port = _omnipython_port(chip)
         label = str(build.get("label") or ident)
         interpreter = str(build.get("interpreter") or ("circuitpython" if ident.startswith("cp-") else "micropython"))
         return {
@@ -981,6 +988,67 @@ def resolve_remote_flash_offset(
 # --------------------------------------------------------------------------- #
 # Download
 # --------------------------------------------------------------------------- #
+
+def _read_catalog_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _cached_artifact_ports(name: str) -> set[str]:
+    # Catalog entries are useful for older downloads even after their refresh TTL.
+    pages = CACHE_ROOT / "pages"
+    ports: set[str] = set()
+    for path in pages.glob("omnipython-*.json"):
+        manifest = _read_catalog_json(path)
+        builds = manifest.get("builds") if isinstance(manifest, dict) else None
+        for build in builds if isinstance(builds, list) else []:
+            files = build.get("files") if isinstance(build, dict) else None
+            if isinstance(files, list) and any(isinstance(f, dict) and f.get("name") == name for f in files):
+                port = _omnipython_port(str(build.get("chip") or ""))
+                if port in FLASHERS:
+                    ports.add(port)
+
+    boards = _read_catalog_json(CACHE_ROOT / "index" / "micropython-boards.json")
+    for raw in boards if isinstance(boards, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        board = str(raw.get("id") or raw.get("build") or "")
+        port = str(raw.get("port") or "")
+        if not board or port not in FLASHERS or not name.lower().startswith(board.lower() + "-"):
+            continue
+        try:
+            html = (pages / f"{_safe(board)}.html").read_text("utf-8")
+        except (OSError, UnicodeError):
+            continue
+        if any(f["name"] == name for f in parse_board_page(board, html)):
+            ports.add(port)
+    return ports
+
+
+def infer_flash_port(artifact: str) -> Optional[str]:
+    """Find a flash port from the cached catalog or a recognizable release name."""
+    if not artifact:
+        return None
+    try:
+        path = Path(artifact).expanduser().resolve()
+        if not path.is_file():
+            return None
+        in_cache = path.parent == (CACHE_ROOT / "files").resolve()
+    except (OSError, RuntimeError):
+        return None
+    if in_cache:
+        ports = _cached_artifact_ports(path.name)
+        if ports:
+            return next(iter(ports)) if len(ports) == 1 else None
+    # ESP32_GENERIC names the port even if the catalog was cleared or refreshed.
+    if re.fullmatch(
+        r"(?:omnipython-(?:mp|cp)-)?esp32_generic(?:_\w+)?-.+\.(?:bin|uf2)", path.name, re.I
+    ):
+        return "esp32"
+    return None
+
 
 def cached_file(url: str, dest_dir: Optional[Path] = None, name: str = "") -> Path:
     """Where ``download_file`` keeps ``url`` in the firmware cache.
