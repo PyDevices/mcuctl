@@ -63,7 +63,7 @@ class FirmwareProbe(unittest.TestCase):
         for python in self.pythons():
             with self.subTest(python=python):
                 answer = self.check(python, ["worker", "plain", "absent"])
-                self.assertEqual(answer.replace('"', "'"), "(['frozen', 'frozen', None], ())")
+                self.assertEqual(answer.replace('"', "'"), "(['frozen', 'frozen', None], (), {})")
                 self.assertFalse((self.root / "ran").exists(), "the check ran the module's body")
 
 

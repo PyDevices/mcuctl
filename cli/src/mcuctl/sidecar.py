@@ -4340,6 +4340,7 @@ print(repr(_out))
         " fz = sys.path.index('.frozen')\n"
         " if any(a in sys.path and sys.path.index(a) < fz for a in ahead):\n"
         "  return None\n"
+        " versions = {}\n"
         " def one(name):\n"
         "  before = dict(sys.modules)\n"
         "  real = builtins.__import__\n"
@@ -4360,7 +4361,11 @@ print(repr(_out))
         "   m = real(name)\n"
         "   for part in name.split('.')[1:]:\n"
         "    m = getattr(m, part)\n"
-        "   return 'frozen' if hasattr(m, '__file__') else 'built-in'\n"
+        "   if hasattr(m, '__file__'):\n"
+        "    return 'frozen'\n"
+        "   version = getattr(m, '__version__', '')\n"
+        "   versions[name] = version if isinstance(version, str) else ''\n"
+        "   return 'built-in'\n"
         "  except _McuctlFound:\n"
         "   return 'frozen'\n"
         "  except ImportError as exc:\n"
@@ -4395,7 +4400,7 @@ print(repr(_out))
         " finally:\n"
         "  sys.path[:] = path\n"
         "  sys.modules.pop('_omip_left_out', None)\n"
-        " return (found, left)\n"
+        " return (found, left, versions)\n"
         "def _mcuctl_packages(libs):\n"
         " import sys\n"
         " if _mcuctl_firmware([], libs) is None:\n"
@@ -4492,8 +4497,8 @@ print(repr(_out))
                 answer = t.eval("_mcuctl_found")
                 if answer is None:
                     return None
-                found, left = answer
-                return list(found), tuple(left)
+                found, left, versions = answer
+                return list(found), tuple(left), versions
 
             def firmware_packages(libs):
                 # What the firmware froze in, with versions, from its firmware_info.
@@ -4553,6 +4558,10 @@ print(repr(_out))
             planned_files: list[tuple[str, omip.PlannedFile]] = []
             records: list[tuple[str, str, list[str]]] = []
             seen: set[str] = set()
+            # Later apps can require a version of something an earlier walk already saw.
+            versions: dict[str, tuple[str, str]] = {}
+            builtins: dict[str, str] = {}
+            frozen: list[str] = []
             requires: dict[str, set[str]] = {}
             names: dict[str, str] = {}
             logs = _OmipLog()
@@ -4563,7 +4572,7 @@ print(repr(_out))
                     str(channel), resolved_target, seen=seen, firmware=firmware,
                     interpreter=interpreter, cp_major=major, read_record=read_record,
                     mpy=board_mpy, firmware_packages=firmware_packages,
-                    requires=requires, names=names,
+                    requires=requires, names=names, versions=versions, builtins=builtins, frozen=frozen,
                 )
                 omip.walk(plan, name, version or None, indexes)
                 omip.check_needs(plan)

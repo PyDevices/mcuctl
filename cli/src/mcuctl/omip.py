@@ -127,10 +127,10 @@ class Plan:
     libs: str = ""
     roots: list[Root] = field(default_factory=list)
     #: Asks the board about module names: ``firmware(names, libs)`` gives each
-    #: one's state ("frozen", "built-in" or None) and the modules the firmware
-    #: left out on purpose, or None when a copy in ``libs`` would run ahead of
-    #: a frozen one. Without it, nothing counts as frozen.
-    firmware: Optional[Callable[[list[str], str], Optional[tuple[list[Optional[str]], tuple[str, ...]]]]] = None
+    #: one's state ("frozen", "built-in" or None), the modules the firmware
+    #: left out on purpose and built-in versions. It gives None when a copy
+    #: in ``libs`` would run ahead of a frozen one.
+    firmware: Optional[Callable[[list[str], str], Optional[tuple[list[Optional[str]], tuple[str, ...], dict[str, str]]]]] = None
     logs: list[str] = field(default_factory=list)
     #: "micropython" or "circuitpython": which of the board's rules apply.
     interpreter: str = "micropython"
@@ -150,6 +150,8 @@ class Plan:
     needs: list[tuple[str, str, str, str]] = field(default_factory=list)
     #: {package: (version, index)} for each package the walk read from an index.
     versions: dict[str, tuple[str, str]] = field(default_factory=dict)
+    #: Versions of built-in modules whose Python stand-ins were skipped, by package.
+    builtins: dict[str, str] = field(default_factory=dict)
     #: The packages the firmware has frozen in, whole or in part, where that copy runs.
     frozen: list[str] = field(default_factory=list)
     #: {package: the packages it needs}, by the names their records go by,
@@ -297,7 +299,7 @@ def frozen_part(plan: Plan, spec: str, paths: list[str]) -> tuple[list[str], boo
     answer = plan.firmware(names, plan.libs)
     if answer is None:
         return [], False
-    found, left_out = answer
+    found, left_out, _ = answer
     if "frozen" not in found:
         return [], False
     missing = [n for n, f in zip(names, found) if f is None and n.split(".")[0] not in left_out]
@@ -321,6 +323,10 @@ def skip_stand_in(plan: Plan, spec: str, module: Optional[str]) -> bool:
     answer = plan.firmware([module], plan.libs)
     if answer is None or not answer[0] or answer[0][0] is None:
         return False
+    if answer[0][0] == "built-in":
+        plan.builtins[spec] = answer[2].get(module, "")
+    else:
+        plan.frozen.append(spec)
     plan.logs.append(f"Skipping {spec}: it stands in for {module}, which this firmware has {answer[0][0]}.")
     return True
 
@@ -524,6 +530,11 @@ def check_needs(plan: Plan) -> None:
         flash = f"Flash a firmware with {spec} {need} or newer"
         stock = STOCK.get(spec)
         record = plan.read_record(record_path(plan.libs, stock)) if stock and plan.read_record else None
+        if spec in plan.builtins:
+            have = plan.builtins[spec] or firmware.get(spec, "")
+            if _newer_than(have, need):
+                continue
+            raise OmipError(wanted + f"This firmware has built-in {spec} {have or 'of no known version'}. {flash}")
         if spec in firmware:
             if _newer_than(firmware[spec], need):
                 continue
@@ -542,6 +553,8 @@ def check_needs(plan: Plan) -> None:
         have, where = plan.versions.get(spec, ("", ""))
         if _newer_than(have, need):
             continue
+        if not where:
+            raise OmipError(wanted + f"Cannot determine which version of {spec} would run")
         raise OmipError(wanted + f"The newest {spec} on {where} is {have or 'of no known version'}")
 
 
