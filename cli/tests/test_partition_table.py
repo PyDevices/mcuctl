@@ -17,12 +17,14 @@ that a good table looks good -- a comparison that cannot fail is not evidence.
 
 from __future__ import annotations
 
+import argparse
 import struct
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from mcuctl import firmware
 from mcuctl.firmware import (
     _PARTITION_TABLE_OFFSET,
     _filesystem_in_place,
@@ -154,6 +156,68 @@ class FilesystemInPlaceTests(unittest.TestCase):
     def test_tables_with_no_filesystem_partition_say_nothing(self):
         rows = parse_partition_table(GOOD[: 4 * 32])
         self.assertFalse(_filesystem_in_place(rows, rows))
+
+
+class FlashLayoutTests(unittest.TestCase):
+    # The LCD-7 uses the space after coredump for its filesystem.
+    dump = entry("coredump", 1, 3, 0x5D0000, 0x10000)
+    lcd7 = (
+        entry("factory", 0, 0, 0x10000, 0x3B8000)
+        + entry("romfs", 1, 0x8F, 0x3C8000, 0x208000)
+        + dump
+    )
+
+    def flash(self, image: bytes, device: bytes, end: int, offset: int = 0) -> dict:
+        ns = argparse.Namespace(
+            board="", device="mock", port="esp32", baud=460800, offset=hex(offset), erase=False,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "firmware.bin"
+            with path.open("wb") as out:
+                out.seek(_PARTITION_TABLE_OFFSET - offset)
+                out.write(image.ljust(0xC00, b"\xff"))
+                out.truncate(end - offset)
+            with mock.patch.object(firmware, "_read_device_partition_table", return_value=device.ljust(0xC00, b"\xff")), \
+                    mock.patch.object(firmware, "_esptool_cmd", return_value=["esptool"]), \
+                    mock.patch.object(firmware, "_is_s2_rom_usb", return_value=False), \
+                    mock.patch.object(firmware, "stream_process", return_value=0) as write, \
+                    mock.patch.object(firmware, "emit_log"), mock.patch.object(firmware, "log_activity"), \
+                    mock.patch.object(firmware, "emit_result") as result:
+                firmware.flash_esp32(ns, None, path)
+            result.assert_called_once()
+            if result.call_args.args[0]:
+                write.assert_called_once()
+                self.assertNotIn("--erase-all", write.call_args.args[0])
+                return {}
+            write.assert_not_called()
+            return result.call_args.kwargs["needEraseConfirm"]
+
+    def test_earlier_partitions_can_change_before_an_implicit_filesystem(self):
+        previous = entry("factory", 0, 0, 0x10000, 0x5C0000) + self.dump
+        shifted = (
+            entry("factory", 0, 0, 0x10000, 0x3B7000)
+            + entry("romfs", 1, 0x8F, 0x3C7000, 0x209000)
+            + self.dump
+        )
+        self.assertFalse(self.flash(self.lcd7, previous, 5954892))
+        self.assertFalse(self.flash(self.lcd7, shifted, 0x5E0000))
+
+    def test_a_moved_filesystem_still_requires_erase_even_if_the_write_stops_short(self):
+        moved = self.lcd7[:-32] + entry("coredump", 1, 3, 0x5D0000, 0x11000)
+        for image, device in ((self.lcd7, moved), (GOOD, MOVED_VFS), (GOOD, GOOD[:-32]), (GOOD, b"")):
+            self.assertEqual(self.flash(image, device, 0x10000)["reason"], "partition_layout_changed")
+
+    def test_a_single_byte_of_overlap_requires_erase_even_with_identical_tables(self):
+        for table, start in ((self.lcd7, 0x5E0000), (GOOD, 0x3A0000)):
+            self.assertFalse(self.flash(table, table, start, offset=0x1000))
+            error = self.flash(table, table, start + 1, offset=0x1000)
+            self.assertEqual(error["reason"], "filesystem_overlap")
+            self.assertIn(hex(start), error["message"])
+
+    def test_overlap_with_the_live_filesystem_takes_priority_over_a_layout_change(self):
+        error = self.flash(GOOD, MOVED_VFS, 0x390001)
+        self.assertEqual(error["reason"], "filesystem_overlap")
+        self.assertIn("0x390000", error["message"])
 
 
 class FromImageTests(unittest.TestCase):

@@ -52,7 +52,14 @@ from typing import Any, Optional
 
 from . import config, uf2
 from . import firmware_build as fb
-from .firmware_download import FLASH_PORT_ERROR, FLASH_PORT_HELP, infer_flash_port
+from .firmware_download import (
+    DOWNLOAD_BOARD_HELP,
+    DOWNLOAD_VERSION_HELP,
+    FLASH_ERASE_HELP,
+    FLASH_PORT_ERROR,
+    FLASH_PORT_HELP,
+    infer_flash_port,
+)
 
 
 def _no_window_kwargs() -> dict:
@@ -1291,12 +1298,9 @@ def _esp32_layout_check(
 ) -> dict[str, Any]:
     """Compare the device's partition table with the one about to be flashed.
 
-    Returns ``determined``, and when determined, ``changed`` plus a list of
-    ``differences`` naming partition, field and both values. A moved
-    vfs/storage offset leaves a stale filesystem that boots corrupt, and the
-    board then sits in ``inisetup.fs_corrupted()`` before USB starts -- no
-    panic, no console, nothing on the bus. Saying which partition moved is the
-    difference between a minute and a night.
+    A moved filesystem can leave the board in ``inisetup.fs_corrupted()``
+    before USB starts. Check the write against the live filesystem even if
+    the tables match, since the merged image may extend into user data.
     """
     want_blob, source = _expected_partition_table(artifact, offset)
     if want_blob is None:
@@ -1310,22 +1314,43 @@ def _esp32_layout_check(
     want = parse_partition_table(want_blob)
     got = parse_partition_table(got_blob[: len(want_blob)])
     differences = diff_partition_tables(want, got)
+    start = int(str(offset), 0)
+    end = start + artifact.stat().st_size
+    overlap = None
+    implicit = _implicit_filesystem_start(got)
+    if implicit is not None:
+        in_place = implicit == _implicit_filesystem_start(want)
+        if end > implicit:
+            overlap = implicit
+    else:
+        in_place = _filesystem_in_place(want, got)
+        for row in got:
+            if _is_storage_row(row) and start < row["offset"] + row["size"] and end > row["offset"]:
+                overlap = row["offset"]
+                break
     return {
         "determined": True,
         "changed": bool(differences) or got_blob[: len(want_blob)] != want_blob,
         "differences": differences,
-        "filesystem_in_place": _filesystem_in_place(want, got),
+        "filesystem_in_place": in_place,
+        "overlap": (
+            f"The image write [{start:#x}, {end:#x}) overlaps the device's filesystem at {overlap:#x}."
+            if overlap is not None else ""
+        ),
         "source": source,
     }
 
 
-def _filesystem_in_place(want: list[dict[str, Any]], got: list[dict[str, Any]]) -> bool:
-    """Whether the filesystem partitions of two tables are the same, offset and size.
+def _implicit_filesystem_start(rows: list[dict[str, Any]]) -> Optional[int]:
+    """MicroPython uses the flash after the last partition when there is no vfs row."""
+    if any(_is_storage_row(r) for r in rows) or not any(r["type"] == "app" for r in rows):
+        return None
+    end = max(r["offset"] + r["size"] for r in rows)
+    return (end + 0xFFF) & ~0xFFF
 
-    MicroPython finds its filesystem where the table puts it, so a table that
-    leaves it alone keeps the user's files. A table with no filesystem
-    partition on either side says nothing about them, so that is False.
-    """
+
+def _filesystem_in_place(want: list[dict[str, Any]], got: list[dict[str, Any]]) -> bool:
+    """Whether the explicit filesystem partitions of two tables match."""
 
     def keyed(rows: list[dict[str, Any]]) -> set[tuple[Any, ...]]:
         return {
@@ -1483,13 +1508,28 @@ def flash_esp32(ns: argparse.Namespace, mp: Optional[Path], artifact: Path) -> N
         # A moved vfs/storage offset leaves a stale filesystem that boots corrupt.
         # Never auto-erase: warn and require an explicit erase + second Flash.
         check = _esp32_layout_check(base, artifact, offset, s2_rom_usb)
+        if check.get("overlap"):
+            message = (
+                f"{check['overlap']} Copy your files off the board first. "
+                "Flashing with erase wipes all files on the board."
+            )
+            emit_result(
+                False,
+                error=message,
+                needEraseConfirm={
+                    "reason": "filesystem_overlap",
+                    "message": message,
+                    "differences": check["differences"],
+                },
+            )
+            return
         if (
             check.get("determined")
             and check.get("changed")
             and check.get("filesystem_in_place")
         ):
             emit_log(
-                "[mcuctl] partition layout changed, and the filesystem partition "
+                "[mcuctl] partition layout changed, and the filesystem "
                 "is where it was, so its files stay: "
                 + "; ".join(check.get("differences") or ["the tables differ byte for byte"])
             )
@@ -1525,7 +1565,7 @@ def flash_esp32(ns: argparse.Namespace, mp: Optional[Path], artifact: Path) -> N
                 },
             )
             return
-        if check.get("determined"):
+        elif check.get("determined"):
             emit_log(
                 "[mcuctl] partition layout matches (compared against "
                 f"{check.get('source')})"
@@ -2961,7 +3001,7 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--baud", type=int, default=460800)
     f.add_argument("--offset", default="",
                    help="esp32 flash offset override (default: board.json / chip family)")
-    f.add_argument("--erase", action="store_true")
+    f.add_argument("--erase", action="store_true", help=FLASH_ERASE_HELP)
     f.add_argument("--uf2", action="store_true",
                    help="force the UF2 copy path (any port with a bootloader volume)")
     f.add_argument("--uf2-timeout", dest="uf2_timeout", type=float, default=0.0,
@@ -3006,7 +3046,7 @@ def build_parser() -> argparse.ArgumentParser:
     dlt.set_defaults(func=do_download_tree)
 
     dll = sub.add_parser("download-list", help="List downloadable versions for a board")
-    dll.add_argument("--board", required=True)
+    dll.add_argument("--board", required=True, help=DOWNLOAD_BOARD_HELP)
     dll.add_argument(
         "--variant",
         default="",
@@ -3031,7 +3071,7 @@ def build_parser() -> argparse.ArgumentParser:
     dll.set_defaults(func=do_download_list)
 
     dld = sub.add_parser("download", help="Download official firmware for a board")
-    dld.add_argument("--board", required=True)
+    dld.add_argument("--board", required=True, help=DOWNLOAD_BOARD_HELP)
     dld.add_argument(
         "--variant",
         default="",
@@ -3039,7 +3079,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dld.add_argument(
         "--version", default="",
-        help="MicroPython version (e.g. 1.28.0), or OmniPython firmware set version or tag",
+        help=DOWNLOAD_VERSION_HELP,
     )
     dld.add_argument("--preview", action="store_true", help="latest preview build")
     dld.add_argument(

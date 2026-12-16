@@ -46,7 +46,14 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import __version__, ble, boards, config, hold, package_search, webrepl, wifiboard
-from .firmware_download import FLASH_PORT_ERROR, FLASH_PORT_HELP, infer_flash_port
+from .firmware_download import (
+    DOWNLOAD_BOARD_HELP,
+    DOWNLOAD_VERSION_HELP,
+    FLASH_ERASE_HELP,
+    FLASH_PORT_ERROR,
+    FLASH_PORT_HELP,
+    infer_flash_port,
+)
 
 
 def _linux_home() -> Path:
@@ -3502,7 +3509,7 @@ def build_parser() -> argparse.ArgumentParser:
     fwf.add_argument("--family", default="", help="MCU family for flash offset (download mode)")
     fwf.add_argument("--offset", default="",
                      help="esp32 flash offset (default: the bootloader offset for the chip)")
-    fwf.add_argument("--erase", action="store_true", help="esp32: erase flash first")
+    fwf.add_argument("--erase", action="store_true", help=FLASH_ERASE_HELP)
     fwf.add_argument("--uf2", action="store_true",
                      help="Copy a .uf2 to a bootloader volume instead of flashing over serial")
     fwf.add_argument("--uf2-timeout", dest="uf2_timeout", type=float, default=0.0,
@@ -3533,9 +3540,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("micropython", "omnipython"),
         default="micropython",
         help="micropython: micropython.org's catalog. omnipython: OmniPython's own releases on "
-             "GitHub (omnipython-builds). --board takes a build id (mp-s3-octal) or a board's "
-             "name (\"T-HMI\", \"ESP32-S3-Touch-LCD-7\"); a name that fits several builds is an "
-             "error that lists them",
+             "GitHub (omnipython-builds).",
     )
     fwdt.add_argument(
         "--interpreter",
@@ -3547,7 +3552,7 @@ def build_parser() -> argparse.ArgumentParser:
     fwdt.set_defaults(func=cmd_firmware)
 
     fwdlist = fwsub.add_parser("download-list", help="List downloadable versions for a board")
-    fwdlist.add_argument("--board", required=True)
+    fwdlist.add_argument("--board", required=True, help=DOWNLOAD_BOARD_HELP)
     fwdlist.add_argument(
         "--variant",
         default="",
@@ -3560,9 +3565,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("micropython", "omnipython"),
         default="micropython",
         help="micropython: micropython.org's catalog. omnipython: OmniPython's own releases on "
-             "GitHub (omnipython-builds). --board takes a build id (mp-s3-octal) or a board's "
-             "name (\"T-HMI\", \"ESP32-S3-Touch-LCD-7\"); a name that fits several builds is an "
-             "error that lists them",
+             "GitHub (omnipython-builds).",
     )
     fwdlist.add_argument(
         "--interpreter",
@@ -3574,7 +3577,7 @@ def build_parser() -> argparse.ArgumentParser:
     fwdlist.set_defaults(func=cmd_firmware)
 
     fwdd = fwsub.add_parser("download", help="Download official firmware for a board")
-    fwdd.add_argument("--board", required=True)
+    fwdd.add_argument("--board", required=True, help=DOWNLOAD_BOARD_HELP)
     fwdd.add_argument(
         "--variant",
         default="",
@@ -3582,7 +3585,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fwdd.add_argument(
         "--version", default="",
-        help="MicroPython version (e.g. 1.28.0), or OmniPython firmware set version or tag",
+        help=DOWNLOAD_VERSION_HELP,
     )
     fwdd.add_argument("--preview", action="store_true", help="Latest preview build")
     fwdd.add_argument(
@@ -3597,9 +3600,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("micropython", "omnipython"),
         default="micropython",
         help="micropython: micropython.org's catalog. omnipython: OmniPython's own releases on "
-             "GitHub (omnipython-builds). --board takes a build id (mp-s3-octal) or a board's "
-             "name (\"T-HMI\", \"ESP32-S3-Touch-LCD-7\"); a name that fits several builds is an "
-             "error that lists them",
+             "GitHub (omnipython-builds).",
     )
     fwdd.add_argument(
         "--interpreter",
