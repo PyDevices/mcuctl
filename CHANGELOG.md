@@ -1,3 +1,12 @@
+## v0.3.1rc7 (2026-12-16)
+
+- firmware download: accept OmniPython firmware set versions (#357)
+- hold exec: busy boards get every byte of the code (#353, #354) (#355)
+- omip: check built-in versions across apps installed together (#352)
+- hold: asks to one board take turns instead of splicing (#351)
+- firmware flash: infer the port from a downloaded image (#350)
+- soft-reboot: show console output when the REPL does not answer (#346)
+
 ## v0.3.1rc6 (2026-12-15)
 
 - romfs deploy: --from-release puts the OmniPython library on a stock board (#343)
