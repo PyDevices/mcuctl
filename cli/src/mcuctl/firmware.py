@@ -3037,7 +3037,10 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="MP board variant (e.g. C6_WIFI for ESP32_GENERIC_P4)",
     )
-    dld.add_argument("--version", default="", help="release version (e.g. 1.28.0)")
+    dld.add_argument(
+        "--version", default="",
+        help="MicroPython version (e.g. 1.28.0), or OmniPython firmware set version or tag",
+    )
     dld.add_argument("--preview", action="store_true", help="latest preview build")
     dld.add_argument(
         "--uf2",

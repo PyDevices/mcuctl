@@ -46,8 +46,10 @@ lists them; each firmware release has a `firmware.json` asset with a `builds`
 list. A build has an `id` (`mp-s3-octal`, which is the board name here), a
 `chip`, a `flash_offset` and `app_offset`, and `files`: a `role` (`flash` is the
 whole-flash image, `app` the app-only image, `uf2` for RP2), a name, a size and
-a sha256. The manifest's `preview` flag decides whether a build is a release or
-a preview, and the release's tag is its version.
+a sha256. The manifest's `preview` flag or GitHub's pre-release flag marks a
+preview. The catalog identifies each set by its release tag. For a
+`firmware-<version>` tag, `--version` also accepts the version without
+the prefix.
 
 A draft release's public URL answers 404, so its files are fetched through the
 API's asset URL with a token from `GH_TOKEN` or `GITHUB_TOKEN`. The token goes to

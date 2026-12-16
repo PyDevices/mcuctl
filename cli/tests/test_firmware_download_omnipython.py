@@ -149,6 +149,20 @@ class PickTests(Isolated):
         with self.assertRaisesRegex(RuntimeError, "version v0.7.0 not found"):
             self.pick("mp-s3-octal", net, preview=True, version="v0.7.0")
 
+    def test_a_set_version_selects_its_prerelease_without_preview(self):
+        net = Network([release("firmware-0.10.0rc2"), release("firmware-0.10.0rc1")])
+        board = "mp-s3-octal"
+        self.assertEqual(self.pick(board, net, preview=True)["version"], "firmware-0.10.0rc2")
+        chosen = self.pick(board, net, version="0.10.0rc1")
+        self.assertEqual(chosen["version"], "firmware-0.10.0rc1")
+        self.assertEqual(chosen["channel"], "preview")
+        self.assertEqual(chosen, self.pick(board, net, version="firmware-0.10.0rc1"))
+
+    def test_an_older_staged_set_can_still_be_selected_by_tag(self):
+        tag = MANIFEST["tag"]
+        net = Network([release("firmware-0.10.0rc1"), release(tag)])
+        self.assertEqual(self.pick("mp-s3-octal", net, version=tag)["version"], tag)
+
     def test_the_manifest_marks_previews_so_a_plain_ask_for_a_release_fails(self):
         net = Network([release("v0.8.0")])
         with self.assertRaisesRegex(RuntimeError, "no release build"):
