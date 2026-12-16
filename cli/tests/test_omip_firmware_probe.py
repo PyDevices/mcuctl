@@ -12,6 +12,7 @@ folder, so the folder goes by another name.
 
 from __future__ import annotations
 
+import ast
 import os
 import shutil
 import subprocess
@@ -19,7 +20,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from mcuctl import omip
 from test_helpers import _load_sidecar
 
 PROBE = _load_sidecar().Session._OMIP_FIRMWARE_PROBE.replace("'.frozen'", "'firmware'")
@@ -65,6 +68,44 @@ class FirmwareProbe(unittest.TestCase):
                 answer = self.check(python, ["worker", "plain", "absent"])
                 self.assertEqual(answer.replace('"', "'"), "(['frozen', 'frozen', None], (), {})")
                 self.assertFalse((self.root / "ran").exists(), "the check ran the module's body")
+
+    def test_rom_package_is_not_installed(self):
+        rom = self.root / "rom" / "lib"
+        (rom / "romworker").mkdir(parents=True)
+        (rom / "romworker" / "__init__.py").write_text(WORKER)
+        probe = PROBE.replace("'/rom/lib'", repr(str(rom)))
+        script = "import sys\nsys.path[:] = ['firmware', %r, '/lib']\n" % str(rom)
+        script += probe + "print(repr(_mcuctl_firmware(['romworker'], '/lib')))\n"
+        out = subprocess.run([sys.executable, "-c", script], cwd=self.root, capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        answer = ast.literal_eval(out.stdout.strip().splitlines()[-1])
+        plan = omip.Plan(channel="py", libs="/lib", firmware=lambda names, libs: answer)
+        body = {"hashes": [["romworker/__init__.py", "12345678"]]}
+        with mock.patch.object(omip, "look_up", return_value=(body, "https://example.test")):
+            omip.walk(plan, "romworker", None, ["https://example.test"])
+        self.assertEqual(plan.files, [])
+        self.assertFalse((self.root / "ran").exists())
+
+    def test_target_ahead_of_rom_can_override_it(self):
+        rom = self.root / "rom" / "lib"
+        rom.mkdir(parents=True)
+        probe = PROBE.replace("'/rom/lib'", repr(str(rom)))
+        script = "import sys\nsys.path[:] = ['/lib', %r, 'firmware']\n" % str(rom)
+        script += probe + "print(repr(_mcuctl_firmware(['worker'], '/lib')))\n"
+        out = subprocess.run([sys.executable, "-c", script], cwd=self.root, capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), "None")
+
+    def test_rom_before_target_without_frozen_supplies_firmware_info(self):
+        rom = self.root / "rom" / "lib"
+        rom.mkdir(parents=True)
+        (rom / "firmware_info.py").write_text("PACKAGES = {'romworker': '1.0'}\n")
+        probe = PROBE.replace("'/rom/lib'", repr(str(rom)))
+        script = "import sys\nsys.path[:] = [%r, '/lib']\n" % str(rom)
+        script += probe + "print(repr(_mcuctl_packages('/lib')))\n"
+        out = subprocess.run([sys.executable, "-c", script], cwd=self.root, capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(ast.literal_eval(out.stdout.strip()), {"romworker": "1.0"})
 
 
 if __name__ == "__main__":
