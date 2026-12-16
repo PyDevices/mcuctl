@@ -61,6 +61,16 @@ GITHUB_API = "https://api.github.com"
 #: How many of a repo's newest releases a board's file list looks through.
 RELEASES_SCANNED = 10
 
+DOWNLOAD_BOARD_HELP = (
+    "Board name or build id. For OmniPython you can also use the release image's "
+    "filename with or without the extension, or the board name in it. "
+    "If several builds match, mcuctl lists them."
+)
+DOWNLOAD_VERSION_HELP = (
+    "MicroPython version (e.g. 1.28.0), or OmniPython firmware set version or tag. "
+    "If it isn't found, mcuctl lists available versions, newest first."
+)
+
 CACHE_ROOT = Path.home() / ".mcuctl" / "firmware-cache"
 INDEX_TTL_SEC = 24 * 3600
 #: A board's page changes with every nightly; an hour keeps a session snappy.
@@ -86,6 +96,10 @@ PORT_ORDER = ("esp32", "rp2", "samd", "nrf", "mimxrt", "stm32")
 OMNIPYTHON_ONLY_PORTS = ("stm32",)
 
 FLASH_PORT_HELP = "Pass --port unless the port can be inferred from --artifact."
+FLASH_ERASE_HELP = (
+    "Erase all ESP32 flash first. This deletes your files. Without --erase, mcuctl "
+    "stops if it detects that the image would move or overwrite the filesystem."
+)
 FLASH_PORT_ERROR = "mcuctl firmware flash needs --port when the port cannot be inferred from --artifact."
 
 Fetcher = Callable[[str, float], str]
@@ -401,11 +415,39 @@ class OmnipythonBuilds(FirmwareSource):
     def boards(self, *, fetch: Optional[Fetcher] = None, force: bool = False) -> list[dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
         for rel in self._releases(fetch, force)[:RELEASES_SCANNED]:
-            for b in self._manifest(rel, fetch, force)["builds"]:
+            manifest = self._manifest(rel, fetch, force)
+            for b in manifest["builds"]:
                 entry = self._board(b)
-                if entry and entry["board"] not in out:
-                    out[entry["board"]] = entry
+                if entry:
+                    # Keep the newest board details, but accept older filenames too.
+                    board = out.setdefault(entry["board"], entry)
+                    board.setdefault("asset_names", []).extend(self._asset_names(b, manifest))
         return list(out.values())
+
+    @staticmethod
+    def _asset_names(build: dict[str, Any], manifest: dict[str, Any]) -> list[str]:
+        """Names from the release image, with and without its set version."""
+        tag = str(manifest.get("tag") or "")
+        version = manifest.get("version") or tag.removeprefix("firmware-")
+        prefix = f"omnipython-{version}-"
+        names = []
+        for file in build.get("files") or []:
+            if file.get("role") not in ("flash", "uf2") or not file.get("name"):
+                continue
+            path = Path(file["name"])
+            stem = path.stem
+            aliases = [stem]
+            if stem.startswith(prefix):
+                short = stem[len(prefix):]
+                aliases.append(short)
+                # MicroPython images can omit the interpreter prefix.
+                if build["id"].startswith("mp-") and not short.startswith("mp-"):
+                    aliases.extend((f"mp-{short}", f"{prefix}mp-{short}"))
+            elif tag and stem.endswith(f"-{tag}"):
+                aliases.append(stem.removeprefix("omnipython-").removesuffix(f"-{tag}"))
+            for alias in aliases:
+                names.extend((alias, alias + path.suffix))
+        return names
 
     def _board(self, build: dict[str, Any]) -> Optional[dict[str, Any]]:
         ident = str(build.get("id") or "")
@@ -701,7 +743,7 @@ def resolve_board(
     *,
     interpreter: str = "",
 ) -> Optional[dict[str, Any]]:
-    """The catalog entry ``board`` names: a build id first, then a board's name.
+    """Resolve a build id, a release image name or a board's name.
 
     A name matches a board whose title, or one of the boards its title lists,
     is that name (``T-HMI``, ``ESP32-S3-Touch-LCD-7``), or failing that, a
@@ -716,7 +758,9 @@ def resolve_board(
     want = _norm(board)
     if not want:
         return None
-    named = [b for b in pool if any(_norm(n) == want for n in board_names(b))]
+    named = [b for b in pool if any(_norm(n) == want for n in b.get("asset_names", []))]
+    if not named:
+        named = [b for b in pool if any(_norm(n) == want for n in board_names(b))]
     if not named:
         named = [b for b in pool if want in _norm(str(b.get("title") or ""))]
     if len(named) == 1:
@@ -767,6 +811,8 @@ def _not_in_catalog(board: str, source: str, catalog: Optional[list[dict[str, An
     if source:
         names = sorted(b["board"] for b in (catalog or []))
         msg += f" (source {source}; it has: {', '.join(names) or 'no flashable boards'})"
+    if source == OmnipythonBuilds.key:
+        msg += ". You can also give --board a release asset name"
     return RuntimeError(msg)
 
 
@@ -867,7 +913,10 @@ def pick_download(
             chosen = _select([d for d in items if d["version"] == f"firmware-{want}"], kind)
         if chosen:
             return chosen
-        raise RuntimeError(f"version {version} not found for {board}{extra}")
+        # The picker groups releases before previews. Show both together by date.
+        newest = sorted(items, key=lambda d: d.get("date", ""), reverse=True)
+        versions = ", ".join(dict.fromkeys(d["version"] for d in newest))
+        raise RuntimeError(f"version {version} not found for {board}{extra}. Available versions: {versions}")
     channel = "preview" if preview else "release"
     chosen = _select([d for d in items if d["channel"] == channel], kind)
     if chosen:

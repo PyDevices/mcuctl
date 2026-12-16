@@ -34,6 +34,9 @@ and the panel's **Browse local…** flash a `.bin` or `.uf2` you already have. I
 `~/.mcuctl/firmware-cache/`, and downloading one that's already there reuses it
 without going online; `--force` fetches it again.
 
+If `--version` doesn't match, the error lists the versions available for your
+board, variant and image format, newest first. This works with both sources.
+
 ### OmniPython's own firmware
 
 OmniPython's images, MicroPython and CircuitPython, are published as releases
@@ -56,7 +59,14 @@ mcuctl firmware download --board mp-p4-devkit --source omnipython [--version VER
 `--board` takes a build's id (`mp-s3-lcd7`, `cp-p4-panel`) or the board's name,
 or part of it (`LCD-7`, `T-Embed`). A name that fits more than one build is an
 error that lists them, so give the id or add `--interpreter micropython` or
-`circuitpython`. `download` fetches the whole-flash image for ESP builds and
+`circuitpython`.
+
+You can also copy a release image's filename into `--board`, with or without
+the extension. For example, `omnipython-0.10.0rc1-waveshare_esp32_s3_touch_lcd_7.bin`
+and `mp-waveshare_esp32s3_touch_lcd_7` both select `mp-s3-lcd7`. The filename
+identifies the board. Use `--version` to select that particular set.
+
+`download` fetches the whole-flash image for ESP builds and
 the `.uf2` for RP2, checks it against the sha256 the release lists, and prints
 the offset to flash it at. Use `--version 0.10.0rc1` to select the
 `firmware-0.10.0rc1` set, even though it is a pre-release. You can also pass
@@ -170,10 +180,14 @@ not mounted under `/mnt`, so discovery also asks Windows for drive letters, and
 
 ## Partition layout
 
-If the layout on the board differs from the image's, mcuctl stops and warns
-instead of erasing, unless the filesystem partition is where it was and the same
-size. Then the files stay, and mcuctl flashes and says which other partitions
-changed. Otherwise, tick **Erase flash before writing** and flash again, knowing
-a full erase wipes the filesystem partition and every file on the board.
+When mcuctl can read both ESP32 partition tables, it checks whether the image
+would overwrite the board's filesystem or change its location or size. Earlier
+partitions can move without an erase if the filesystem stays in place and the
+write leaves it untouched. On MicroPython boards with no filesystem entry,
+the filesystem starts after the last partition.
+
+If mcuctl stops and asks for an erase, copy your files off the board first.
+Flashing again with `--erase` or **Erase flash before writing** wipes every
+file on the board.
 [Build firmware](build-firmware.md#when-the-image-doesnt-fit) covers the build
 side.

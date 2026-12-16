@@ -38,6 +38,10 @@ The index is cached for a day and each page for an hour in
 `~/.mcuctl/firmware-cache/`, along with the downloaded images. `firmware_fetch`
 downloads only a URL the board's page listed.
 
+If you ask for a version that isn't available, mcuctl lists each version once
+in order of build date, newest first. Both sources include previews in this
+list and limit it to the selected board, variant and image format.
+
 ## OmniPython's releases
 
 The second source, `--source omnipython`, reads `PyDevices/omnipython-builds` the
@@ -50,6 +54,13 @@ a sha256. The manifest's `preview` flag or GitHub's pre-release flag marks a
 preview. The catalog identifies each set by its release tag. For a
 `firmware-<version>` tag, `--version` also accepts the version without
 the prefix.
+
+For `download` and `download-list`, mcuctl matches `--board` against the build
+id first, then the image names in the manifests, then the board labels. It
+accepts the image filename, the filename without its extension, or the board
+part of a versioned filename. Case and punctuation are ignored, and you can
+add `mp-` to a MicroPython image's board name if the filename omits it.
+The result reports the build id. Only `--version` pins the set.
 
 A draft release's public URL answers 404, so its files are fetched through the
 API's asset URL with a token from `GH_TOKEN` or `GITHUB_TOKEN`. The token goes to

@@ -175,6 +175,19 @@ class PickTests(CacheIsolated):
         with self.assertRaisesRegex(RuntimeError, "no preview build"):
             fd.pick_download(self.entry("ESP32_GENERIC_S3"), mp_variant="SPIRAM_OCT", preview=True, fetch=fake_fetch)
 
+    def test_missing_version_lists_only_matching_images_including_newer_previews(self):
+        entry = self.entry("ESP32_GENERIC_S3")
+        with self.assertRaises(RuntimeError) as error:
+            fd.pick_download(entry, version="9.9.9", fetch=fake_fetch)
+        self.assertIn(
+            "Available versions: 1.30.0-preview.95.g5b5f06cb48, 1.30.0-preview.71.g1ea77a5d65, 1.29.0, 1.28.0",
+            str(error.exception),
+        )
+        with self.assertRaisesRegex(RuntimeError, r"SPIRAM_OCT.*Available versions: 1.29.0$"):
+            fd.pick_download(entry, mp_variant="SPIRAM_OCT", version="9.9.9", fetch=fake_fetch)
+        with self.assertRaisesRegex(RuntimeError, r"Available versions: 1.29.0$"):
+            fd.pick_download(entry, uf2=True, version="9.9.9", fetch=fake_fetch)
+
 
 class ListBoardTests(CacheIsolated):
     def test_list_board_has_variants_downloads_and_offset(self):

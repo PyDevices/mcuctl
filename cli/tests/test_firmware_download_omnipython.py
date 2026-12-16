@@ -121,7 +121,7 @@ class CatalogTests(Isolated):
     def test_an_unknown_board_lists_what_the_source_has(self):
         net = Network([release("v0.8.0")])
         cat = self.catalog(net)
-        with self.assertRaisesRegex(RuntimeError, r"source omnipython; it has: .*mp-s3-octal"):
+        with self.assertRaisesRegex(RuntimeError, r"source omnipython; it has: .*mp-s3-octal.*asset name"):
             fd.download_board("ESP32_GENERIC_S3", catalog=cat, source="omnipython", fetch=net)
 
 
@@ -162,6 +162,11 @@ class PickTests(Isolated):
         tag = MANIFEST["tag"]
         net = Network([release("firmware-0.10.0rc1"), release(tag)])
         self.assertEqual(self.pick("mp-s3-octal", net, version=tag)["version"], tag)
+
+    def test_missing_version_lists_each_set_once_even_for_a_multipart_image(self):
+        net = Network([release("firmware-0.10.0rc2"), release("firmware-0.10.0rc1")])
+        with self.assertRaisesRegex(RuntimeError, r"Available versions: firmware-0.10.0rc2, firmware-0.10.0rc1$"):
+            self.pick("mp-giga-shield", net, version="9.9.9")
 
     def test_the_manifest_marks_previews_so_a_plain_ask_for_a_release_fails(self):
         net = Network([release("v0.8.0")])
@@ -204,6 +209,31 @@ class FakeResponse:
 
 
 class DownloadTests(Isolated):
+    def test_release_image_names_download_the_catalog_board(self):
+        version = "0.10.0rc1"
+        prefix = f"omnipython-{version}-"
+        short = "waveshare_esp32_s3_touch_lcd_7"
+        mp = "mp-waveshare_esp32s3_touch_lcd_7"
+        cp = "cp-waveshare_esp32s3_touch_lcd_7"
+        sha = hashlib.sha256(b"image").hexdigest()
+        builds = [
+            {"id": ident, "chip": "esp32s3", "files": [
+                {"role": "flash", "name": prefix + name + ".bin", "sha256": sha}
+            ]}
+            for ident, name in (("mp-s3-lcd7", short), ("cp-s3-lcd7", cp))
+        ]
+        with mock.patch.dict(MANIFEST, version=version, builds=builds), \
+                mock.patch.object(fd, "_open", return_value=FakeResponse(b"image")):
+            net = Network([release("firmware-" + version)])
+            for name in (short, mp, mp + ".bin", prefix + short, prefix + short + ".bin", prefix + mp, prefix + mp + ".bin"):
+                with self.subTest(name=name):
+                    out = fd.download_board(name, version=version, source="omnipython", fetch=net)
+                    self.assertEqual(out["board"], "mp-s3-lcd7")
+                    self.assertEqual(Path(out["artifact"]).name, prefix + short + ".bin")
+            cat = self.catalog(net)
+            self.assertEqual(fd.resolve_board(prefix + cp, cat)["board"], "cp-s3-lcd7")
+            self.assertIsNone(fd.resolve_board(mp, cat, interpreter="circuitpython"))
+
     def run_download(self, body: bytes, sha: str, **kw):
         manifest = json.loads(json.dumps(MANIFEST))
         for b in manifest["builds"]:
@@ -280,6 +310,10 @@ class BoardNameTests(Isolated):
 
     def test_the_build_id_still_works(self):
         self.assertEqual(fd.resolve_board("MP-S3-OCTAL", self.cat)["board"], "mp-s3-octal")
+
+    def test_a_staged_image_name_is_also_a_board_name(self):
+        name = "omnipython-mp-esp32_generic_s3-spiram_oct-staged-plan-close-20261115.bin"
+        self.assertEqual(fd.resolve_board(name, self.cat)["board"], "mp-s3-octal")
 
     def test_a_name_that_fits_several_builds_is_an_error_listing_them(self):
         cat = self.cat + [{**self.cat[0], "board": "cp-s3-octal", "interpreter": "circuitpython",
