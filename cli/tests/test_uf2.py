@@ -210,8 +210,11 @@ class VolumeDiscoveryTests(unittest.TestCase):
         self.assertEqual([(v["path"], v["board_id"]) for v in found], [(str(root), "RP2350")])
 
     def test_wsl_falls_back_to_windows_when_mount_is_stale(self) -> None:
+        # An empty /mnt/d left behind by an earlier drive must not hide D:\.
         root = Path("D:\\")
-        with mock.patch.object(uf2, "_windows_volume_letters", return_value=["D:"]), \
+        is_dir = Path.is_dir
+        with mock.patch.object(Path, "is_dir", lambda p: str(p) == "/mnt/d" or is_dir(p)), \
+             mock.patch.object(uf2, "_windows_volume_letters", return_value=["D:"]), \
              mock.patch.object(uf2, "volume_present", side_effect=lambda p: p == root), \
              mock.patch.object(uf2, "read_volume_info", return_value={"Board-ID": "RP2350"}):
             found = uf2.find_uf2_volumes("wsl")
