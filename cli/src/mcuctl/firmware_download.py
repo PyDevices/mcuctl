@@ -842,8 +842,9 @@ def pick_download(
     """The file to download for a board, variant and version.
 
     The newest release by default, the newest preview with ``preview``, or an
-    exact ``version``; always in the format the board's flasher writes (see
-    ``preferred_artifact_kind``).
+    exact ``version``. OmniPython firmware sets also match the version after
+    the ``firmware-`` tag prefix. The file is in the format the board's flasher
+    writes (see ``preferred_artifact_kind``).
     """
     if by_variant is None:
         by_variant = downloads_by_variant(entry, fetch=fetch)
@@ -862,6 +863,8 @@ def pick_download(
     if version:
         want = version.lstrip("v")
         chosen = _select([d for d in items if d["version"].lstrip("v") == want], kind)
+        if chosen is None and entry.get("source") == OmnipythonBuilds.name:
+            chosen = _select([d for d in items if d["version"] == f"firmware-{want}"], kind)
         if chosen:
             return chosen
         raise RuntimeError(f"version {version} not found for {board}{extra}")

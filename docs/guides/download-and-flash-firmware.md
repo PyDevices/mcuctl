@@ -50,7 +50,7 @@ On the command line, add `--source omnipython`:
 ```bash
 mcuctl firmware download-tree --source omnipython
 mcuctl firmware download-list --board LCD-7 --source omnipython --interpreter micropython
-mcuctl firmware download --board mp-p4-devkit --source omnipython [--version TAG | --preview]
+mcuctl firmware download --board mp-p4-devkit --source omnipython [--version VERSION | --preview]
 ```
 
 `--board` takes a build's id (`mp-s3-lcd7`, `cp-p4-panel`) or the board's name,
@@ -58,8 +58,10 @@ or part of it (`LCD-7`, `T-Embed`). A name that fits more than one build is an
 error that lists them, so give the id or add `--interpreter micropython` or
 `circuitpython`. `download` fetches the whole-flash image for ESP builds and
 the `.uf2` for RP2, checks it against the sha256 the release lists, and prints
-the offset to flash it at. A release marked as a preview is fetched with
-`--preview`. A board the source doesn't have is an error that lists the boards
+the offset to flash it at. Use `--version 0.10.0rc1` to select the
+`firmware-0.10.0rc1` set, even though it is a pre-release. You can also pass
+the full tag, including older `staged-…` tags. Use `--preview` for the newest
+preview. A board the source doesn't have is an error that lists the boards
 it does, and mcuctl never tries micropython.org in its place, in any of the
 interfaces. Without `--source`, the command line reads micropython.org, as
 before.
@@ -75,7 +77,7 @@ command line, `download` fetches all three and checks each against the
 release's hash:
 
 ```bash
-mcuctl firmware download --board mp-giga-shield --source omnipython --version TAG
+mcuctl firmware download --board mp-giga-shield --source omnipython --version VERSION
 mcuctl bootloader -d PORT          # puts the board in DFU
 mcuctl firmware flash --port stm32 --artifact PATH_PRINTED_BY_DOWNLOAD
 ```

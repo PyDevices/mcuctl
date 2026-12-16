@@ -3580,7 +3580,10 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="MP board variant (e.g. C6_WIFI)",
     )
-    fwdd.add_argument("--version", default="", help="Release version (e.g. 1.28.0)")
+    fwdd.add_argument(
+        "--version", default="",
+        help="MicroPython version (e.g. 1.28.0), or OmniPython firmware set version or tag",
+    )
     fwdd.add_argument("--preview", action="store_true", help="Latest preview build")
     fwdd.add_argument(
         "--uf2",
