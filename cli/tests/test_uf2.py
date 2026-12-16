@@ -201,6 +201,22 @@ class VolumeDiscoveryTests(unittest.TestCase):
             roots = [str(r) for r in uf2._candidate_roots("wsl")]
         self.assertTrue(any(r.startswith("D:") or r == "/mnt/d" for r in roots))
 
+    def test_wsl_finds_mounted_drive_without_windows_enumeration(self) -> None:
+        root = Path("/mnt/d")
+        with mock.patch.object(uf2, "_windows_volume_letters", return_value=[]), \
+             mock.patch.object(uf2, "volume_present", side_effect=lambda p: p == root), \
+             mock.patch.object(uf2, "read_volume_info", return_value={"Board-ID": "RP2350"}):
+            found = uf2.find_uf2_volumes("wsl")
+        self.assertEqual([(v["path"], v["board_id"]) for v in found], [(str(root), "RP2350")])
+
+    def test_wsl_falls_back_to_windows_when_mount_is_stale(self) -> None:
+        root = Path("D:\\")
+        with mock.patch.object(uf2, "_windows_volume_letters", return_value=["D:"]), \
+             mock.patch.object(uf2, "volume_present", side_effect=lambda p: p == root), \
+             mock.patch.object(uf2, "read_volume_info", return_value={"Board-ID": "RP2350"}):
+            found = uf2.find_uf2_volumes("wsl")
+        self.assertEqual([(v["path"], v["board_id"]) for v in found], [(str(root), "RP2350")])
+
     def test_looks_like_volume(self) -> None:
         self.assertTrue(uf2.looks_like_volume("D:"))
         self.assertTrue(uf2.looks_like_volume("/media/user/RPI-RP2"))

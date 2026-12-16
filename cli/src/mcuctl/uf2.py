@@ -349,13 +349,18 @@ def _windows_volume_letters(timeout: int = 15) -> list[str]:
 def _candidate_roots(host: str) -> list[Path]:
     """Every path that might be a mounted UF2 volume, most specific first."""
     roots: list[Path] = []
-    if host in ("wsl", "windows"):
-        for letter in _windows_volume_letters():
-            # Prefer a WSL mount when one exists; a Windows-side path still
-            # works for a Windows python and is the only option under WSL when
-            # the removable drive was never mounted.
-            wsl = Path(f"/mnt/{letter[0].lower()}")
-            roots.append(wsl if wsl.is_dir() else Path(letter + "\\"))
+    if host == "windows":
+        roots.extend(Path(letter + "\\") for letter in _windows_volume_letters())
+    elif host == "wsl":
+        letters = {letter[0].lower() for letter in _windows_volume_letters()}
+        for letter in "abcdefghijklmnopqrstuvwxyz":
+            wsl = Path(f"/mnt/{letter}")
+            # A mount directory can remain after the drive disappears. Probe
+            # the bootloader file before preferring it to the Windows path.
+            if volume_present(wsl):
+                roots.append(wsl)
+            elif letter in letters:
+                roots.append(Path(letter.upper() + ":\\"))
     if host in ("wsl", "linux", "macos"):
         for base in ("/media", "/run/media", "/Volumes", str(Path.home() / "media")):
             base_path = Path(base)
