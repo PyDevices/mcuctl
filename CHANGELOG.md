@@ -1,3 +1,7 @@
+## v0.3.1rc8 (2026-12-16)
+
+- firmware: list versions, image names as --board, filesystem-aware flash (#360)
+
 ## v0.3.1rc7 (2026-12-16)
 
 - firmware download: accept OmniPython firmware set versions (#357)
