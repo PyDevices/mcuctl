@@ -4319,8 +4319,8 @@ print(repr(_out))
                     self._repl_mode = False
 
     # What the board's firmware has of some modules, by omip's own rule on the
-    # board (omnipython's lib/omip.py): each name imported from .frozen alone,
-    # then forgotten. None when a copy in libs would run ahead of .frozen.
+    # board (omnipython's lib/omip.py): each name imported from firmware paths
+    # alone, then forgotten. None when a copy in libs would run ahead of them.
     # The module stops at its first import statement, which is enough to know
     # it was found: run whole, modules start their own work, and on a board
     # whose app had loaded them each check took seconds (mcuctl#327).
@@ -4329,7 +4329,8 @@ print(repr(_out))
         " pass\n"
         "def _mcuctl_firmware(names, libs):\n"
         " import sys, os, builtins\n"
-        " if '.frozen' not in sys.path:\n"
+        " firmware = [p for p in sys.path if p in ('.frozen', '/rom', '/rom/lib')]\n"
+        " if not firmware:\n"
         "  return None\n"
         " ahead = [libs]\n"
         " try:\n"
@@ -4337,7 +4338,7 @@ print(repr(_out))
         "   ahead.append('')\n"
         " except Exception:\n"
         "  pass\n"
-        " fz = sys.path.index('.frozen')\n"
+        " fz = min(sys.path.index(p) for p in firmware)\n"
         " if any(a in sys.path and sys.path.index(a) < fz for a in ahead):\n"
         "  return None\n"
         " versions = {}\n"
@@ -4352,7 +4353,7 @@ print(repr(_out))
         "   if key == name or name.startswith(key + '.'):\n"
         "    del sys.modules[key]\n"
         "  path = sys.path[:]\n"
-        "  sys.path[:] = ['.frozen']\n"
+        "  sys.path[:] = firmware\n"
         "  try:\n"
         "   try:\n"
         "    builtins.__import__ = stop\n"
@@ -4406,7 +4407,7 @@ print(repr(_out))
         " if _mcuctl_firmware([], libs) is None:\n"
         "  return None\n"
         " path = sys.path[:]\n"
-        " sys.path[:] = ['.frozen']\n"
+        " sys.path[:] = [p for p in path if p in ('.frozen', '/rom', '/rom/lib')]\n"
         " try:\n"
         "  import firmware_info\n"
         "  return dict(firmware_info.PACKAGES)\n"
