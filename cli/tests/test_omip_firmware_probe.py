@@ -23,7 +23,6 @@ from pathlib import Path
 from unittest import mock
 
 from mcuctl import omip
-
 from test_helpers import _load_sidecar
 
 PROBE = _load_sidecar().Session._OMIP_FIRMWARE_PROBE.replace("'.frozen'", "'firmware'")
