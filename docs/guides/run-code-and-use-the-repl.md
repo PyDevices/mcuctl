@@ -25,9 +25,11 @@ your program: use `run` without `--follow`, then `interrupt` or `soft-reset`.
 When a `run --follow` times out, the error carries `partialOutput`, everything
 printed up to that point.
 
-`run --follow` gives up when the script prints nothing for 10 s. A script that
-works quietly for longer, a long encode or a stream, needs `--timeout SECONDS`,
-or `--timeout 0` to wait until it ends.
+`exec` and `run --follow` give up when the script prints nothing for 10 s.
+For quiet work that takes longer, such as removing hundreds of files with
+`exec`, pass `--timeout SECONDS` or `--timeout 0` to wait until it ends.
+Run serial commands to the same board one after another: commands started in
+parallel compete for the port and can fail.
 
 ## Interrupt and reset
 

@@ -6,6 +6,12 @@ state back the moment it changes, or play a game by reading its variables
 instead of looking at the screen. The same commands work on a board and on a
 desktop interpreter.
 
+Run serial commands to the same board one after another: parallel commands
+compete for the port and can fail. For bulk filesystem work through `mcuctl
+exec`, pass `--timeout SECONDS` when it may be silent for more than 10 seconds;
+see [run code](run-code-and-use-the-repl.md#run-something-once). A holder
+keeps the port open, so use its `ask` commands while it is running.
+
 `hold start` on a board presses Enter, and when no prompt comes (an app from
 `main.py` is running) it sends Ctrl-C, as `eval` does, and says `"interrupted": true`.
 

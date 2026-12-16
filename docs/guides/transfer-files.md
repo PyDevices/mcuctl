@@ -3,6 +3,11 @@
 You move files with a two-pane File Transfer view in the editor or the
 [browser interface](use-the-browser-interface.md), or with commands.
 
+For bulk filesystem work written as an `mcuctl exec` script, such as removing
+hundreds of files, pass `--timeout SECONDS` if it may be silent for more than
+10 seconds. Run serial commands to the same board one after another; parallel
+commands compete for the port and can fail. See [run code](run-code-and-use-the-repl.md#run-something-once).
+
 ## In the File Transfer view
 
 Open **File Transfer** as an editor tab or in the panel. Drag files between
