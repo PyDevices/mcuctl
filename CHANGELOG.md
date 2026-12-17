@@ -1,3 +1,8 @@
+## v0.3.1rc9 (2026-12-17)
+
+- UF2 flash: WSL finds a Windows bootloader drive past an empty /mnt folder (#365)
+- omip: skip libraries a ROMFS image at /rom already provides (#363)
+
 ## v0.3.1rc8 (2026-12-16)
 
 - firmware: list versions, image names as --board, filesystem-aware flash (#360)
