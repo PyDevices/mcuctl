@@ -806,14 +806,72 @@ def match_running(
     return found + twins
 
 
-def _not_in_catalog(board: str, source: str, catalog: Optional[list[dict[str, Any]]]) -> RuntimeError:
-    msg = f"board not in the download catalog: {board}"
+NEAREST_NAMES = 5
+
+
+def nearest_ids(want: str, catalog: Optional[list[dict[str, Any]]], count: int = NEAREST_NAMES) -> list[str]:
+    """The catalog ids closest to ``want``, closest first.
+
+    An id is compared by its own name and, for a build, by the name it runs as
+    (``ESP32_GENERIC_S31-ZERO``), so a MicroPython board and variant lands
+    beside the id it belongs to.
+    """
+    import difflib
+
+    want = (want or "").lower()
+    scored = []
+    for b in catalog or []:
+        names = [b["board"], _runs(b), str(b.get("build_board") or "")]
+        score = max(difflib.SequenceMatcher(None, want, n.lower()).ratio() for n in names if n)
+        scored.append((-score, b["board"]))
+    return [ident for _, ident in sorted(scored)[:count]]
+
+
+def _not_in_catalog(
+    board: str, source: str, catalog: Optional[list[dict[str, Any]]], mp_variant: str = ""
+) -> RuntimeError:
+    asked = f"{board} --variant {mp_variant}" if mp_variant else board
+    msg = f"board not in the download catalog: {asked}"
     if source:
-        names = sorted(b["board"] for b in (catalog or []))
-        msg += f" (source {source}; it has: {', '.join(names) or 'no flashable boards'})"
+        near = nearest_ids(f"{board}-{mp_variant}" if mp_variant else board, catalog)
+        msg += f" (source {source}). Closest catalog names: {', '.join(near) or 'none, the source has no flashable boards'}"
     if source == OmnipythonBuilds.key:
         msg += ". You can also give --board a release asset name"
     return RuntimeError(msg)
+
+
+def resolve_build(
+    board: str,
+    mp_variant: str,
+    catalog: list[dict[str, Any]],
+    *,
+    interpreter: str = "",
+) -> tuple[Optional[dict[str, Any]], str]:
+    """The catalog entry for a board name, and the variant left to ask it for.
+
+    A catalog id (``mp-s31-zero``) is its own answer and keeps ``mp_variant``.
+    A MicroPython board name with a variant (``ESP32_GENERIC_S31`` and ``ZERO``)
+    names one build exactly when a catalog entry has that board and variant: the
+    entry is the build, so no variant is left to ask for. A board that has
+    builds but none with that variant is an error, never another build.
+    """
+    if mp_variant and not find_variant(board, catalog=catalog):
+        pool = [
+            b for b in catalog
+            if str(b.get("build_board") or "").upper() == board.upper()
+            and (not interpreter or b.get("interpreter", "micropython") == interpreter)
+        ]
+        if pool:
+            exact = [b for b in pool if str(b.get("build_variant") or "").upper() == mp_variant.upper()]
+            if len(exact) == 1:
+                return exact[0], ""
+            if exact:
+                raise RuntimeError(
+                    f"{board} --variant {mp_variant} names {len(exact)} boards: "
+                    f"{', '.join(sorted(b['board'] for b in exact))}. Give one of those ids"
+                )
+            return None, mp_variant
+    return resolve_board(board, catalog, interpreter=interpreter), mp_variant
 
 
 def board_files(
@@ -949,9 +1007,9 @@ def list_board(
     """
     if catalog is None:
         catalog = load_catalog(fetch=fetch, force=force, source=source)
-    entry = resolve_board(board, catalog, interpreter=interpreter)
+    entry, mp_variant = resolve_build(board, mp_variant, catalog, interpreter=interpreter)
     if not entry:
-        raise _not_in_catalog(board, source, catalog)
+        raise _not_in_catalog(board, source, catalog, mp_variant)
     by_var = downloads_by_variant(entry, fetch=fetch, force=force)
     mp_variant = mp_variant or ""
     downloads = list(by_var.get(mp_variant, [])) if mp_variant else list(by_var.get("", []))
@@ -1267,9 +1325,9 @@ def download_board(
     """
     if catalog is None:
         catalog = load_catalog(fetch=fetch, force=force, source=source)
-    entry = resolve_board(board, catalog, interpreter=interpreter)
+    entry, mp_variant = resolve_build(board, mp_variant, catalog, interpreter=interpreter)
     if not entry:
-        raise _not_in_catalog(board, source, catalog)
+        raise _not_in_catalog(board, source, catalog, mp_variant)
     by_variant = downloads_by_variant(entry, fetch=fetch, force=force)
     chosen = pick_download(
         entry, version=version, preview=preview, mp_variant=mp_variant, fetch=fetch, uf2=uf2,

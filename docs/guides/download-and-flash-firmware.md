@@ -61,6 +61,11 @@ or part of it (`LCD-7`, `T-Embed`). A name that fits more than one build is an
 error that lists them, so give the id or add `--interpreter micropython` or
 `circuitpython`.
 
+You can also ask the way MicroPython names a board: `--board ESP32_GENERIC_S31
+--variant ZERO` selects `mp-s31-zero`. The board and variant must match one
+build exactly. If they don't, mcuctl stops and lists the five closest ids, and
+never picks another board.
+
 You can also copy a release image's filename into `--board`, with or without
 the extension. For example, `omnipython-0.10.0rc1-waveshare_esp32_s3_touch_lcd_7.bin`
 and `mp-waveshare_esp32s3_touch_lcd_7` both select `mp-s3-lcd7`. The filename
