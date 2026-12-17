@@ -27,7 +27,7 @@ from unittest import mock
 
 from mcuctl import omip
 from mcuctl.cli import SidecarClient, build_parser, cmd_omip
-from mpremote.transport import TransportExecError
+from mpremote.transport import TransportError, TransportExecError
 from test_helpers import _load_sidecar
 
 
@@ -122,8 +122,7 @@ class FolderBoard:
             return self.readonly
         if "statvfs" in expr:
             free = 1 << 30 if self.space is None else max(self.space - self.used(), 0)
-            # With the block size too, for omip's check before a package is written.
-            return (free, self.block) if "s[0])" in expr else free
+            return (self.block, self.block, 1 << 30, free // self.block)
         return self.mpy
 
     def fs_exists(self, path):
@@ -284,6 +283,39 @@ class HostWalk(Base):
     def test_target_is_honoured(self):
         self.session.omip_install(["fnmatch"], target="/flash/lib/")
         self.assertEqual(self.on_board(), {"/flash/lib/fnmatch.mpy": b"from upstream"})
+
+    def test_target_uses_flash_space_when_the_virtual_root_has_no_blocks(self):
+        (self.board_root / "flash").mkdir()
+        board_eval = self.board.eval
+
+        def statvfs(path):
+            if path == "/":
+                return (0, 0, 0, 0, 0, 0, 0, 0, 0, 128)
+            if path == "/flash":
+                return (2048, 2048, 5618, 5612, 5612, 0, 0, 0, 0, 255)
+            raise TransportExecError(1, "OSError: [Errno 2] ENOENT")
+
+        board_os = mock.Mock(statvfs=statvfs)
+        self.board.eval = lambda expr: (
+            eval(expr, {"__builtins__": {"__import__": lambda _: board_os}})
+            if "statvfs" in expr else board_eval(expr)
+        )
+        result = self.session.omip_install(["fnmatch"], target="/flash/lib")
+        self.assertEqual(result["skipped"], [], result["output"])
+        self.assertEqual(self.on_board(), {"/flash/lib/fnmatch.mpy": b"from upstream"})
+
+    def test_an_unmounted_default_target_reports_how_to_choose_another(self):
+        self.board.fs_hashfile = mock.Mock(side_effect=OSError(errno.ENODEV, "/lib/fnmatch.mpy"))
+        with self.assertRaisesRegex(RuntimeError, "No filesystem mounted for '/lib/fnmatch.mpy'.*--target"):
+            self.session.omip_install(["fnmatch"])
+        self.assertEqual(self.board.writes, [])
+
+    def test_a_short_webrepl_write_with_free_space_reports_the_transfer_error(self):
+        self.board.fs_writefile = mock.Mock(
+            side_effect=TransportError("/lib/fnmatch.mpy: board holds 0 of 13 bytes after upload (filesystem full?)")
+        )
+        with self.assertRaisesRegex(TransportError, "board holds 0 of 13 bytes"):
+            self.session.omip_install(["fnmatch"])
 
     def test_a_relative_target_is_refused(self):
         with self.assertRaisesRegex(RuntimeError, "absolute"):

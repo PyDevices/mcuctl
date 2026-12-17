@@ -197,24 +197,44 @@ def data_has_enter_repl_prompt(data: bytes) -> bool:
     return any(m in data for m in _CP_ENTER_REPL_MARKERS)
 
 
-# The bytes free on the board's drive, as an expression for its REPL.
-_OMIP_FREE = "(lambda s: s[0] * s[3])(__import__('os').statvfs('/'))"
-
-
 def _omip_drive_full(exc: BaseException) -> bool:
     """Whether a write failed because the board's drive is full.
 
     Over serial, CircuitPython's ``[Errno 28]`` comes back as mpremote's
     TransportExecError; through the drive it's the computer's ENOSPC.
     """
-    import errno
-
     if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
         return True
-    if "(filesystem full?)" in str(exc):
-        # WebREPL's file channel ignores a failed flash write; the size check after it says so.
-        return True
-    return "[Errno 28]" in str(getattr(exc, "error_output", ""))
+    output = str(getattr(exc, "error_output", ""))
+    return "[Errno 28]" in output or "ENOSPC" in output
+
+
+def _omip_remote_room(t: Any, target: str) -> tuple[int, int]:
+    """Read free bytes and block size on the filesystem that holds target."""
+    from mpremote.transport import TransportExecError, _convert_filesystem_error
+
+    path = target
+    while True:
+        try:
+            stats = t.eval(f"__import__('os').statvfs({path!r})")
+        except TransportExecError as exc:
+            error = _convert_filesystem_error(exc, path)
+            if "[Errno 19]" in exc.error_output or getattr(error, "errno", None) == errno.ENODEV:
+                raise RuntimeError(
+                    f"No filesystem mounted for {target!r}. Use --target to choose a writable path"
+                ) from exc
+            if path == "/" or not (
+                "[Errno 2]" in exc.error_output or getattr(error, "errno", None) == errno.ENOENT
+            ):
+                raise RuntimeError(f"Cannot check free space for {target!r} at {path!r}: {exc}") from exc
+            path = path.rpartition("/")[0].rstrip("/") or "/"
+            continue
+        block = int(stats[0])
+        if block <= 0:
+            raise RuntimeError(
+                f"No usable filesystem at {path!r} for {target!r}. Use --target to choose a writable path"
+            )
+        return block * int(stats[3]), block
 
 
 class _OmipLog(list):
@@ -4457,7 +4477,7 @@ print(repr(_out))
         circuitpython = interpreter == "circuitpython"
         indexes = [index.rstrip("/")] if index else omip.indexes_for(interpreter)
         from mpremote import mip as mp_mip
-        from mpremote.transport import TransportExecError
+        from mpremote.transport import TransportError, TransportExecError
 
         def op(t):
             t.exec("import sys")
@@ -4549,6 +4569,12 @@ print(repr(_out))
                     return host.is_file() and host_sha256(host.read_bytes()).startswith(short)
                 try:
                     return mp_mip._check_exists(t, path, short)
+                except OSError as e:
+                    if e.errno == errno.ENODEV:
+                        raise RuntimeError(
+                            f"No filesystem mounted for {path!r}. Use --target to choose a writable path"
+                        ) from e
+                    raise
                 except TransportExecError as e:
                     if missing(e):
                         return False
@@ -4636,11 +4662,18 @@ print(repr(_out))
                     try:
                         make_folders(dest)
                         t.fs_writefile(dest, data, progress_callback=_progress_notifier(dest))
-                    except TransportExecError as e:
-                        # A full FAT drive refuses a new folder or file as
-                        # "[Errno 13] Permission denied", not as full.
-                        if "[Errno 13]" in e.error_output and int(t.eval(_OMIP_FREE)) < len(data) + 4096:
-                            raise OSError(errno.ENOSPC, f"No space left on device for {dest}") from e
+                    except (OSError, TransportError) as e:
+                        output = getattr(e, "error_output", "")
+                        # FAT can report a full drive as permission denied.
+                        if "[Errno 13]" in output or getattr(e, "errno", None) == errno.EACCES:
+                            free, _ = _omip_remote_room(t, dest.rpartition("/")[0] or "/")
+                            if free < len(data) + 4096:
+                                raise OSError(errno.ENOSPC, f"No space left on device for {dest}") from e
+                        # WebREPL reports a short write when its file channel loses bytes or runs out of space.
+                        if "(filesystem full?)" in str(e):
+                            free, block = _omip_remote_room(t, dest.rpartition("/")[0] or "/")
+                            if free < block:
+                                raise OSError(errno.ENOSPC, f"No space left on device for {dest}") from e
                         raise
 
                 def remove(path: str) -> None:
@@ -4659,8 +4692,7 @@ print(repr(_out))
                         pass
 
                 def room() -> tuple[int, int]:
-                    free, block = t.eval("(lambda s: (s[0] * s[3], s[0]))(__import__('os').statvfs('/'))")
-                    return int(free), int(block) or 4096
+                    return _omip_remote_room(t, resolved_target)
 
                 skipped = _omip_land(
                     first_removals, units, write, rename, remove, lambda path: not present(path), logs,
@@ -4714,8 +4746,14 @@ print(repr(_out))
 
             def room() -> tuple[int, int]:
                 # The computer's view of the drive; FAT's clusters stand in for blocks.
-                usage = shutil.disk_usage(drive)
-                return usage.free, 512
+                path = map_circuitpy_remote_path(drive, resolved_target)
+                while True:
+                    try:
+                        return shutil.disk_usage(path).free, 512
+                    except FileNotFoundError:
+                        if path == drive:
+                            raise
+                        path = path.parent
 
             result["skipped"] = _omip_land(
                 first_removals, units, write, rename, remove,
