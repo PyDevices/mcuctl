@@ -1,3 +1,8 @@
+## v0.3.1rc10 (2026-12-17)
+
+- firmware download: a MicroPython board and variant finds its build (#368)
+- omip: measure free space on the drive that holds the target (#367)
+
 ## v0.3.1rc9 (2026-12-17)
 
 - UF2 flash: WSL finds a Windows bootloader drive past an empty /mnt folder (#365)
