@@ -121,7 +121,7 @@ class CatalogTests(Isolated):
     def test_an_unknown_board_lists_what_the_source_has(self):
         net = Network([release("v0.8.0")])
         cat = self.catalog(net)
-        with self.assertRaisesRegex(RuntimeError, r"source omnipython; it has: .*mp-s3-octal.*asset name"):
+        with self.assertRaisesRegex(RuntimeError, r"source omnipython.*Closest catalog names: mp-s3-octal,.*asset name"):
             fd.download_board("ESP32_GENERIC_S3", catalog=cat, source="omnipython", fetch=net)
 
 
@@ -209,6 +209,41 @@ class FakeResponse:
 
 
 class DownloadTests(Isolated):
+    def test_a_micropython_board_and_variant_pick_the_exact_build(self):
+        version = "0.10.0rc3"
+        builds = [
+            {"id": ident, "chip": "esp32s31", "board": "ESP32_GENERIC_S31", "variant": variant,
+             "files": [{"role": "flash", "name": f"omnipython-{version}-esp32_generic_s31-{variant.lower()}.bin"}]}
+            for ident, variant in (("mp-s31-box", "LCD_4_3C"), ("mp-s31-zero", "ZERO"))
+        ]
+        with mock.patch.dict(MANIFEST, version=version, builds=builds + MANIFEST["builds"]), \
+                mock.patch.object(fd, "_open", return_value=FakeResponse(b"image")) as op:
+            net = Network([release("firmware-" + version)])
+            out = fd.download_board("ESP32_GENERIC_S31", mp_variant="ZERO", version=version,
+                                    source="omnipython", fetch=net)
+            self.assertEqual(out["board"], "mp-s31-zero")
+            self.assertEqual(Path(out["artifact"]).name, f"omnipython-{version}-esp32_generic_s31-zero.bin")
+
+            listed = fd.list_board("ESP32_GENERIC_S31", mp_variant="zero", source="omnipython", fetch=net)
+            self.assertEqual(listed["board"], "mp-s31-zero")
+            self.assertEqual(listed["downloads"][0]["name"], Path(out["artifact"]).name)
+
+            op.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, r"ESP32_GENERIC_S31 --variant ZER0.*Closest catalog names: mp-s31-zero,") as error:
+                fd.download_board("ESP32_GENERIC_S31", mp_variant="ZER0", version=version,
+                                  source="omnipython", fetch=net)
+            suggestions = str(error.exception).split("Closest catalog names: ")[1].split(".")[0]
+            self.assertEqual(len(suggestions.split(", ")), 5)
+            op.assert_not_called()
+
+            cat = self.catalog(net)
+            zero = fd.find_board("mp-s31-zero", catalog=cat)
+            cat.append({**zero, "board": "mp-another-s31-zero"})
+            with self.assertRaisesRegex(RuntimeError, r"names 2 boards: .*mp-another-s31-zero.*mp-s31-zero"):
+                fd.download_board("ESP32_GENERIC_S31", mp_variant="ZERO", source="omnipython",
+                                  catalog=cat, fetch=net)
+            op.assert_not_called()
+
     def test_release_image_names_download_the_catalog_board(self):
         version = "0.10.0rc1"
         prefix = f"omnipython-{version}-"
