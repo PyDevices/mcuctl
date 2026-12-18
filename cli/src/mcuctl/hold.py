@@ -388,6 +388,15 @@ class SerialEnd:
         self.s.flush()
 
     def close(self) -> None:
+        # Drop RTS before DTR, then close. Closing with both high lets Windows
+        # clear DTR first, and on an ESP32's USB-Serial-JTAG port (DTR low, RTS
+        # high) that is a reset: `hold stop` rebooted the board it had been
+        # holding (omnipython-builds#904). mpremote's own close does the same.
+        try:
+            self.s.rts = False
+            self.s.dtr = False
+        except Exception:
+            pass
         try:
             self.s.close()
         except Exception:
