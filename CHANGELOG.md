@@ -1,3 +1,7 @@
+## v0.3.1rc12 (2026-12-18)
+
+- eval: return the board's text when a result isn't a Python literal (#373)
+
 ## v0.3.1rc11 (2026-12-18)
 
 - hold: stop no longer resets an ESP32 on its USB-Serial-JTAG port (#370)
