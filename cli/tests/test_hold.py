@@ -411,7 +411,7 @@ class MicroPythonReplTests(_HoldHome):
 class SerialEndLinesTests(unittest.TestCase):
     """DTR and RTS never reach the bridge high before the port is open (mcuctl#229)."""
 
-    def _open(self, vid):
+    def _open(self, vid, close=False):
         events = []
 
         class FakePort:
@@ -434,7 +434,11 @@ class SerialEndLinesTests(unittest.TestCase):
             sys.modules,
             {"serial": fake_serial, "serial.tools": mock.Mock(), "serial.tools.list_ports": tools},
         ):
-            hold.SerialEnd({"port": "COM7"})
+            end = hold.SerialEnd({"port": "COM7"})
+            if close:
+                events.clear()
+                end.s.close = lambda: events.append(("close",))
+                end.close()
         return events
 
     def test_every_bridge_opens_with_both_lines_low(self):
@@ -451,6 +455,16 @@ class SerialEndLinesTests(unittest.TestCase):
                         ("rts", True, "open"),
                     ],
                 )
+
+    def test_close_lowers_rts_then_dtr_first(self):
+        # Closing with both high lets Windows clear DTR first; on an ESP32's
+        # USB-Serial-JTAG port that is DTR low, RTS high: a reset
+        # (omnipython-builds#904).
+        events = self._open(0x303A, close=True)
+        self.assertEqual(
+            events,
+            [("rts", False, "open"), ("dtr", False, "open"), ("close",)],
+        )
 
 
 if __name__ == "__main__":
