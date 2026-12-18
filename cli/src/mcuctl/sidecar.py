@@ -13,6 +13,7 @@ Uses the official mpremote package (same backend as mpremote.exe).
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import contextlib
 import errno
@@ -3733,8 +3734,15 @@ print(repr(_out))
 
     def eval(self, expr: str) -> dict[str, Any]:
         def op(t):
-            val = t.eval(expr)
-            return {"value": repr(val)}
+            # The board's own repr is the answer. A literal is normalised
+            # through Python; anything else (a named tuple such as
+            # os.uname(), a function, a bytearray) comes back as the text
+            # the board printed. A board-side exception still raises here.
+            text = t.exec("print(repr(%s))" % expr).decode("utf-8", "replace").strip()
+            try:
+                return {"value": repr(ast.literal_eval(text))}
+            except (ValueError, SyntaxError, MemoryError, RecursionError):
+                return {"value": text}
 
         return self.with_raw(op)
 
