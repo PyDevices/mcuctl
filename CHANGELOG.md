@@ -1,3 +1,7 @@
+## v0.3.1rc11 (2026-12-18)
+
+- hold: stop no longer resets an ESP32 on its USB-Serial-JTAG port (#370)
+
 ## v0.3.1rc10 (2026-12-17)
 
 - firmware download: a MicroPython board and variant finds its build (#368)
