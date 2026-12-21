@@ -26,6 +26,15 @@ ORIGINAL_BOOT = (
 )
 
 
+def _settings_file(test, text, name="settings.toml"):
+    """A settings.toml in a scratch folder that is removed when the test ends."""
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    path = Path(folder.name) / name
+    path.write_text(text, encoding="utf-8")
+    return str(path)
+
+
 class BootBlockTests(unittest.TestCase):
     def test_disable_gives_back_the_original_bytes(self):
         enabled = wifiboard.add_block(ORIGINAL_BOOT)
@@ -35,10 +44,12 @@ class BootBlockTests(unittest.TestCase):
     def test_the_block_needs_only_what_stock_micropython_has(self):
         block = wifiboard.render_block()
         self.assertIn("import network, time, webrepl", block)
-        self.assertIn("from secrets import WIFI_SSID, WIFI_PASSWORD", block)
+        self.assertNotIn("secrets", block)
+        self.assertIn("CIRCUITPY_WIFI_SSID", block)
         self.assertIn("webrepl.start()", block)
         self.assertNotIn("password=", block)
         # The PyDevices helper is an optional first try, never an import that can fail the block.
+        self.assertIn("wifi_manager.remember(ssid, pw)", block)
         self.assertIn("wifi_manager.connect(setup=False, deadline_s=30)", block)
         self.assertIn("wifi_manager.connect(setup=False)", block)
         self.assertEqual(block.count("import wifi_manager"), 1)
@@ -68,8 +79,7 @@ class BootBlockTests(unittest.TestCase):
         started = []
         web = types.ModuleType("webrepl")
         web.start = lambda *a, **k: started.append((a, k))
-        secrets = types.ModuleType("secrets")
-        secrets.WIFI_SSID, secrets.WIFI_PASSWORD = "net", "pw"
+        path = _settings_file(self, 'CIRCUITPY_WIFI_SSID = "net"\nCIRCUITPY_WIFI_PASSWORD = "pw"\n')
         clock = {"t": 0}
         limit = {"up_at": 0}
         tm = types.ModuleType("time")
@@ -82,8 +92,8 @@ class BootBlockTests(unittest.TestCase):
                 wlan.up = True
 
         tm.sleep_ms = sleep_ms
-        mods = {"network": net, "webrepl": web, "secrets": secrets, "time": tm, "wifi_manager": None}  # None: not importable
-        block = wifiboard.render_block()
+        mods = {"network": net, "webrepl": web, "time": tm, "wifi_manager": None}  # None: not importable
+        block = wifiboard.render_block(settings_path=path)
         for up_at, joined in ((500, True), (10**9, False)):
             limit["up_at"] = up_at
             started.clear()
@@ -96,8 +106,8 @@ class BootBlockTests(unittest.TestCase):
             self.assertEqual(started, [((), {})] if joined else [])
             self.assertEqual("no Wi-Fi yet" in out.getvalue(), not joined)
 
-    def _run_block_with_manager(self, connect):
-        """Run the block with a stand-in wifi_manager; return (own join called, started, calls)."""
+    def _run_block_with_manager(self, connect, remember=True, settings='CIRCUITPY_WIFI_SSID = "net"\nCIRCUITPY_WIFI_PASSWORD = "pw"\n'):
+        """Run the block with a stand-in wifi_manager; return (own join called, started, calls, output)."""
         import types
 
         class Wlan:
@@ -120,8 +130,6 @@ class BootBlockTests(unittest.TestCase):
         started = []
         web = types.ModuleType("webrepl")
         web.start = lambda *a, **k: started.append(1)
-        secrets = types.ModuleType("secrets")
-        secrets.WIFI_SSID, secrets.WIFI_PASSWORD = "net", "pw"
         tm = types.ModuleType("time")
         tm.ticks_ms = lambda: 0
         tm.ticks_diff = lambda a, b: 10**9
@@ -134,10 +142,13 @@ class BootBlockTests(unittest.TestCase):
             return connect(wlan, calls, **k)
 
         wm.connect = manager_connect
-        mods = {"network": net, "webrepl": web, "secrets": secrets, "time": tm, "wifi_manager": wm}
+        if remember:
+            wm.remember = lambda ssid, password: calls.append(("remember", ssid, password))
+        mods = {"network": net, "webrepl": web, "time": tm, "wifi_manager": wm}
         out = io.StringIO()
+        block = wifiboard.render_block(settings_path=_settings_file(self, settings))
         with mock.patch.dict(sys.modules, mods), contextlib.redirect_stdout(out):
-            exec(compile(wifiboard.render_block(), "boot.py", "exec"), {})
+            exec(compile(block, "boot.py", "exec"), {})
         return wlan.own_join, started, calls, out.getvalue()
 
     def test_a_manager_with_a_deadline_is_the_only_join(self):
@@ -145,7 +156,7 @@ class BootBlockTests(unittest.TestCase):
             return None  # the deadline passed; it keeps joining in the background
 
         own, started, calls, out = self._run_block_with_manager(connect)
-        self.assertEqual(calls, [{"setup": False, "deadline_s": 30}])
+        self.assertEqual(calls, [("remember", "net", "pw"), {"setup": False, "deadline_s": 30}])
         self.assertFalse(own)
         self.assertEqual(started, [])
         self.assertIn("no Wi-Fi yet", out)
@@ -165,7 +176,7 @@ class BootBlockTests(unittest.TestCase):
             wlan.up = True
 
         own, started, calls, _out = self._run_block_with_manager(connect)
-        self.assertEqual(calls, [{"setup": False, "deadline_s": 30}, {"setup": False}])
+        self.assertEqual(calls, [("remember", "net", "pw"), {"setup": False, "deadline_s": 30}, {"setup": False}])
         self.assertFalse(own)
         self.assertEqual(started, [1])
 
@@ -230,9 +241,8 @@ class SettingsTomlTests(unittest.TestCase):
         self.assertEqual(wifiboard.remove_block(enabled), original)
         self.assertEqual(wifiboard.settings_keys_outside_block(enabled), {"SOMETHING"} & set(wifiboard.SETTINGS_KEYS))
 
-    def run_on_board(self, keys, webpw, files, secrets_attrs):
+    def run_on_board(self, keys, webpw, files):
         """Run the code the board runs, on this interpreter, over a dict of files."""
-        import types
 
         class File:
             def __init__(self, name, mode):
@@ -250,52 +260,32 @@ class SettingsTomlTests(unittest.TestCase):
                 if "w" in self.mode:
                     files[self.name] = self.buf
 
-        mod = types.ModuleType("secrets")
-        for k, v in secrets_attrs.items():
-            setattr(mod, k, v)
         out = io.StringIO()
         env = {"open": lambda n, m="r": File(n, m), "getattr": getattr}
-        with mock.patch.dict(sys.modules, {"secrets": mod}), contextlib.redirect_stdout(out):
+        with contextlib.redirect_stdout(out):
             exec(wifiboard.cp_enable_code(keys, webpw), env)
         return out.getvalue()
 
-    def test_the_board_builds_the_block_from_its_own_secrets_and_the_preview_matches(self):
+    def test_the_board_writes_the_web_password_block_and_the_preview_matches(self):
         files = {"/settings.toml": 'KEEP = "me"\n'}
-        keys = list(wifiboard.SETTINGS_KEYS)
-        out = self.run_on_board(keys, 'pw"1', files, {"WIFI_SSID": "home net", "WIFI_PASSWORD": "p\\w"})
+        keys = ["CIRCUITPY_WEB_API_PASSWORD"]
+        out = self.run_on_board(keys, 'pw"1\\x', files)
         self.assertIsNone(wifiboard.parse_cp_enable(out))
         text = files["/settings.toml"]
-        self.assertIn('CIRCUITPY_WIFI_SSID = "home net"', text)
-        self.assertIn('CIRCUITPY_WIFI_PASSWORD = "p\\\\w"', text)
-        self.assertIn('CIRCUITPY_WEB_API_PASSWORD = "pw\\"1"', text)
-        try:
-            import tomllib
-        except ImportError:  # Python before 3.11
-            tomllib = None
-        if tomllib:
-            self.assertEqual(tomllib.loads(text)["CIRCUITPY_WIFI_PASSWORD"], "p\\w")
+        self.assertIn('CIRCUITPY_WEB_API_PASSWORD = "pw\\"1\\\\x"', text)
+        self.assertNotIn("secrets", text)
         self.assertEqual(
             wifiboard.mask_secrets(text),
             wifiboard.render_settings_block(keys) + 'KEEP = "me"\n',
         )
         self.assertEqual(wifiboard.remove_block(text), 'KEEP = "me"\n')
-        self.assertNotIn("home net", out)
 
-    def test_the_old_adafruit_secrets_dict_works_too(self):
+    def test_a_new_settings_toml_is_marked_as_created_and_removed_whole(self):
         files = {}
-        out = self.run_on_board(
-            list(wifiboard.SETTINGS_KEYS), "abcd", files,
-            {"secrets": {"ssid": "net", "password": "pw"}},
-        )
+        out = self.run_on_board(["CIRCUITPY_WEB_API_PASSWORD"], "abcd", files)
         self.assertIsNone(wifiboard.parse_cp_enable(out))
         self.assertTrue(files["/settings.toml"].startswith("# >>> mcuctl wifi-access >>> (mcuctl created this file)\n"))
         self.assertIsNone(wifiboard.remove_block(files["/settings.toml"]))
-
-    def test_secrets_without_a_network_name_writes_nothing(self):
-        files = {"/settings.toml": "X = 1\n"}
-        out = self.run_on_board(list(wifiboard.SETTINGS_KEYS), "abcd", files, {"WIFI_PASSWORD": "pw"})
-        self.assertIn("no Wi-Fi name", wifiboard.parse_cp_enable(out))
-        self.assertEqual(files["/settings.toml"], "X = 1\n")
 
 
 class ParseTests(unittest.TestCase):
@@ -492,8 +482,8 @@ class FakeBoard:
         self.pm = pm
         self.ble = ble
         self.files: dict[str, bytes] = {} if boot is None else {"/boot.py": boot.encode()}
-        self.prereqs = prereqs or {"webrepl": True, "secrets": True, "names": True}
-        self.cp_secrets = {"WIFI_SSID": "home net", "WIFI_PASSWORD": "joinpass"}
+        self.prereqs = prereqs or {"webrepl": True, "settings": True, "wifi": True, "secrets": None}
+        self.cp_secrets_path = None
         self.cp_writable = True
         self.cp_readonly = False
         self.pm_log: list[int] = []
@@ -539,12 +529,12 @@ class FakeBoard:
             self.pm = int(code.split("pm=")[1].split(")")[0])
             self.pm_log.append(self.pm)
             return b""
-        if code == wifiboard.PREREQ_CODE:
+        if code.startswith("_r={'webrepl':False"):
             return repr(self.prereqs).encode()
         if code == wifiboard.CP_READONLY_CODE:
             return repr(self.cp_readonly).encode()
         if code == wifiboard.CP_PREREQ_CODE:
-            return repr({"secrets": bool(self.cp_secrets)}).encode()
+            return repr({"secrets": self.cp_secrets_path}).encode()
         if code.startswith("def _mcuctl_cp("):
             return self._run_cp_enable(code)
         if "os.rename(" in code:  # a write lands as path.part, then this
@@ -576,11 +566,8 @@ class FakeBoard:
                 if "w" in self.mode:
                     board.files[self.name] = self.buf.encode()
 
-        mod = types.ModuleType("secrets")
-        for k, v in self.cp_secrets.items():
-            setattr(mod, k, v)
         out = io.StringIO()
-        with mock.patch.dict(sys.modules, {"secrets": mod}), contextlib.redirect_stdout(out):
+        with contextlib.redirect_stdout(out):
             exec(code, {"open": lambda n, m="r": File(n, m)})
         return out.getvalue().encode()
 
@@ -751,16 +738,121 @@ class WifiAccessTests(unittest.TestCase):
         self.assertNotIn(b"mcuctl", board.files["/boot.py"])
         self.assertNotIn("/webrepl_cfg.py", board.files)
 
-    def test_a_missing_secrets_file_is_explained_and_no_pydevices_helper_is_asked_for(self):
-        board = FakeBoard(prereqs={"webrepl": True, "secrets": False})
+    def test_missing_wifi_settings_say_which_two_lines_to_add(self):
+        board = FakeBoard(prereqs={"webrepl": True, "settings": False, "wifi": False, "secrets": None})
         plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
         self.assertEqual(len(plan["problems"]), 1)
-        self.assertIn("secrets.py", plan["problems"][0])
+        self.assertIn('CIRCUITPY_WIFI_SSID = "your network name"', plan["problems"][0])
+        self.assertIn("CIRCUITPY_WIFI_PASSWORD", plan["problems"][0])
         self.assertNotIn("pydevices", plan["problems"][0].lower())
         self.assertEqual(plan["diff"], "")
-        board = FakeBoard(prereqs={"webrepl": False, "secrets": True, "names": False})
+        board = FakeBoard(prereqs={"webrepl": False, "settings": True, "wifi": False, "secrets": None})
         plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
         self.assertEqual(len(plan["problems"]), 2)
+
+    def test_an_old_secrets_py_gets_the_three_commands_that_carry_it_across(self):
+        board = FakeBoard(prereqs={"webrepl": True, "settings": False, "wifi": False, "secrets": "/secrets.py"})
+        plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
+        message = plan["problems"][0]
+        for command in (
+            "mcuctl get /secrets.py secrets.py",
+            "mcuctl convert-secrets secrets.py -o settings.toml",
+            "mcuctl put settings.toml /settings.toml",
+        ):
+            self.assertIn(command, message)
+        self.assertNotIn("mcuctl get /settings.toml", message)
+        board = FakeBoard(prereqs={"webrepl": True, "settings": True, "wifi": False, "secrets": "/lib/secrets.py"})
+        plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
+        self.assertIn("mcuctl get /settings.toml settings.toml;", plan["problems"][0])
+
+    def test_a_compiled_secrets_file_is_not_offered_for_conversion(self):
+        for settings in (False, True):
+            board = FakeBoard(
+                prereqs={"webrepl": True, "settings": settings, "wifi": False, "secrets": "/lib/secrets.mpy"}
+            )
+            message = self.serial_session(board).wifi_access_plan("enable", "p4wifi")["problems"][0]
+            self.assertNotIn("mcuctl get /lib/secrets.mpy", message)
+            self.assertIn("original secrets.py", message)
+            self.assertIn("CIRCUITPY_WIFI_SSID", message)
+        board = FakeBoard(boot=None)
+        board.cp_secrets_path = "/secrets.mpy"
+        plan = self.serial_session(board, "circuitpython").wifi_access_plan("enable", "web1")
+        self.assertNotIn("mcuctl get /secrets.mpy", plan["problems"][0])
+        self.assertIn("original secrets.py", plan["problems"][0])
+
+    def test_a_py_beats_an_mpy_wherever_they_sit_on_the_path(self):
+        for code in (wifiboard.prereq_code(), wifiboard.CP_PREREQ_CODE):
+            with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+                Path(first, "secrets.mpy").write_bytes(b"")
+                Path(second, "secrets.py").write_bytes(b"")
+                out = io.StringIO()
+                with (
+                    mock.patch.object(sys, "path", [first, second]),
+                    contextlib.redirect_stdout(out),
+                ):
+                    exec(code, {})
+                self.assertIn(str(Path(second, "secrets.py")), out.getvalue())
+
+    def test_the_check_wants_a_double_quoted_value_as_the_boot_block_does(self):
+        def ready(text):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp, "settings.toml")
+                path.write_text(text)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    exec(wifiboard.prereq_code(str(path)), {})
+                return eval(out.getvalue())["wifi"]
+
+        self.assertTrue(ready('CIRCUITPY_WIFI_SSID = "n"\nCIRCUITPY_WIFI_PASSWORD = "p"\n'))
+        self.assertFalse(ready("CIRCUITPY_WIFI_SSID = 'n'\nCIRCUITPY_WIFI_PASSWORD = \"p\"\n"))
+        self.assertFalse(ready('CIRCUITPY_WIFI_SSID = "n"\nCIRCUITPY_WIFI_PASSWORD = 7\n'))
+        self.assertFalse(ready('CIRCUITPY_WIFI_SSID = "n"\n'))
+
+    def test_the_board_check_never_imports_the_secrets_file(self):
+        for code in (wifiboard.prereq_code(), wifiboard.CP_PREREQ_CODE):
+            self.assertNotIn("import secrets", code)
+            self.assertNotIn("__import__", code)
+            compile(code, "check", "exec")
+
+    # An older mcuctl's block, which read secrets.py
+
+    OLD_BLOCK = (
+        "# >>> mcuctl wifi-access >>> written by mcuctl; \"Disable Wi-Fi access\" removes this block\n"
+        "def _mcuctl_wifi():\n"
+        "    from secrets import WIFI_SSID, WIFI_PASSWORD\n"
+        "    print(WIFI_SSID)\n"
+        "_mcuctl_wifi()\n"
+        "# <<< mcuctl wifi-access <<<\n"
+    )
+
+    def test_an_older_block_is_swapped_for_the_current_one_in_place(self):
+        board = FakeBoard(boot=self.OLD_BLOCK + ORIGINAL_BOOT)
+        s = self.serial_session(board)
+        plan = s.wifi_access_plan("enable", "p4wifi")
+        self.assertEqual(plan["problems"], [])
+        self.assertIn("-    from secrets import", plan["diff"])
+        s.wifi_access_apply("enable", "p4wifi", plan["sha256"])
+        boot = board.files["/boot.py"].decode()
+        self.assertNotIn("secrets", boot)
+        self.assertTrue(boot.endswith(ORIGINAL_BOOT))
+        self.assertTrue(wifiboard.block_is_current(boot))
+        plan = s.wifi_access_plan("disable")
+        s.wifi_access_apply("disable", None, plan["sha256"])
+        self.assertEqual(board.files["/boot.py"].decode(), ORIGINAL_BOOT)
+
+    def test_an_older_block_in_a_file_mcuctl_created_stays_marked_as_created(self):
+        old = self.OLD_BLOCK.replace(' written by mcuctl; "Disable Wi-Fi access" removes this block', " (mcuctl created this file)")
+        board = FakeBoard(boot=old)
+        s = self.serial_session(board)
+        plan = s.wifi_access_plan("enable", "p4wifi")
+        s.wifi_access_apply("enable", "p4wifi", plan["sha256"])
+        plan = s.wifi_access_plan("disable")
+        self.assertTrue(plan["delete"])
+
+    def test_the_current_block_is_not_written_a_second_time(self):
+        board = FakeBoard(boot=wifiboard.render_block() + ORIGINAL_BOOT)
+        plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
+        self.assertIn("already has mcuctl's Wi-Fi block", plan["problems"][0])
 
     # A board whose drive is /flash (STM32: the Arduino Giga R1)
 
@@ -789,7 +881,7 @@ class WifiAccessTests(unittest.TestCase):
         self.assertEqual(board.files, {"/flash/boot.py": ORIGINAL_BOOT.encode()})
 
     def test_a_flash_board_with_the_block_already_gets_no_second_one(self):
-        board = self.flash_board(boot=wifiboard.render_block(created=True))
+        board = self.flash_board(boot=wifiboard.render_block(created=True, settings_path="/flash/settings.toml"))
         board.files["/flash/webrepl_cfg.py"] = b'PASS = "theirs1"\n'
         before = dict(board.files)
         s = self.serial_session(board)
@@ -861,9 +953,11 @@ class WifiAccessTests(unittest.TestCase):
 
     # CircuitPython
 
-    def test_circuitpython_enable_writes_settings_toml_from_the_boards_own_secrets(self):
+    WIFI_LINES = b'CIRCUITPY_WIFI_SSID = "home net"\nCIRCUITPY_WIFI_PASSWORD = "joinpass"\n'
+
+    def test_circuitpython_enable_adds_only_the_web_password_to_settings_toml(self):
         board = FakeBoard(boot=None)
-        board.files["/settings.toml"] = b'KEEP = "me"\n'
+        board.files["/settings.toml"] = self.WIFI_LINES + b'KEEP = "me"\n'
         s = self.serial_session(board, "circuitpython")
         plan = s.wifi_access_plan("enable", "web1")
         self.assertEqual(plan["problems"], [])
@@ -871,38 +965,34 @@ class WifiAccessTests(unittest.TestCase):
         shown = json.dumps(plan)
         for secret in ("home net", "joinpass", "web1"):
             self.assertNotIn(secret, shown)
-        self.assertIn('+CIRCUITPY_WIFI_SSID = "*****"', plan["diff"])
-        self.assertNotIn("KEEP", plan["diff"])
+        self.assertEqual(plan["diff"].count("+CIRCUITPY"), 1)
         done = s.wifi_access_apply("enable", "web1", plan["sha256"])
         self.assertTrue(done["reset_needed"])
         text = board.files["/settings.toml"].decode()
-        self.assertIn('CIRCUITPY_WIFI_SSID = "home net"', text)
+        self.assertEqual(text.count("CIRCUITPY_WIFI_SSID"), 1)
         self.assertIn('CIRCUITPY_WEB_API_PASSWORD = "web1"', text)
-        self.assertNotIn("joinpass", json.dumps(done))
         plan = s.wifi_access_plan("disable")
-        self.assertNotIn("joinpass", plan["diff"])
         s.wifi_access_apply("disable", None, plan["sha256"])
-        self.assertEqual(board.files, {"/settings.toml": b'KEEP = "me"\n'})
+        self.assertEqual(board.files, {"/settings.toml": self.WIFI_LINES + b'KEEP = "me"\n'})
 
-    def test_circuitpython_keeps_wifi_settings_the_file_already_has(self):
+    def test_circuitpython_without_wifi_settings_is_explained(self):
         board = FakeBoard(boot=None)
-        board.cp_secrets = {}
-        board.files["/settings.toml"] = b'CIRCUITPY_WIFI_SSID = "a"\nCIRCUITPY_WIFI_PASSWORD = "b"\n'
-        s = self.serial_session(board, "circuitpython")
-        plan = s.wifi_access_plan("enable", "web1")
-        self.assertEqual(plan["problems"], [])
-        self.assertEqual(plan["diff"].count("+CIRCUITPY"), 1)
-        s.wifi_access_apply("enable", "web1", plan["sha256"])
-        self.assertEqual(
-            board.files["/settings.toml"].decode().count("CIRCUITPY_WIFI_SSID"), 1
-        )
-
-    def test_circuitpython_without_any_wifi_credentials_is_explained(self):
-        board = FakeBoard(boot=None)
-        board.cp_secrets = {}
         plan = self.serial_session(board, "circuitpython").wifi_access_plan("enable", "web1")
-        self.assertIn("secrets.py", plan["problems"][0])
+        self.assertIn('CIRCUITPY_WIFI_SSID = "your network name"', plan["problems"][0])
         self.assertEqual(plan["diff"], "")
+
+    def test_circuitpython_with_an_old_secrets_py_gets_the_commands(self):
+        board = FakeBoard(boot=None)
+        board.cp_secrets_path = "/secrets.py"
+        board.files["/settings.toml"] = b'KEEP = "me"\n'
+        plan = self.serial_session(board, "circuitpython").wifi_access_plan("enable", "web1")
+        for command in (
+            "mcuctl get /settings.toml settings.toml",
+            "mcuctl get /secrets.py secrets.py",
+            "mcuctl convert-secrets secrets.py -o settings.toml",
+            "mcuctl put settings.toml /settings.toml",
+        ):
+            self.assertIn(command, plan["problems"][0])
 
     def test_a_drive_the_computer_has_mounted_is_written_through_the_drive(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -910,7 +1000,6 @@ class WifiAccessTests(unittest.TestCase):
             (drive / "settings.toml").write_text('KEEP = "me"\n')
             board = FakeBoard(boot=None)
             board.cp_readonly = True
-            board.cp_secrets = {}
             board.files["/settings.toml"] = b'KEEP = "me"\n'
             s = self.serial_session(board, "circuitpython")
             s._circuitpy_msc_root = lambda: drive
@@ -937,11 +1026,12 @@ class WifiAccessTests(unittest.TestCase):
     def test_circuitpython_says_so_when_the_drive_is_read_only(self):
         board = FakeBoard(boot=None)
         board.cp_writable = False
+        board.files["/settings.toml"] = self.WIFI_LINES
         s = self.serial_session(board, "circuitpython")
         plan = s.wifi_access_plan("enable", "web1")
         with self.assertRaisesRegex(RuntimeError, "can not write"):
             s.wifi_access_apply("enable", "web1", plan["sha256"])
-        self.assertEqual(board.files, {})
+        self.assertEqual(board.files, {"/settings.toml": self.WIFI_LINES})
 
 
 class BusyBoardTests(unittest.TestCase):

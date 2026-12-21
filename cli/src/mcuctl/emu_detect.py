@@ -954,7 +954,7 @@ def scan_python_sources(sources: dict[str, str], cfg: DetectedConfig) -> None:
                     if pw is not None:
                         cfg.wifi_password = pw
 
-    # Check secrets.py / boot.py top-level WIFI_SSID / WIFI_PASSWORD constants
+    # Check boot.py top-level WIFI_SSID / WIFI_PASSWORD constants
     if not cfg.wifi_ssid:
         for key in ("WIFI_SSID", "SSID", "wifi_ssid"):
             if isinstance(env.get(key), str) and env[key]:
@@ -1334,8 +1334,6 @@ def inspect_firmware(
                         "/lib/board_peripherals.py",
                         "/boot.py",
                         "/webrepl_cfg.py",
-                        "/secrets.py",
-                        "/lib/secrets.py",
                     ):
                         raw = reader.read_file(candidate)
                         if raw is not None:

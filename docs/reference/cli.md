@@ -69,6 +69,10 @@ local image.
 `wifi boards`, `find NAME`, `password BOARD`, `status`, `enable`, `disable`: see
 [Connect over Wi-Fi](../guides/connect-over-wifi.md).
 
+`convert-secrets FILE [-o OUT]` writes a `settings.toml` from a `secrets.py` on
+this computer, with no board: see
+[Move your old secrets file](../guides/connect-over-wifi.md#move-your-old-secrets-file).
+
 ## `mcuctl hold`
 
 Holds one device's friendly REPL open across commands. See

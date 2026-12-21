@@ -2970,6 +2970,7 @@ class Session:
         """The files "Enable/Disable Wi-Fi access" changes on a MicroPython board,
         in the order they are written: webrepl's password file, then boot.py."""
         boot_path, cfg_path, backup_path = paths["boot"], paths["cfg"], paths["backup"]
+        settings_path = paths["settings"]
         boot = self._read_text(t, boot_path)
         cfg = self._read_text(t, cfg_path)
         backup = self._read_text(t, backup_path)
@@ -2986,9 +2987,15 @@ class Session:
                     wifiboard.check_new_password(password)
                 except ValueError as e:
                     raise RuntimeError(str(e)) from e
-            prereqs = wifiboard.parse_identity(t.exec(wifiboard.PREREQ_CODE)) or {}
-            problems.extend(wifiboard.prereq_problems(prereqs))
-            if boot is not None and wifiboard.find_block(boot):
+            prereqs = wifiboard.parse_identity(t.exec(wifiboard.prereq_code(settings_path))) or {}
+            problems.extend(wifiboard.prereq_problems(prereqs, settings_path))
+            # A block from an older mcuctl is swapped for this one in place.
+            replace = (
+                boot is not None
+                and wifiboard.find_block(boot) is not None
+                and not wifiboard.block_is_current(boot, settings_path)
+            )
+            if boot is not None and wifiboard.find_block(boot) and not replace:
                 problems.append(
                     f"{boot_path} already has mcuctl's Wi-Fi block. Disable Wi-Fi access first "
                     "to change the password."
@@ -3000,7 +3007,11 @@ class Session:
                     "Move one of them away first."
                 )
             if not problems:
-                new[boot_path] = wifiboard.add_block(boot)
+                new[boot_path] = (
+                    wifiboard.replace_block(boot, settings_path)
+                    if replace
+                    else wifiboard.add_block(boot, settings_path)
+                )
                 if password:
                     new[cfg_path] = wifiboard.webrepl_cfg_text(password)
                     if cfg is not None and not wifiboard.cfg_is_ours(cfg):
@@ -3028,14 +3039,14 @@ class Session:
     ) -> list[dict[str, Any]]:
         """The one file this changes on a CircuitPython board: settings.toml.
 
-        The Wi-Fi name and password come from the board's own secrets.py, copied
-        by code running on the board, so mcuctl never holds them. A setting the
-        file already defines is left alone."""
+        The Wi-Fi name and password must already be in settings.toml, so mcuctl
+        never holds them; the block adds only the web workflow password. A
+        setting the file already defines is left alone."""
         path = wifiboard.SETTINGS_PATH
         self._ensure_cp_writable(t)
         current = self._read_text(t, path)
         # With the USB drive mounted on the computer the board can't write: the
-        # computer does, and then it can't read secrets.py from the board.
+        # computer does, and it needs the Wi-Fi login from you.
         readonly = "True" in str(t.exec(wifiboard.CP_READONLY_CODE))
         host_write = readonly and self._circuitpy_msc_root() is not None
         if action == "enable":
@@ -3059,15 +3070,10 @@ class Session:
             keys = wifiboard.settings_block_keys(current)
             if set(keys) & {"CIRCUITPY_WIFI_SSID", "CIRCUITPY_WIFI_PASSWORD"} and not host_write:
                 prereqs = wifiboard.parse_identity(t.exec(wifiboard.CP_PREREQ_CODE)) or {}
-                if not prereqs.get("secrets"):
-                    problems.append(
-                        "The board has no secrets.py holding WIFI_SSID and WIFI_PASSWORD, "
-                        "and settings.toml has no CIRCUITPY_WIFI_SSID and "
-                        "CIRCUITPY_WIFI_PASSWORD, so it can't join your network. Copy a "
-                        "secrets.py on with mcuctl put (the board reads it; mcuctl never "
-                        "does), or add those two lines to settings.toml yourself."
-                    )
-                    return []
+                problems.append(
+                    wifiboard.wifi_missing_message(prereqs.get("secrets"), path, current is not None)
+                )
+                return []
             preview = wifiboard.render_settings_block(keys, created=current is None) + (current or "")
             return [
                 {
