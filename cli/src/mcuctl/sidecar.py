@@ -2996,10 +2996,13 @@ class Session:
                 and not wifiboard.block_is_current(boot, settings_path)
             )
             if boot is not None and wifiboard.find_block(boot) and not replace:
-                problems.append(
-                    f"{boot_path} already has mcuctl's Wi-Fi block. Disable Wi-Fi access first "
-                    "to change the password."
-                )
+                if password:
+                    problems.append(
+                        f"{boot_path} already has mcuctl's Wi-Fi block. Disable Wi-Fi access first "
+                        "to change the password."
+                    )
+                elif not problems:
+                    problems.append(f"{boot_path} already has mcuctl's Wi-Fi block, so there is nothing to enable.")
             if password and cfg is not None and not wifiboard.cfg_is_ours(cfg) and backup is not None:
                 problems.append(
                     f"{backup_path} is already on the board, so "

@@ -96,8 +96,10 @@ again, or add the two Wi-Fi lines to `settings.toml` yourself first.
 
 ## Move your old secrets file
 
-Boards no longer read `secrets.py`. `mcuctl convert-secrets` turns one into a
-`settings.toml` on your computer, with no board attached:
+`mcuctl wifi enable` reads the Wi-Fi name and password from `settings.toml`, and
+`secrets.py` is being retired. It stops until the board has a `settings.toml`.
+`mcuctl convert-secrets` turns a `secrets.py` into one on your computer, with no
+board attached:
 
 ```bash
 mcuctl get /secrets.py secrets.py
@@ -114,7 +116,7 @@ name. It prints the names it wrote and how many, never a value:
 
 ```text
 Wrote 4 key(s) to settings.toml: CIRCUITPY_WIFI_SSID, CIRCUITPY_WIFI_PASSWORD, API_TOKEN, PORT
-Boards read Wi-Fi from settings.toml, not secrets.py. Copy the new file to the board with mcuctl put; once the board has joined, you can delete secrets.py (mcuctl doesn't).
+Wi-Fi access reads settings.toml, and secrets.py is being retired. Copy the new file to the board with mcuctl put; once the board has joined, you can delete secrets.py (mcuctl doesn't).
 ```
 
 A float, a list, a `True`, a calculation or a name that can't be a settings key
@@ -124,7 +126,8 @@ for the ones inside a block) on the error output, the rest is still written, the
 command exits with status 1, and it doesn't tell you `secrets.py` can be deleted.
 
 If the board already has a `settings.toml`, `mcuctl get /settings.toml settings.toml`
-first, then run `mcuctl convert-secrets secrets.py -o settings.toml`. It keeps
+first, then run the same `mcuctl convert-secrets secrets.py`: it merges into the
+`settings.toml` it finds beside it. It keeps
 every byte already in that file and adds only the keys it lacks, above the first
 `[table]`. A key that's already there with a different value stops it, naming the
 key, and nothing is written. Delete `secrets.py` from the board once it has joined,

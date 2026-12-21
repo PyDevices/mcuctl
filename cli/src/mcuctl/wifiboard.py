@@ -454,16 +454,16 @@ def wifi_missing_message(secrets_path: Optional[str], settings_path: str, settin
         steps = [f"mcuctl get {secrets_path} secrets.py"]
         if settings_exists:
             steps.insert(0, f"mcuctl get {settings_path} settings.toml")
-        steps += ["mcuctl convert-secrets secrets.py -o settings.toml", f"mcuctl put settings.toml {settings_path}"]
+        steps += ["mcuctl convert-secrets secrets.py", f"mcuctl put settings.toml {settings_path}"]
         return (
-            f"The board has a {secrets_path}, but boards no longer read secrets.py: the Wi-Fi name "
-            f"and password belong in {settings_path} as CIRCUITPY_WIFI_SSID and CIRCUITPY_WIFI_PASSWORD. "
+            f"The board has a {secrets_path}, but Wi-Fi access reads settings.toml, and secrets.py is being retired: "
+            f"the Wi-Fi name and password belong in {settings_path} as CIRCUITPY_WIFI_SSID and CIRCUITPY_WIFI_PASSWORD. "
             "To move them across, run these, then enable again: " + "; ".join(steps) + "."
         )
     if secrets_path:
         return (
-            f"The board has a {secrets_path}, which is compiled, so mcuctl can't convert it, and boards "
-            f"no longer read it: the Wi-Fi name and password belong in {settings_path}. If you still have the "
+            f"The board has a {secrets_path}, which is compiled, so mcuctl can't convert it, and "
+            f"secrets.py is being retired: the Wi-Fi name and password belong in {settings_path}. If you still have the "
             f"original secrets.py, run mcuctl convert-secrets on it and mcuctl put the result to {settings_path}. "
             f"Or add these two lines to {settings_path} " + add_lines
         )
