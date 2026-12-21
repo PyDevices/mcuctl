@@ -4,6 +4,7 @@
  * to connect to, or null.
  */
 import type { Rpc } from "./rpc";
+import { toast } from "./dialogs";
 import { WifiBoard, askAddress, button, buttons, h, openDialog, pickBleBoard, pickWifiBoard } from "./wifi";
 
 interface Port {
@@ -45,6 +46,22 @@ export async function connectPickedDevice(
   await connect(device);
 }
 
+/** Forget a remembered Wi-Fi board and its saved password; true when it is gone. */
+export async function forgetWifiBoard(
+  rpc: Pick<Rpc, "call">,
+  board: Pick<WifiBoard, "uid" | "name" | "hasPassword">,
+  report: (text: string, kind: "info" | "error") => void = toast
+): Promise<boolean> {
+  try {
+    await rpc.call("wifi_board_forget", { uid: board.uid });
+  } catch (e: any) {
+    report(`Could not forget ${board.name}: ${e?.message ?? e}`, "error");
+    return false;
+  }
+  report(`Forgot ${board.name}${board.hasPassword ? " and its saved password" : ""}.`, "info");
+  return true;
+}
+
 type Choice =
   | { device: string }
   | { typeAddress: true }
@@ -56,6 +73,14 @@ export async function pickDevice(rpc: Rpc): Promise<string | null> {
   const choice = await openDialog<Choice>("Connect to a board", (body, finish) => {
     const list = h("div", { class: "mp-device-list" });
     const note = h("p", { class: "mp-dialog-hint" }, "Looking for boards…");
+    const status = h("p", { class: "mp-dialog-status", role: "status", "aria-live": "polite" });
+    status.hidden = true;
+    const report = (text: string, kind: "info" | "error") => {
+      status.textContent = text;
+      status.classList.toggle("mp-dialog-status-error", kind === "error");
+      status.hidden = !text;
+    };
+    let loadSeq = 0;
     const refresh = button("Refresh");
     const cancel = button("Cancel");
     const last = lastDevice();
@@ -69,13 +94,16 @@ export async function pickDevice(rpc: Rpc): Promise<string | null> {
     };
 
     const load = async () => {
+      const seq = ++loadSeq;
       refresh.disabled = true;
-      list.replaceChildren();
       let ports: Port[] = [];
       let boards: WifiBoard[] = [];
       try {
         ports = await rpc.call("list_ports");
       } catch (e: any) {
+        if (seq !== loadSeq) {
+          return;
+        }
         note.textContent = `Could not list serial ports: ${e.message}`;
       }
       try {
@@ -83,6 +111,10 @@ export async function pickDevice(rpc: Rpc): Promise<string | null> {
       } catch {
         /* an older server; serial still works */
       }
+      if (seq !== loadSeq) {
+        return;
+      }
+      list.replaceChildren();
       const isSim = (p: Port) => p.device.startsWith("sim://");
       const isEmu = (p: Port) => p.device.startsWith("emu://");
       const simulators = ports.filter(isSim);
@@ -113,9 +145,32 @@ export async function pickDevice(rpc: Rpc): Promise<string | null> {
       }
       list.append(h("div", { class: "mp-device-group" }, "Wi-Fi (WebREPL)"));
       for (const b of boards) {
-        list.append(
-          row(b.name, `${b.ip}${b.hasPassword ? "" : " · no password saved"}`, () => finish({ device: b.device }), b.device === last)
+        const pick = row(
+          b.name,
+          `${b.ip}${b.hasPassword ? "" : " · no password saved"}`,
+          () => finish({ device: b.device }),
+          b.device === last
         );
+        const forget = button("Forget");
+        forget.classList.add("mp-device-forget");
+        forget.title = `Forget ${b.name}${b.hasPassword ? " and its saved password" : ""}`;
+        forget.setAttribute("aria-label", `Forget ${b.name}`);
+        const entry = h("div", { class: "mp-device-row" }, pick, forget);
+        forget.addEventListener("click", (event) => {
+          event.stopPropagation();
+          pick.disabled = true;
+          forget.disabled = true;
+          void forgetWifiBoard(rpc, b, report).then((gone) => {
+            if (gone) {
+              entry.remove();
+              void load();
+            } else {
+              pick.disabled = false;
+              forget.disabled = false;
+            }
+          });
+        });
+        list.append(entry);
       }
       list.append(row("Look for Wi-Fi boards…", "boards in Home on this network", () => finish({ scanWifi: true })));
       list.append(row("Type an address…", "IP address or NAME.local", () => finish({ typeAddress: true })));
@@ -126,7 +181,7 @@ export async function pickDevice(rpc: Rpc): Promise<string | null> {
 
     refresh.addEventListener("click", () => void load());
     cancel.addEventListener("click", () => finish(null));
-    body.append(note, list, buttons(refresh, cancel));
+    body.append(note, list, status, buttons(refresh, cancel));
     void load();
   });
   if (!choice) {

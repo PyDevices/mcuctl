@@ -516,6 +516,20 @@ a.mp-btn {
 .mp-dialog-hint {
   color: var(--text-muted);
 }
+.mp-dialog-status {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  margin: 6px 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1.45;
+  background: var(--bg-panel-subtle);
+}
+.mp-dialog-status-error {
+  color: var(--accent-red);
+}
 .mp-field {
   display: flex;
   flex-direction: column;
@@ -954,6 +968,20 @@ a.mp-btn {
   color: var(--text-muted);
   text-transform: uppercase;
   letter-spacing: 0.04em;
+}
+
+.mp-device-row {
+  display: flex;
+  gap: 6px;
+}
+
+.mp-device-row .mp-device {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mp-device-forget {
+  flex: none;
 }
 
 .mp-btn.mp-device {

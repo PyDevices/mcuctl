@@ -16,8 +16,6 @@ if something is broken or missing for you, open an
 - **ROMFS from the panels.** Build a ROMFS image from a folder, or fetch the
   OmniPython library's, and write it to the board from the desktop app and VS
   Code, as `mcuctl romfs build` and `deploy` do now.
-- **Forget a Wi-Fi board in the desktop app.** The desktop app gets the
-  Connect list's counterpart of VS Code's Forget a Wi-Fi Board.
 - **mpremote's grammar.** Board paths written `:path` in every command, the
   device named first, and shared commands taking mpremote's arguments. An old
   form gets an error that shows the new one.

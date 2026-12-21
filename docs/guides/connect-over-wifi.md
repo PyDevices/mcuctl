@@ -3,7 +3,9 @@
 Once a board is set up, you can reach it without a cable. Every board command
 takes `-d ws://HOST[:8266]`, and the REPL, file transfer, run, exec and resets
 all work as they do over serial. The editor's Connect list and the browser
-interface list the board under **Wi-Fi** by name.
+interface list the board under **Wi-Fi** by name. To drop a board from the
+list, press **Forget** beside it in the desktop app or the browser interface
+(**mcuctl: Forget a Wi-Fi Board** in VS Code): its saved password goes too.
 
 ## Set a board up
 

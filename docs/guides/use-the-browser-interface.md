@@ -25,7 +25,10 @@ extension's, so connect a board in one or the other, not both.
 
 - **Connect** with the plug button. Pick a USB serial port, a Wi-Fi board
   mcuctl remembers, an address you type, or a Bluetooth board. The status
-  line shows the port and the badge shows MicroPython or CircuitPython.
+  line shows the port and the badge shows MicroPython or CircuitPython. Each
+  remembered Wi-Fi board has a **Forget** button beside it that removes the
+  board and its saved password. Connect to it again by address and mcuctl
+  remembers it afresh.
 - **Move files** between the two lists. Select on either side (Ctrl+click and
   Shift+click pick several, folders included) and press an arrow, or drag from
   one list to the other. Folders go with everything inside them, except

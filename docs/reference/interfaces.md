@@ -63,7 +63,7 @@ Command Palette, under "MCU Control".
 |---|---|---|---|
 | `wifi enable`, `wifi disable` | Enable Wi-Fi Access, Disable Wi-Fi Access | Enable Wi-Fi Access, Disable Wi-Fi Access | |
 | `wifi status` | Wi-Fi Status | Wi-Fi Status | |
-| `wifi boards --forget` | — | Forget a Wi-Fi Board | Planned for the page, on the [roadmap](https://github.com/PyDevices/mcuctl/blob/main/ROADMAP.md) |
+| `wifi boards --forget` | Connect, Forget | Forget a Wi-Fi Board | |
 
 ## Storage and diagnostics
 
