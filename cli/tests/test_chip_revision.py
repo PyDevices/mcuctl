@@ -172,16 +172,16 @@ class FlashTests(unittest.TestCase):
         write.assert_called_once()
         self.assertEqual(esptool.runs, [])
 
-    def test_a_pre_rev3_download_names_its_v3_twin(self):
+    def test_a_v3_chip_refused_a_pre_rev3_download_gets_no_twin(self):
+        # The download without PRE_REV3 stops at v1.99 too (1.29.0), so this
+        # check would refuse it as well: naming it would send you round.
         result, write, _, _ = self.flash(
             header(highest=199), "v3.0",
             name="ESP32_GENERIC_P4-PRE_REV3_C6_WIFI-20260824-v1.29.0.bin",
         )
         error = self.assert_refused(result, write)
-        self.assertIn(
-            "mcuctl firmware download --board ESP32_GENERIC_P4 --variant C6_WIFI --version 1.29.0",
-            error,
-        )
+        self.assertNotIn("mcuctl firmware download", error)
+        self.assertIn("Flash an image built for chip revision v3.0", error)
 
     def test_a_v3_download_on_an_older_chip_names_its_pre_rev3_twin(self):
         result, write, _, _ = self.flash(

@@ -965,29 +965,26 @@ _DOWNLOAD_NAME = re.compile(
 
 def _revision_mismatch_hint(artifact: Path, family: str, chip_rev: int) -> str:
     """What to flash instead. MicroPython names its P4 builds for chips
-    before v3.0 PRE_REV3, so a download on the wrong side of that line has a
-    twin to name; anything else gets the general advice."""
+    before v3.0 PRE_REV3, so a chip before v3.0 refused a download without
+    that name has a twin to name. The other way round there isn't one: the
+    builds without PRE_REV3 have stopped at v1.99 too (1.29.0), so a v3.0
+    chip gets the general advice."""
     general = (
         f"Flash an image built for chip revision {_revision_text(chip_rev)}: "
         "`esptool image-info FILE` shows the range an image accepts."
     )
     m = _DOWNLOAD_NAME.match(artifact.name)
-    if family != "esp32p4" or not m:
+    if family != "esp32p4" or chip_rev >= 300 or not m:
         return general
     variant = m.group("variant") or ""
-    pre_rev3 = variant == "PRE_REV3" or variant.startswith("PRE_REV3_")
-    if chip_rev >= 300 and pre_rev3:
-        other = variant[len("PRE_REV3_"):] if variant.startswith("PRE_REV3_") else ""
-    elif chip_rev < 300 and not pre_rev3:
-        other = "PRE_REV3_" + variant if variant else "PRE_REV3"
-    else:
+    if variant == "PRE_REV3" or variant.startswith("PRE_REV3_"):
         return general
-    command = f"mcuctl firmware download --board {m.group('board')}"
-    if other:
-        command += f" --variant {other}"
-    command += f" --version {m.group('version')}"
-    side = "chips at v3.0 and later" if chip_rev >= 300 else "chips before v3.0"
-    return f"Try `{command}`, the variant MicroPython names for {side}. {general}"
+    other = "PRE_REV3_" + variant if variant else "PRE_REV3"
+    command = (
+        f"mcuctl firmware download --board {m.group('board')} "
+        f"--variant {other} --version {m.group('version')}"
+    )
+    return f"Try `{command}`, the variant MicroPython builds for chips before v3.0. {general}"
 
 
 def esp32_revision_mismatch(
