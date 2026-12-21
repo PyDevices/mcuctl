@@ -201,15 +201,16 @@ def _mcuctl_wifi():
     if not w.isconnected():
         c = {}
         try:
-            f = open(@PATH@)
+            f = open(@PATH@, "rb")
             for ln in f:
                 ln = ln.strip()
-                if ln[:1] == "[":
+                if ln[:1] == b"[":
                     break
-                k, e, v = ln.partition("=")
+                k, e, v = ln.partition(b"=")
                 k = k.strip()
                 v = v.strip()
-                if e and v[:1] == '"' and k in ("CIRCUITPY_WIFI_SSID", "CIRCUITPY_WIFI_PASSWORD") and k not in c:
+                if e and v[:1] == b'"' and k in (b"CIRCUITPY_WIFI_SSID", b"CIRCUITPY_WIFI_PASSWORD") and k not in c:
+                    v = v.decode()
                     s = ""
                     i = 1
                     while i < len(v) and v[i] != '"':
@@ -227,16 +228,16 @@ def _mcuctl_wifi():
             f.close()
         except OSError:
             pass
-        ssid = c.get("CIRCUITPY_WIFI_SSID")
-        pw = c.get("CIRCUITPY_WIFI_PASSWORD", "")
+        ssid = c.get(b"CIRCUITPY_WIFI_SSID")
+        pw = c.get(b"CIRCUITPY_WIFI_PASSWORD", "")
         try:
             import wifi_manager
         except ImportError:
             wifi_manager = None
-        if ssid is None:
-            print("mcuctl wifi-access: no CIRCUITPY_WIFI_SSID in", @PATH@)
-        elif wifi_manager and hasattr(wifi_manager, "remember"):
-            wifi_manager.remember(ssid, pw)
+        if wifi_manager and (ssid is None or hasattr(wifi_manager, "remember")):
+            # With no name in the file it still knows the networks it has joined.
+            if ssid is not None:
+                wifi_manager.remember(ssid, pw)
             # It keeps joining in the background after the deadline, so a
             # second join of our own would restart it.
             try:
@@ -245,6 +246,8 @@ def _mcuctl_wifi():
                 wifi_manager.connect(setup=False)
             except Exception as e:
                 print("mcuctl wifi-access:", e)
+        elif ssid is None:
+            print("mcuctl wifi-access: no CIRCUITPY_WIFI_SSID in", @PATH@)
         else:
             w.connect(ssid, pw)
             t = time.ticks_ms()
@@ -403,13 +406,13 @@ except Exception:
 import os,sys
 try:
  _k=set()
- for _l in open(@PATH@):
+ for _l in open(@PATH@,'rb'):
   _l=_l.strip()
-  if _l[:1]=='[':
+  if _l[:1]==b'[':
    break
-  _k.add(_l.partition('=')[0].strip())
+  _k.add(_l.partition(b'=')[0].strip())
  _r['settings']=True
- _r['wifi']='CIRCUITPY_WIFI_SSID' in _k and 'CIRCUITPY_WIFI_PASSWORD' in _k
+ _r['wifi']=b'CIRCUITPY_WIFI_SSID' in _k and b'CIRCUITPY_WIFI_PASSWORD' in _k
 except OSError:
  pass
 for _d in sys.path:

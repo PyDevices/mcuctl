@@ -434,7 +434,10 @@ if sys.argv[2] == "none":
 elif sys.argv[2] == "manager":
     wm = Mod()
     wm.remember = lambda s, p: print("REMEMBER", s.encode().hex(), p.encode().hex())
-    wm.connect = lambda **k: setattr(w, "up", True)
+    def connect(**k):
+        print("CONNECT")
+        w.up = True
+    wm.connect = connect
     sys.modules["wifi_manager"] = wm
 elif sys.argv[2] == "old-manager":
     wm = Mod()
@@ -491,6 +494,20 @@ exec(open(sys.argv[1]).read())
         self.assertIn("no CIRCUITPY_WIFI_SSID", stdout)
         self.assertNotIn("JOIN", stdout)
         self.assertNotIn(b"p".hex(), stdout)
+
+    def test_with_no_ssid_a_manager_still_tries_the_networks_it_remembers(self):
+        for manager in ("manager", "old-manager"):
+            with self.subTest(manager):
+                stdout, stderr = self.run_block('OTHER = "x"\n', manager)
+                self.assertIn("CONNECT", stdout.splitlines(), stderr)
+                self.assertNotIn("REMEMBER", stdout)
+                self.assertNotIn("JOIN", stdout)
+                self.assertNotIn("no CIRCUITPY_WIFI_SSID", stdout)
+
+    def test_a_comment_that_is_not_utf8_does_not_stop_the_join(self):
+        text = b'# caf\xe9\nCIRCUITPY_WIFI_SSID = "n"\nCIRCUITPY_WIFI_PASSWORD = "p"\n'
+        stdout, stderr = self.run_block(text)
+        self.assertIn("JOIN %s %s" % (b"n".hex(), b"p".hex()), stdout, stderr)
 
     def test_a_bad_escape_prints_no_part_of_the_value(self):
         stdout, stderr = self.run_block('CIRCUITPY_WIFI_SSID = "n"\nCIRCUITPY_WIFI_PASSWORD = "pw-marker-\\uZZZZ"\n')
