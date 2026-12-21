@@ -1240,6 +1240,18 @@ class PwaRelayTests(StoreCase):
         self.assertTrue(rows[0]["hasPassword"])
         self.assertNotIn("p4wifi", json.dumps(rows))
 
+    def test_forgetting_a_board_drops_it_and_its_password_for_good(self):
+        from mcuctl import pwa
+
+        boards.remember(IDENTITY)
+        boards.set_password("e8f60ae0f070", "p4wifi")
+        self.assertIn("wifi_board_forget", pwa.LOCAL_METHODS)
+        self.assertEqual(pwa._local_method("wifi_board_forget", {"uid": "e8f60ae0f070"}), {"ok": True})
+        self.assertEqual(pwa._local_method("wifi_boards", {}), [])
+        self.assertEqual(json.loads((self.home / "config.json").read_text()).get("wifiBoards"), {})
+        self.assertEqual(boards.passwords(), {})
+        self.assertEqual(pwa._local_method("wifi_board_forget", {"uid": "e8f60ae0f070"}), {"ok": False})
+
 
 if __name__ == "__main__":
     unittest.main()

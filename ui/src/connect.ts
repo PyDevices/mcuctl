@@ -4,6 +4,7 @@
  * to connect to, or null.
  */
 import type { Rpc } from "./rpc";
+import { toast } from "./dialogs";
 import { WifiBoard, askAddress, button, buttons, h, openDialog, pickBleBoard, pickWifiBoard } from "./wifi";
 
 interface Port {
@@ -43,6 +44,22 @@ export async function connectPickedDevice(
     await showEmulator(device);
   }
   await connect(device);
+}
+
+/** Forget a remembered Wi-Fi board and its saved password; true when it is gone. */
+export async function forgetWifiBoard(
+  rpc: Pick<Rpc, "call">,
+  board: Pick<WifiBoard, "uid" | "name">,
+  report: (text: string, kind: "info" | "error") => void = toast
+): Promise<boolean> {
+  try {
+    await rpc.call("wifi_board_forget", { uid: board.uid });
+  } catch (e: any) {
+    report(`Could not forget ${board.name}: ${e?.message ?? e}`, "error");
+    return false;
+  }
+  report(`Forgot ${board.name} and its saved password.`, "info");
+  return true;
 }
 
 type Choice =
@@ -113,9 +130,28 @@ export async function pickDevice(rpc: Rpc): Promise<string | null> {
       }
       list.append(h("div", { class: "mp-device-group" }, "Wi-Fi (WebREPL)"));
       for (const b of boards) {
-        list.append(
-          row(b.name, `${b.ip}${b.hasPassword ? "" : " · no password saved"}`, () => finish({ device: b.device }), b.device === last)
+        const pick = row(
+          b.name,
+          `${b.ip}${b.hasPassword ? "" : " · no password saved"}`,
+          () => finish({ device: b.device }),
+          b.device === last
         );
+        const forget = button("Forget");
+        forget.classList.add("mp-device-forget");
+        forget.title = `Forget ${b.name} and its saved password`;
+        forget.setAttribute("aria-label", `Forget ${b.name}`);
+        forget.addEventListener("click", (event) => {
+          event.stopPropagation();
+          forget.disabled = true;
+          void forgetWifiBoard(rpc, b).then((gone) => {
+            if (gone) {
+              void load();
+            } else {
+              forget.disabled = false;
+            }
+          });
+        });
+        list.append(h("div", { class: "mp-device-row" }, pick, forget));
       }
       list.append(row("Look for Wi-Fi boards…", "boards in Home on this network", () => finish({ scanWifi: true })));
       list.append(row("Type an address…", "IP address or NAME.local", () => finish({ typeAddress: true })));

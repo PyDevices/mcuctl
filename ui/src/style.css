@@ -956,6 +956,20 @@ a.mp-btn {
   letter-spacing: 0.04em;
 }
 
+.mp-device-row {
+  display: flex;
+  gap: 6px;
+}
+
+.mp-device-row .mp-device {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mp-device-forget {
+  flex: none;
+}
+
 .mp-btn.mp-device {
   justify-content: space-between;
   text-align: left;
