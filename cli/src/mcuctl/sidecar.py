@@ -21,6 +21,7 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -385,6 +386,82 @@ def _omip_land(first_removals, units, write, rename, remove, is_new, logs, remov
             skipped.append(unit["name"])
         logs.append(f"Not installed, for want of space: {', '.join(skipped)}. Free some space, or install less, and run it again")
     return skipped
+
+
+def _omip_remove_siblings(
+    target, units, skipped, record_names, read_record, write, rename, remove, present, logs,
+) -> None:
+    """Remove stale shared paths and recorded siblings of packages that stayed installed."""
+    from . import omip
+
+    landed = [unit for unit in units if unit["name"] not in skipped]
+    installed = {path for unit in landed for path in unit.get("files", ())}
+    shared_stale = {path for unit in landed for path in unit.get("shared_stale", ())}
+    for path in sorted(shared_stale - installed):
+        if present(path):
+            remove(path)
+
+    siblings = set()
+    for path in installed:
+        stem, ext = os.path.splitext(path)
+        if ext == ".mpy":
+            siblings.add(stem + ".py")
+        elif ext == ".py":
+            siblings.add(stem + ".mpy")
+    siblings.difference_update(installed)
+    if not siblings:
+        return
+
+    owned = set()
+    empty = []
+    pruned = []
+    for name in record_names():
+        # macOS can put AppleDouble sidecars beside records on CIRCUITPY.
+        if name.startswith("._") or name.endswith(".part"):
+            continue
+        path = omip.record_path(target, name)
+        try:
+            record = read_record(path)
+        except UnicodeDecodeError:
+            logs.append(f"Warning: ignoring {path}: invalid UTF-8")
+            continue
+        if record is None:
+            continue
+        version, files = record
+        superseded = siblings.intersection(files)
+        if not superseded:
+            continue
+        owned.update(superseded)
+        remaining = [file for file in files if file not in superseded]
+        if remaining:
+            pruned.append((path, omip.record_text(version, remaining).encode("utf-8")))
+        else:
+            empty.append(path)
+
+    # Keep the old records until their files are gone. A retry still knows
+    # who owns a sibling if staging a record or removing a file fails.
+    parts = []
+    try:
+        for path, data in pruned:
+            part = path + ".part"
+            parts.append((part, path))
+            write(part, data)
+        for path in sorted(owned):
+            if present(path):
+                remove(path)
+        for part, path in parts:
+            rename(part, path)
+        for path in empty:
+            remove(path)
+    finally:
+        for part, _ in parts:
+            with contextlib.suppress(Exception):
+                if present(part):
+                    remove(part)
+
+    for path in sorted(siblings - owned):
+        if path.endswith(".py") and present(path):
+            logs.append(f"Keeping {path}: it will load ahead of the newly installed .mpy")
 
 
 #: The board side of taking a failed put's temporary file off. mpremote's
@@ -4496,8 +4573,22 @@ print(repr(_out))
         from mpremote import mip as mp_mip
         from mpremote.transport import TransportError, TransportExecError
 
+        def board_path(path: str, cwd: str) -> str:
+            # Treat repeated leading slashes like the board filesystem does.
+            return posixpath.normpath("/" + posixpath.join(cwd, path).lstrip("/"))
+
+        target_path = board_path(resolved_target, "/")
+
+        def parse_record(data: Optional[bytes], cwd: str) -> Optional[tuple[str, list[str]]]:
+            if data is None:
+                return None
+            version, files = omip.parse_record(data.decode("utf-8"))
+            # Older on-board omip records can contain paths relative to its REPL.
+            return version, [board_path(file, cwd) for file in files]
+
         def op(t):
             t.exec("import sys")
+            cwd = t.eval("__import__('os').getcwd()")
             drive = None
             if circuitpython:
                 major = int(t.eval("sys.implementation.version[0]"))
@@ -4576,9 +4667,8 @@ print(repr(_out))
                         return None
                     raise
 
-            def read_record(path: str):
-                data = read(path)
-                return None if data is None else omip.parse_record(data.decode("utf-8"))
+            def read_record(path: str) -> Optional[tuple[str, list[str]]]:
+                return parse_record(read(board_path(path, cwd)), cwd)
 
             def exists(path: str, short: str) -> bool:
                 if drive is not None:
@@ -4624,8 +4714,12 @@ print(repr(_out))
                     # Many packages can need the same thing skipped: say so once.
                     if not (line.startswith("Skipping ") and line in logs):
                         logs.append(line)
-                planned_files.extend((plan.dest(f), f) for f in plan.files)
-                records.extend(omip.records(plan))
+                # Keep the plan's layout and compare paths in the same form as installed records.
+                planned_files.extend((board_path(plan.dest(f), cwd), f) for f in plan.files)
+                records.extend(
+                    (board_path(path, cwd), version, [board_path(file, cwd) for file in files])
+                    for path, version, files in omip.records(plan)
+                )
 
             asked = {names.get(spec.partition("@")[0], omip.record_name(spec.partition("@")[0])) for spec in specs}
             first_removals: list[str] = []
@@ -4644,14 +4738,19 @@ print(repr(_out))
             # what an earlier version had that this one doesn't is gone.
             units: list[dict[str, Any]] = []
             unit_of: dict[str, dict[str, Any]] = {}
+            claimed = {file for _, _, files in records for file in files}
             for path, version, files in records:
                 old = read_record(path)
                 name = path.rpartition("/")[2]
+                stale = [file for file in (old[1] if old else ()) if file not in files]
                 unit = {
                     "name": name,
                     "needs": requires.get(name, set()),
                     "writes": [],
-                    "stale": [f for f in (old[1] if old else ()) if f not in files],
+                    "files": files,
+                    "stale": [file for file in stale if file not in claimed],
+                    # Another package is taking over this exact path.
+                    "shared_stale": [file for file in stale if file in claimed],
                     "new": old is None,
                     "record": None if old == (version, files) else (path, omip.record_text(version, files).encode("utf-8")),
                 }
@@ -4709,11 +4808,18 @@ print(repr(_out))
                         pass
 
                 def room() -> tuple[int, int]:
-                    return _omip_remote_room(t, resolved_target)
+                    return _omip_remote_room(t, target_path)
 
                 skipped = _omip_land(
                     first_removals, units, write, rename, remove, lambda path: not present(path), logs,
                     remove_folder, room, asked,
+                )
+                folder = omip.record_path(target_path, "")
+                _omip_remove_siblings(
+                    target_path, units, skipped,
+                    lambda: [e.name for e in self._board_listdir(t, folder) if not e.st_mode & 0x4000]
+                    if present(folder) else [],
+                    read_record, write, rename, t.fs_rmfile, present, logs,
                 )
                 self._sync_remote_fs(t)
             else:
@@ -4728,12 +4834,12 @@ print(repr(_out))
                 "via": "serial" if drive is None else "circuitpy_msc",
                 "skipped": skipped,
                 "_drive": drive,
-                "_land": (first_removals, units, asked),
+                "_land": (first_removals, units, asked, cwd),
             }
 
         result = self.with_raw(self._transfer(op))
         drive = result.pop("_drive")
-        first_removals, units, asked = result.pop("_land")
+        first_removals, units, asked, cwd = result.pop("_land")
         if drive is not None:
             # Written by the computer, once the board is back at its REPL.
             logs = _OmipLog([result["output"]] if result["output"] else [])
@@ -4763,7 +4869,7 @@ print(repr(_out))
 
             def room() -> tuple[int, int]:
                 # The computer's view of the drive; FAT's clusters stand in for blocks.
-                path = map_circuitpy_remote_path(drive, resolved_target)
+                path = map_circuitpy_remote_path(drive, target_path)
                 while True:
                     try:
                         return shutil.disk_usage(path).free, 512
@@ -4775,6 +4881,20 @@ print(repr(_out))
             result["skipped"] = _omip_land(
                 first_removals, units, write, rename, remove,
                 lambda path: not map_circuitpy_remote_path(drive, path).exists(), logs, remove_folder, room, asked,
+            )
+            records_folder = map_circuitpy_remote_path(drive, target_path) / omip.RECORDS
+
+            def read_record(path: str) -> Optional[tuple[str, list[str]]]:
+                host = map_circuitpy_remote_path(drive, path)
+                return parse_record(host.read_bytes(), cwd) if host.is_file() else None
+
+            def present(path: str) -> bool:
+                return map_circuitpy_remote_path(drive, path).exists()
+
+            _omip_remove_siblings(
+                target_path, units, result["skipped"],
+                lambda: [p.name for p in records_folder.iterdir() if p.is_file()] if records_folder.is_dir() else [],
+                read_record, write, rename, remove, present, logs,
             )
             result["output"] = "\n".join(logs)
         for spec in specs:
