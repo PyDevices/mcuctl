@@ -345,9 +345,10 @@ def _object_repr_from_ids(small: tuple, qstrs: tuple) -> Optional[str]:
     elif small == (1, 5, 9):
         if all((value & 7) == 3 for value in qstrs):
             return "B"
-    elif small == ((1 << 48) | 1, (1 << 48) | 3, (1 << 48) | 5):
-        if all((value >> 48) == 2 and (value & 1) == 1 for value in qstrs):
-            return "D"
+    elif small == ((1 << 48) | 1, (1 << 48) | 3, (1 << 48) | 5) and all(
+        (value >> 48) == 2 and (value & 1) == 1 for value in qstrs
+    ):
+        return "D"
     return None
 
 
@@ -377,7 +378,8 @@ def _object_repr_from_identity(identity: object) -> Optional[str]:
 def pick_native(plan: Plan, spec: str, native: dict, hashes: list, urls: list, needed: bool = False) -> tuple[list, list]:
     """The files to install of a package with native builds: the build that fits the board, or its Python files.
 
-    ``native`` is the package JSON's ``{".mpy version": {"architecture": {"representation": hashes}}}``.
+    ``native`` is the package JSON's ``native_v2`` map, shaped as
+    ``{".mpy version": {"architecture": {"representation": hashes}}}``.
     An ARM board loads a build for any ARM architecture from armv6m up to its
     own, as MicroPython does. ``needed`` says another package needs ``spec``:
     one with no build that fits and no Python is then skipped, as what needs it

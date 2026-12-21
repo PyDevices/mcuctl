@@ -4674,14 +4674,11 @@ print(repr(_out))
                 major = None
                 # The .mpy version, and the architecture of native code the board loads.
                 board_mpy = int(t.eval("getattr(sys.implementation, '_mpy', 0)") or 0)
-                try:
-                    identity = t.eval(
-                        "(sys.implementation.version, sys.version, (id(0), id(1), id(2)),"
-                        " (id('__name__'), id('__main__')))"
-                    )
-                    object_repr = omip._object_repr_from_identity(identity)
-                except Exception:
-                    object_repr = None
+                identity = t.eval(
+                    "(sys.implementation.version, sys.version, (id(0), id(1), id(2)),"
+                    " (id('__name__'), id('__main__')))"
+                )
+                object_repr = omip._object_repr_from_identity(identity)
                 mpy_version = board_mpy & 0xFF if mpy else None
                 channel = omip.channel_for(interpreter, mpy, mpy_version=mpy_version)
             # What the firmware has frozen in isn't copied, as omip on the board
