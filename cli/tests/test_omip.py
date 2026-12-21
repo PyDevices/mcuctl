@@ -684,9 +684,11 @@ class Records(Base):
                 raise OSError(errno.ENOSPC, "No space left on device")
             write(path, data, **kwargs)
 
-        with mock.patch.object(self.board, "fs_writefile", fill_during_record_write):
-            with self.assertRaises(OSError):
-                self.session.omip_install(["stock"])
+        with (
+            mock.patch.object(self.board, "fs_writefile", fill_during_record_write),
+            self.assertRaises(OSError),
+        ):
+            self.session.omip_install(["stock"])
 
         self.assertEqual(self.on_board()["/lib/spibus.py"], b"old spibus")
         self.assertEqual(self.records()["old"], ["1.0", "/lib/spibus.py", "/lib/keep.py"])
