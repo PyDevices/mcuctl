@@ -1,3 +1,7 @@
+## v0.3.1rc15 (2026-12-21)
+
+- Desktop app: forget a remembered Wi-Fi board from the Connect list (#383)
+
 ## v0.3.1rc14 (2026-12-21)
 
 - WSL: retry the Windows sidecar on init’s interop socket (#380)
