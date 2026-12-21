@@ -416,10 +416,15 @@ def _omip_remove_siblings(
     empty = []
     pruned = []
     for name in record_names():
-        if name.endswith(".part"):
+        # macOS can put AppleDouble sidecars beside records on CIRCUITPY.
+        if name.startswith("._") or name.endswith(".part"):
             continue
         path = omip.record_path(target, name)
-        record = read_record(path)
+        try:
+            record = read_record(path)
+        except UnicodeDecodeError:
+            logs.append(f"Warning: ignoring {path}: invalid UTF-8")
+            continue
         if record is None:
             continue
         version, files = record

@@ -252,6 +252,30 @@ class Base(unittest.TestCase):
         return {p.name: p.read_text().splitlines() for p in sorted(folder.glob("*"))}
 
 
+    def assert_install_ignores_unreadable_records(self, channel: str):
+        add_package(self.ours_root, channel, "stock", {"spibus.mpy": b"stock bus"})
+        lib = self.board_root / "lib"
+        records = lib / omip.RECORDS
+        records.mkdir(parents=True)
+        sidecar = records / "._one"
+        apple_double = b"\x00\x05\x16\x07\x00\x02\x00\x00\xff"
+        sidecar.write_bytes(apple_double)
+        damaged = records / "gone"
+        damaged_bytes = b"1.0\n\xff\xff"
+        damaged.write_bytes(damaged_bytes)
+        (lib / "spibus.py").write_bytes(b"user bus")
+
+        result = self.session.omip_install(["stock"])
+
+        self.assertEqual(result["skipped"], [])
+        self.assertEqual(self.on_board(), {"/lib/spibus.mpy": b"stock bus", "/lib/spibus.py": b"user bus"})
+        self.assertEqual(sidecar.read_bytes(), apple_double)
+        self.assertEqual(damaged.read_bytes(), damaged_bytes)
+        self.assertNotIn("._one", result["output"])
+        self.assertIn("Warning: ignoring /lib/.omip-installed/gone: invalid UTF-8", result["output"])
+        self.assertIn("Keeping /lib/spibus.py: it will load ahead of the newly installed .mpy", result["output"])
+
+
 class HostWalk(Base):
     def test_a_package_brings_its_deps_and_what_it_names_upstream(self):
         result = self.session.omip_install(["ourble"])
@@ -645,6 +669,20 @@ class Records(Base):
             "i80bus": ["1.0", "/lib/i80bus.py"],
             "stock": ["1.0", "/lib/keep.py"],
         })
+
+    def test_a_serial_install_ignores_unreadable_records_of_other_packages(self):
+        self.assert_install_ignores_unreadable_records("6")
+
+    def test_a_damaged_record_for_the_package_being_installed_still_fails(self):
+        add_package(self.ours_root, "6", "stock", {"spibus.mpy": b"stock bus"})
+        records = self.board_root / "lib" / omip.RECORDS
+        records.mkdir(parents=True)
+        (records / "stock").write_bytes(b"1.0\n\xff\xff")
+
+        with self.assertRaises(UnicodeDecodeError):
+            self.session.omip_install(["stock"])
+
+        self.assertEqual(self.on_board(), {})
 
     def test_unrecorded_source_survives_with_a_warning_on_reinstall(self):
         add_package(self.ours_root, "6", "stock", {"spibus.mpy": b"new spibus"})
@@ -1127,6 +1165,11 @@ class CircuitPython(Base):
             landed = sorted(p.relative_to(drive).as_posix() for p in Path(drive).rglob("*.py"))
         self.assertEqual(landed, [])
         self.assertEqual(result["skipped"], ["big", "suite", "small", "after"])
+
+    def test_a_drive_install_ignores_unreadable_records_of_other_packages(self):
+        self.board.readonly = True
+        self.session._circuitpy_msc_root = lambda: self.board_root
+        self.assert_install_ignores_unreadable_records("11.x")
 
     def test_a_replacement_on_the_drive_prunes_the_old_record(self):
         add_package(self.ours_root, "11.x", "old", {"spibus.py": b"old spibus", "keep.py": b"keep"})
