@@ -280,150 +280,198 @@ def _omip_room_needed(unit: dict[str, Any], block: int) -> int:
     return sum((-(-size // block) + 1) * block for size in sizes)
 
 
-def _omip_land(first_removals, units, write, rename, remove, is_new, logs, remove_folder=None, room=None, asked=()) -> list[str]:
-    """Put omip's planned files on the board, a package at a time, and return the packages skipped.
-
-    The packages a package needs land before it. A package that doesn't fit
-    is skipped, with a message, and the files and folders it added are taken
-    off again so the space goes to the ones after it. ``room()``, when given,
-    says the bytes free and the drive's block size, and a package that
-    clearly won't fit is skipped before a file of it is written: a drive
-    filled to the last block can take minutes to answer a write.
-
-    A package that needs one that was skipped is skipped too, before a file
-    of it is written: it couldn't run without it. And a package new to the
-    board that was only there for skipped ones, not one of ``asked`` (the
-    names of the packages asked for) nor needed by one that landed, comes
-    off again. A file it replaces lands under a temporary name first, so one
-    that doesn't fit leaves the old file as it was.
-    """
-    for path in first_removals:
-        remove(path)
+def _omip_land(
+    first_removals, units, write, rename, remove, present, logs, remove_folder, room, asked,
+    target, record_names, read_record,
+) -> list[str]:
+    """Stage package files and ownership records before publishing either."""
     skipped: list[str] = []
-    landed: list[dict[str, Any]] = []
-    folders_there: set[str] = {"", "/"}
+    ordered = _omip_in_order(units)
+    package_parts: dict[int, list[tuple[str, str]]] = {}
+    owner_parts: list[tuple[str, str]] = []
+    folders_there = {"", "/"}
+    new_folders: list[str] = []
+    destinations = {path for unit in units for path, _ in unit["writes"]}
+    destinations.update(unit["record"][0] for unit in units if unit["record"] is not None)
 
-    def take_off(added: list[str], new_folders: list[str]) -> None:
-        for dest in added:
-            remove(dest)
-        if remove_folder is not None:
-            for folder in reversed(new_folders):
-                remove_folder(folder)
-                folders_there.discard(folder)
+    def stage(parts: list[tuple[str, str]], dest: str, data: bytes) -> None:
+        part = dest + ".part"
+        while part in destinations or present(part):
+            part += ".part"
+        folder = dest.rpartition("/")[0]
+        parents: list[str] = []
+        while folder not in folders_there:
+            parents.append(folder)
+            folder = folder.rpartition("/")[0]
+        for folder in reversed(parents):
+            if not present(folder):
+                new_folders.append(folder)
+            folders_there.add(folder)
+        parts.append((part, dest))
+        write(part, data)
 
-    for unit in _omip_in_order(units):
+    def discard(parts: list[tuple[str, str]]) -> None:
+        for part, _ in parts:
+            with contextlib.suppress(Exception):
+                if present(part):
+                    remove(part)
+        parts.clear()
+
+    def skip_missing(unit: dict[str, Any]) -> bool:
         missing = sorted(name for name in unit.get("needs", ()) if name in skipped)
-        if missing:
-            skipped.append(unit["name"])
-            logs.append(f"Skipping {unit['name']}: it needs {', '.join(missing)}, which didn't fit")
-            continue
-        if room is not None and (unit["writes"] or unit["record"] is not None):
-            free, block = room()
-            need = _omip_room_needed(unit, block)
-            if need > free:
+        if not missing:
+            return False
+        skipped.append(unit["name"])
+        logs.append(f"Skipping {unit['name']}: it needs {', '.join(missing)}, which didn't fit")
+        return True
+
+    def staged_units() -> list[dict[str, Any]]:
+        # Ownership staging can skip a dependency after its callers were staged.
+        previous = -1
+        while len(skipped) != previous:
+            previous = len(skipped)
+            for unit in ordered:
+                if unit["name"] not in skipped:
+                    skip_missing(unit)
+        active = [unit for unit in ordered if unit["name"] not in skipped]
+        if skipped:
+            by_name = {unit["name"]: unit for unit in active}
+            keep: set[str] = set()
+            wanted = [unit["name"] for unit in active if unit["name"] in asked or not unit.get("new")]
+            while wanted:
+                name = wanted.pop()
+                if name in keep:
+                    continue
+                keep.add(name)
+                if name in by_name:
+                    wanted.extend(by_name[name].get("needs", ()))
+            for unit in reversed(active):
+                if unit["name"] not in keep and unit.get("new") and unit["record"] is not None:
+                    logs.append(f"Removing {unit['name']}: it was there only for {', '.join(skipped)}")
+                    skipped.append(unit["name"])
+            active = [unit for unit in active if unit["name"] not in skipped]
+        for unit in ordered:
+            if unit["name"] in skipped and id(unit) in package_parts:
+                discard(package_parts.pop(id(unit)))
+        return active
+
+    try:
+        for unit in ordered:
+            if skip_missing(unit):
+                continue
+            if unit["writes"] or unit["record"] is not None:
+                free, block = room()
+                need = _omip_room_needed(unit, block)
+                if need > free:
+                    skipped.append(unit["name"])
+                    logs.append(f"Skipping {unit['name']}: the drive is full (it needs {need // 1024} KB, {free // 1024} KB free)")
+                    continue
+            parts: list[tuple[str, str]] = []
+            package_parts[id(unit)] = parts
+            first_folder = len(new_folders)
+            try:
+                for dest, data in unit["writes"]:
+                    stage(parts, dest, data)
+                if unit["record"] is not None:
+                    stage(parts, *unit["record"])
+            except Exception as exc:
+                if not _omip_drive_full(exc):
+                    raise
+                discard(parts)
+                for folder in reversed(new_folders[first_folder:]):
+                    remove_folder(folder)
+                    folders_there.discard(folder)
+                del new_folders[first_folder:]
                 skipped.append(unit["name"])
-                logs.append(f"Skipping {unit['name']}: the drive is full (it needs {need // 1024} KB, {free // 1024} KB free)")
-                continue
-        added: list[str] = []
-        new_folders: list[str] = []
+                logs.append(f"Skipping {unit['name']}: the drive is full")
 
-        def note_folders(dest: str, new_folders: list[str] = new_folders) -> None:
-            folder = dest.rpartition("/")[0]
-            parents: list[str] = []
-            while folder not in folders_there:
-                parents.append(folder)
-                folder = folder.rpartition("/")[0]
-            for folder in reversed(parents):
-                if is_new(folder):
-                    new_folders.append(folder)
-                folders_there.add(folder)
+        while True:
+            active = staged_units()
+            installed = {path for unit in active for path in unit.get("files", ())}
+            siblings, owned, empty, pruned = _omip_sibling_records(
+                target, active, installed, record_names, read_record, logs,
+            )
+            for path, data, superseded in pruned:
+                try:
+                    stage(owner_parts, path, data)
+                except Exception as exc:
+                    if not _omip_drive_full(exc):
+                        raise
+                    discard(owner_parts)
+                    for unit in active:
+                        if any(_omip_sibling(file) in superseded for file in unit.get("files", ())):
+                            skipped.append(unit["name"])
+                            logs.append(f"Skipping {unit['name']}: the drive is full while staging {path}")
+                    break
+            else:
+                break
 
-        try:
-            for dest, data in unit["writes"]:
-                if is_new(dest):
-                    note_folders(dest)
-                    added.append(dest)
-                    write(dest, data)
-                else:
-                    added.append(dest + ".part")
-                    write(dest + ".part", data)
-                    rename(dest + ".part", dest)
-                    added.pop()
-            if unit["record"] is not None:
-                note_folders(unit["record"][0])
-                if is_new(unit["record"][0]):
-                    added.append(unit["record"][0])
-                write(*unit["record"])
-        except Exception as e:
-            if not _omip_drive_full(e):
-                raise
-            take_off(added, new_folders)
-            skipped.append(unit["name"])
-            logs.append(f"Skipping {unit['name']}: the drive is full")
-            continue
-        for path in unit["stale"]:
+        if first_removals and "/main.py" in installed:
+            logs.append("Removing /code.py: CircuitPython's default, which would run ahead of /main.py")
+            for path in first_removals:
+                remove(path)
+        for unit in active:
+            parts = package_parts[id(unit)]
+            for part, path in parts:
+                rename(part, path)
+            parts.clear()
+        # Keep the sibling ownership records until those files are gone, so
+        # an interrupted removal can be retried using the same records.
+        stale = {path for unit in active for path in unit["stale"] + unit.get("shared_stale", [])}
+        for path in sorted((stale - installed) | owned):
+            if present(path):
+                remove(path)
+        for part, path in owner_parts:
+            rename(part, path)
+        owner_parts.clear()
+        for path in empty:
             remove(path)
-        landed.append({"unit": unit, "added": added, "new_folders": new_folders})
+        for path in sorted(siblings - owned):
+            if path.endswith(".py") and present(path):
+                logs.append(f"Keeping {path}: it will load ahead of the newly installed .mpy")
+    finally:
+        discard(owner_parts)
+        for parts in package_parts.values():
+            discard(parts)
+        for folder in reversed(new_folders):
+            remove_folder(folder)
     if skipped:
-        # What was put on only for the packages that were skipped comes off again.
-        by_name = {item["unit"]["name"]: item for item in landed}
-        keep: set[str] = set()
-        wanted = [item["unit"]["name"] for item in landed if item["unit"]["name"] in asked or not item["unit"].get("new")]
-        while wanted:
-            name = wanted.pop()
-            if name in keep:
-                continue
-            keep.add(name)
-            item = by_name.get(name)
-            if item is not None:
-                wanted.extend(item["unit"].get("needs", ()))
-        for item in reversed(landed):
-            unit = item["unit"]
-            if unit["name"] in keep or not unit.get("new") or unit["record"] is None:
-                continue
-            logs.append(f"Removing {unit['name']}: it was there only for {', '.join(skipped)}")
-            take_off(item["added"], item["new_folders"])
-            skipped.append(unit["name"])
         logs.append(f"Not installed, for want of space: {', '.join(skipped)}. Free some space, or install less, and run it again")
     return skipped
 
 
-def _omip_remove_siblings(
-    target, units, skipped, record_names, read_record, write, rename, remove, present, logs,
-) -> None:
-    """Remove stale shared paths and recorded siblings of packages that stayed installed."""
+def _omip_sibling(path: str) -> Optional[str]:
+    stem, ext = posixpath.splitext(path)
+    if ext == ".mpy":
+        return stem + ".py"
+    if ext == ".py":
+        return stem + ".mpy"
+    return None
+
+
+def _omip_sibling_records(target, units, installed, record_names, read_record, logs):
+    """Find recorded siblings and the changes their owners' records need."""
     from . import omip
 
-    landed = [unit for unit in units if unit["name"] not in skipped]
-    installed = {path for unit in landed for path in unit.get("files", ())}
-    shared_stale = {path for unit in landed for path in unit.get("shared_stale", ())}
-    for path in sorted(shared_stale - installed):
-        if present(path):
-            remove(path)
-
-    siblings = set()
-    for path in installed:
-        stem, ext = os.path.splitext(path)
-        if ext == ".mpy":
-            siblings.add(stem + ".py")
-        elif ext == ".py":
-            siblings.add(stem + ".mpy")
-    siblings.difference_update(installed)
-    if not siblings:
-        return
-
+    siblings = {_omip_sibling(path) for path in installed} - installed - {None}
     owned = set()
     empty = []
     pruned = []
-    for name in record_names():
+    if not siblings:
+        return siblings, owned, empty, pruned
+
+    replacing = {unit["name"] for unit in units if "files" in unit}
+    for name in sorted(record_names()):
         # macOS can put AppleDouble sidecars beside records on CIRCUITPY.
-        if name.startswith("._") or name.endswith(".part"):
+        if name in replacing or name.startswith("._") or name.endswith(".part"):
             continue
         path = omip.record_path(target, name)
         try:
             record = read_record(path)
         except UnicodeDecodeError:
-            logs.append(f"Warning: ignoring {path}: invalid UTF-8")
+            warning = f"Warning: ignoring {path}: invalid UTF-8"
+            if warning not in logs:
+                logs.append(warning)
             continue
         if record is None:
             continue
@@ -434,34 +482,10 @@ def _omip_remove_siblings(
         owned.update(superseded)
         remaining = [file for file in files if file not in superseded]
         if remaining:
-            pruned.append((path, omip.record_text(version, remaining).encode("utf-8")))
+            pruned.append((path, omip.record_text(version, remaining).encode("utf-8"), superseded))
         else:
             empty.append(path)
-
-    # Keep the old records until their files are gone. A retry still knows
-    # who owns a sibling if staging a record or removing a file fails.
-    parts = []
-    try:
-        for path, data in pruned:
-            part = path + ".part"
-            parts.append((part, path))
-            write(part, data)
-        for path in sorted(owned):
-            if present(path):
-                remove(path)
-        for part, path in parts:
-            rename(part, path)
-        for path in empty:
-            remove(path)
-    finally:
-        for part, _ in parts:
-            with contextlib.suppress(Exception):
-                if present(part):
-                    remove(part)
-
-    for path in sorted(siblings - owned):
-        if path.endswith(".py") and present(path):
-            logs.append(f"Keeping {path}: it will load ahead of the newly installed .mpy")
+    return siblings, owned, empty, pruned
 
 
 #: The board side of taking a failed put's temporary file off. mpremote's
@@ -4731,11 +4755,9 @@ print(repr(_out))
                         "CircuitPython wrote. Move it or remove it, then install again"
                     )
                 if code is not None:
-                    logs.append("Removing /code.py: CircuitPython's default, which would run ahead of /main.py")
                     first_removals.append("/code.py")
 
-            # Each package lands as a unit: its files, then its record, after
-            # what an earlier version had that this one doesn't is gone.
+            # Group each package's files with its record so they can be skipped together.
             units: list[dict[str, Any]] = []
             unit_of: dict[str, dict[str, Any]] = {}
             claimed = {file for _, _, files in records for file in files}
@@ -4779,6 +4801,8 @@ print(repr(_out))
                         make_folders(dest)
                         t.fs_writefile(dest, data, progress_callback=_progress_notifier(dest))
                     except (OSError, TransportError) as e:
+                        with contextlib.suppress(Exception):
+                            t.exec("try:\n f.close()\nexcept Exception:\n pass")
                         output = getattr(e, "error_output", "")
                         # FAT can report a full drive as permission denied.
                         if "[Errno 13]" in output or getattr(e, "errno", None) == errno.EACCES:
@@ -4792,12 +4816,6 @@ print(repr(_out))
                                 raise OSError(errno.ENOSPC, f"No space left on device for {dest}") from e
                         raise
 
-                def remove(path: str) -> None:
-                    try:
-                        t.fs_rmfile(path)
-                    except Exception:
-                        pass
-
                 def rename(src: str, dest: str) -> None:
                     t.exec(f"import os\nos.rename({src!r}, {dest!r})")
 
@@ -4810,16 +4828,13 @@ print(repr(_out))
                 def room() -> tuple[int, int]:
                     return _omip_remote_room(t, target_path)
 
-                skipped = _omip_land(
-                    first_removals, units, write, rename, remove, lambda path: not present(path), logs,
-                    remove_folder, room, asked,
-                )
                 folder = omip.record_path(target_path, "")
-                _omip_remove_siblings(
-                    target_path, units, skipped,
+                skipped = _omip_land(
+                    first_removals, units, write, rename, t.fs_rmfile, present, logs, remove_folder, room, asked,
+                    target_path,
                     lambda: [e.name for e in self._board_listdir(t, folder) if not e.st_mode & 0x4000]
                     if present(folder) else [],
-                    read_record, write, rename, t.fs_rmfile, present, logs,
+                    read_record,
                 )
                 self._sync_remote_fs(t)
             else:
@@ -4837,12 +4852,9 @@ print(repr(_out))
                 "_land": (first_removals, units, asked, cwd),
             }
 
-        result = self.with_raw(self._transfer(op))
-        drive = result.pop("_drive")
-        first_removals, units, asked, cwd = result.pop("_land")
-        if drive is not None:
+        def land_on_drive(drive, first_removals, units, asked, cwd, output):
             # Written by the computer, once the board is back at its REPL.
-            logs = _OmipLog([result["output"]] if result["output"] else [])
+            logs = _OmipLog([output] if output else [])
 
             def write(dest: str, data: bytes) -> None:
                 host = map_circuitpy_remote_path(drive, dest)
@@ -4878,10 +4890,6 @@ print(repr(_out))
                             raise
                         path = path.parent
 
-            result["skipped"] = _omip_land(
-                first_removals, units, write, rename, remove,
-                lambda path: not map_circuitpy_remote_path(drive, path).exists(), logs, remove_folder, room, asked,
-            )
             records_folder = map_circuitpy_remote_path(drive, target_path) / omip.RECORDS
 
             def read_record(path: str) -> Optional[tuple[str, list[str]]]:
@@ -4891,12 +4899,21 @@ print(repr(_out))
             def present(path: str) -> bool:
                 return map_circuitpy_remote_path(drive, path).exists()
 
-            _omip_remove_siblings(
-                target_path, units, result["skipped"],
+            skipped = _omip_land(
+                first_removals, units, write, rename, remove, present, logs, remove_folder, room, asked,
+                target_path,
                 lambda: [p.name for p in records_folder.iterdir() if p.is_file()] if records_folder.is_dir() else [],
-                read_record, write, rename, remove, present, logs,
+                read_record,
             )
-            result["output"] = "\n".join(logs)
+            return skipped, "\n".join(logs)
+
+        # Keep the drive's planning and filesystem writes in the same session lock.
+        with self._lock:
+            result = self.with_raw(self._transfer(op))
+            drive = result.pop("_drive")
+            land = result.pop("_land")
+            if drive is not None:
+                result["skipped"], result["output"] = land_on_drive(drive, *land, result["output"])
         for spec in specs:
             _notify("mip_progress", {"package": spec, "target": resolved_target, "phase": "done"})
         return result
