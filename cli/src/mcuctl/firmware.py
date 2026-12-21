@@ -899,6 +899,115 @@ def esp32_image_family(artifact: Path) -> str:
     return _MCU_BY_IMAGE_CHIP_ID.get(int.from_bytes(head[12:14], "little"), "")
 
 
+# The extended header after an image's 8-byte common header (esp_app_format.h):
+# byte 14 is the legacy minimum revision (a major version), bytes 15-16 and
+# 17-18 the minimum and maximum revision as major * 100 + minor. 0xFFFF is
+# "no maximum".
+_NO_MAX_REVISION = 0xFFFF
+
+
+def esp32_image_revision_range(artifact: Path) -> Optional[tuple[int, int]]:
+    """The chip revisions an ESP image will run on, from its first header, as
+    ``(lowest, highest)`` in esptool's major * 100 + minor form.
+
+    None when the file isn't an image or the image accepts every revision.
+    The fields are read the way esptool decides between them: an image built
+    before the full fields existed (maximum 0) carries only a minimum major
+    version. An ESP32-C3's legacy field is a minor version, which a range
+    can't hold, so that one case is left to esptool.
+    """
+    try:
+        with open(artifact, "rb") as f:
+            head = f.read(19)
+    except OSError:
+        return None
+    if len(head) < 19 or head[0] != 0xE9:
+        return None
+    legacy = head[14]
+    lowest = int.from_bytes(head[15:17], "little")
+    highest = int.from_bytes(head[17:19], "little")
+    if highest == 0 or (highest == _NO_MAX_REVISION and lowest == 0 and legacy):
+        if not legacy or esp32_image_family(artifact) == "esp32c3":
+            return None
+        lowest, highest = legacy * 100, _NO_MAX_REVISION
+    if lowest == 0 and highest == _NO_MAX_REVISION:
+        return None
+    return lowest, highest
+
+
+def parse_esptool_chip_revision(text: str) -> Optional[int]:
+    """The chip revision esptool printed on connecting, as major * 100 + minor.
+
+    esptool v5 prints "Chip type:  ESP32-P4 (revision v3.0)", v4 "Chip is
+    ESP32-P4 (revision v3.0)"; None when neither is there.
+    """
+    m = re.search(
+        r"Chip (?:is|type:)\s+[^\n]*?\(revision v?(\d+)(?:\.(\d+))?\)", text
+    )
+    if not m:
+        return None
+    return int(m.group(1)) * 100 + int(m.group(2) or 0)
+
+
+def _revision_text(rev: int) -> str:
+    return f"v{rev // 100}.{rev % 100}"
+
+
+def _chip_label(family: str) -> str:
+    return "ESP32-" + family[5:].upper() if family[5:] else "ESP32"
+
+
+# A MicroPython download's name: BOARD[-VARIANT]-YYYYMMDD-vVERSION.bin
+_DOWNLOAD_NAME = re.compile(
+    r"^(?P<board>[A-Z0-9_]+?)(?:-(?P<variant>[A-Z0-9_]+))?-\d{8}-v(?P<version>[^-]+?)\.bin$"
+)
+
+
+def _revision_mismatch_hint(artifact: Path, family: str, chip_rev: int) -> str:
+    """What to flash instead. MicroPython names its P4 builds for chips
+    before v3.0 PRE_REV3, so a chip before v3.0 refused a download without
+    that name has a twin to name. The other way round there isn't one: the
+    builds without PRE_REV3 have stopped at v1.99 too (1.29.0), so a v3.0
+    chip gets the general advice."""
+    general = (
+        f"Flash an image built for chip revision {_revision_text(chip_rev)}: "
+        "`esptool image-info FILE` shows the range an image accepts."
+    )
+    m = _DOWNLOAD_NAME.match(artifact.name)
+    if family != "esp32p4" or chip_rev >= 300 or not m:
+        return general
+    variant = m.group("variant") or ""
+    if variant == "PRE_REV3" or variant.startswith("PRE_REV3_"):
+        return general
+    other = "PRE_REV3_" + variant if variant else "PRE_REV3"
+    command = (
+        f"mcuctl firmware download --board {m.group('board')} "
+        f"--variant {other} --version {m.group('version')}"
+    )
+    return f"Try `{command}`, the variant MicroPython builds for chips before v3.0. {general}"
+
+
+def esp32_revision_mismatch(
+    artifact: Path, family: str, chip_rev: int, revisions: tuple[int, int]
+) -> Optional[str]:
+    """Why ``artifact`` can't go on a chip at ``chip_rev``, or None if it can."""
+    lowest, highest = revisions
+    if lowest <= chip_rev <= highest:
+        return None
+    if highest == _NO_MAX_REVISION:
+        accepts = f"revision {_revision_text(lowest)} or later"
+    elif lowest == 0:
+        accepts = f"revision {_revision_text(highest)} or earlier"
+    else:
+        accepts = f"revisions {_revision_text(lowest)} to {_revision_text(highest)}"
+    return (
+        f"This {_chip_label(family)} is chip revision {_revision_text(chip_rev)}, "
+        f"and {artifact.name} is built for chip {accepts}, so nothing was "
+        "written: the board would not boot it. "
+        + _revision_mismatch_hint(artifact, family, chip_rev)
+    )
+
+
 def esp32_flash_offset_for_family(family: str) -> str:
     """Bootloader offset from an MCU family string (board.json's ``mcu``)."""
     mcu = (family or "").lower().replace("-", "")
@@ -1220,8 +1329,19 @@ def _esptool_reset_mode(value: str, default: str) -> str:
     return v or default
 
 
+def _preflight_resets(device: str, s2_rom_usb: bool) -> list[list[str]]:
+    """The esptool ``--before`` choices a read ahead of a flash tries, in order;
+    `_read_device_partition_table` says why."""
+    if s2_rom_usb:
+        return [["--no-stub", "--before", "no-reset"]]
+    if is_socket_url(device):
+        return [["--before", "no-reset"]]
+    return [["--before", "default-reset"], ["--before", "no-reset"]]
+
+
 def _read_device_partition_table(
-    base: list[str], nbytes: int, s2_rom_usb: bool = False
+    base: list[str], nbytes: int, s2_rom_usb: bool = False,
+    output: Optional[list[str]] = None,
 ) -> Optional[bytes]:
     """Read the on-device partition-table region, or None if it can't be read.
 
@@ -1237,18 +1357,15 @@ def _read_device_partition_table(
     An ESP32-S2 on its ROM's USB port is read once, without the flasher stub:
     leaving the stub restarts the chip, which strands it (see
     ``_ESP32S2_ROM_USB``).
+
+    Each try's esptool output is appended to ``output`` when one is given: it
+    names the chip and its revision, which the flash checks the image against.
     """
     import tempfile
     tmp = Path(tempfile.gettempdir()) / f"mcuctl_pt_{os.getpid()}.bin"
     device = base[base.index("-p") + 1] if "-p" in base else ""
     out_arg = _wslpath_w(str(tmp)) if _windows_esptool(device) else str(tmp)
-    if s2_rom_usb:
-        tries = [["--no-stub", "--before", "no-reset"]]
-    elif is_socket_url(device):
-        tries = [["--before", "no-reset"]]
-    else:
-        tries = [["--before", "default-reset"], ["--before", "no-reset"]]
-    for before in tries:
+    for before in _preflight_resets(device, s2_rom_usb):
         cmd = base + before + [
             "--after",
             "no-reset",
@@ -1261,6 +1378,8 @@ def _read_device_partition_table(
             r = subprocess.run(
                 cmd, capture_output=True, text=True, timeout=60, **_no_window_kwargs()
             )
+            if output is not None:
+                output.append((r.stdout or "") + (r.stderr or ""))
             if r.returncode == 0 and tmp.is_file():
                 return tmp.read_bytes()
         except Exception:
@@ -1270,6 +1389,25 @@ def _read_device_partition_table(
                 tmp.unlink()
             except Exception:
                 pass
+    return None
+
+
+def _read_chip_revision(base: list[str], s2_rom_usb: bool = False) -> Optional[int]:
+    """Ask esptool for the chip's revision, leaving the chip in its ROM loader
+    for the flash that follows. Only for a flash that reads nothing else from
+    the device first: one that does takes the revision from that read."""
+    device = base[base.index("-p") + 1] if "-p" in base else ""
+    for before in _preflight_resets(device, s2_rom_usb):
+        cmd = base + before + ["--after", "no-reset", "chip-id"]
+        try:
+            r = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=60, **_no_window_kwargs()
+            )
+        except Exception:
+            continue
+        rev = parse_esptool_chip_revision((r.stdout or "") + (r.stderr or ""))
+        if rev is not None:
+            return rev
     return None
 
 
@@ -1294,7 +1432,8 @@ def _expected_partition_table(artifact: Path, offset: Any = 0) -> tuple[Optional
 
 
 def _esp32_layout_check(
-    base: list[str], artifact: Path, offset: Any = 0, s2_rom_usb: bool = False
+    base: list[str], artifact: Path, offset: Any = 0, s2_rom_usb: bool = False,
+    output: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Compare the device's partition table with the one about to be flashed.
 
@@ -1308,7 +1447,7 @@ def _esp32_layout_check(
             "determined": False,
             "reason": "no partition table in the image or beside it",
         }
-    got_blob = _read_device_partition_table(base, len(want_blob), s2_rom_usb)
+    got_blob = _read_device_partition_table(base, len(want_blob), s2_rom_usb, output)
     if got_blob is None:
         return {"determined": False, "reason": "could not read the device's table"}
     want = parse_partition_table(want_blob)
@@ -1504,10 +1643,37 @@ def flash_esp32(ns: argparse.Namespace, mp: Optional[Path], artifact: Path) -> N
             "without resetting it first, then a watchdog reset to boot it"
         )
     erase = getattr(ns, "erase", False)
+    seen: list[str] = []
+    check: dict[str, Any] = {}
+    if not erase:
+        check = _esp32_layout_check(base, artifact, offset, s2_rom_usb, output=seen)
+    # esptool writes an image built for other chip revisions with no more than
+    # a note unless it goes at the bootloader offset, and the board then
+    # doesn't boot (mcuctl#392). The layout read above already
+    # connected, so its output names the revision; only a flash that skipped
+    # it asks esptool once more. This comes before the layout verdict, which
+    # may ask for an erase that would be wasted on the wrong image.
+    revisions = esp32_image_revision_range(artifact)
+    if revisions:
+        chip_rev = parse_esptool_chip_revision("".join(seen))
+        if chip_rev is None:
+            chip_rev = _read_chip_revision(base, s2_rom_usb)
+        if chip_rev is None:
+            emit_log(
+                "[mcuctl] could not read the chip revision, so the image's "
+                "revision range was not checked"
+            )
+        else:
+            wrong_revision = esp32_revision_mismatch(artifact, chip, chip_rev, revisions)
+            if wrong_revision:
+                emit_result(False, error=wrong_revision)
+                return
+            emit_log(
+                f"[mcuctl] chip revision {_revision_text(chip_rev)} is one the image accepts"
+            )
     if not erase:
         # A moved vfs/storage offset leaves a stale filesystem that boots corrupt.
         # Never auto-erase: warn and require an explicit erase + second Flash.
-        check = _esp32_layout_check(base, artifact, offset, s2_rom_usb)
         if check.get("overlap"):
             message = (
                 f"{check['overlap']} Copy your files off the board first. "
