@@ -66,6 +66,7 @@ class FolderBoard:
     def __init__(self, root: Path, mpy=6):
         self.root = root
         self.mpy = mpy
+        self.identity = ((1, 29, 0, ""), "MicroPython v1.29.0 on test", (1, 3, 5), (10, 18))
         # On CircuitPython: its major version, and whether the board has its
         # drive read-only, which leaves it to the computer.
         self.major = 11
@@ -115,6 +116,8 @@ class FolderBoard:
         return b""
 
     def eval(self, expr, **kwargs):
+        if "id('__name__')" in expr:
+            return self.identity
         if expr == "_mcuctl_found":
             return self.found
         if expr == "sys.implementation.version[0]":
@@ -1068,7 +1071,7 @@ class NativeBuilds(Base):
         add_package(
             self.ours_root, "6", "gfx",
             {"gfx/__init__.mpy": b"python", "gfx/_draw.mpy": b"draw", "gfx/_font.mpy": b"font"},
-            native={"6.3": self.native},
+            native_v2={"6.3": {arch: {"A": files} for arch, files in self.native.items()}},
         )
 
     def font_hash(self) -> str:
@@ -1077,6 +1080,64 @@ class NativeBuilds(Base):
         blob.parent.mkdir(parents=True, exist_ok=True)
         blob.write_bytes(b"font")
         return short
+
+    def test_object_representation_probe_matches_stock_tags(self):
+        for small, qstrs, expected in (
+            ((1, 3, 5), (10, 18), "A"),
+            ((1, 3, 5), (22, 38), "C"),
+            ((1, 5, 9), (11, 19), "B"),
+            (((1 << 48) | 1, (1 << 48) | 3, (1 << 48) | 5), ((2 << 48) | 1, (2 << 48) | 3), "D"),
+            ((1, 3, 5), (10, 10), None),
+            ((1, 3, 5), (10, 22), None),
+        ):
+            with self.subTest(expected=expected, qstrs=qstrs):
+                self.assertEqual(omip._object_repr_from_ids(small, qstrs), expected)
+        for identity in (None, (), ((1, 29, 0, ""),), ((1, 28, 0, ""), "MicroPython v1.29.0 on test", (1, 3, 5), (10, 18)), ((1, 29, 0, ""), "other", (1, 3, 5), (10, 18))):
+            self.assertIsNone(omip._object_repr_from_identity(identity))
+
+    def test_checked_preview_identity_selects_a_build(self):
+        self.board.mpy = native_mpy("xtensawin")
+        self.board.identity = ((1, 30, 0, "preview"), "MicroPython v1.30.0-preview.478.g2c0bd59892 on board",
+                               (1, 3, 5), (186, 170))
+        self.session.omip_install(["gfx"])
+        self.assertEqual(self.on_board()["/lib/gfx/__init__.mpy"], b"xtensawin")
+
+    def test_giga_representation_c_rejects_both_a_arm_fallbacks(self):
+        self.board.mpy = native_mpy("armv7emdp")
+        self.board.identity = ((1, 29, 0, ""), "MicroPython v1.29.0 on Giga", (1, 3, 5), (22, 38))
+        self.session.omip_install(["gfx"])
+        self.assertEqual(self.on_board()["/lib/gfx/__init__.mpy"], b"python")
+
+    def test_giga_representation_c_rejects_an_a_armv6m_only(self):
+        self.board.mpy = native_mpy("armv7emdp")
+        self.board.identity = ((1, 29, 0, ""), "MicroPython v1.29.0 on Giga", (1, 3, 5), (22, 38))
+        add_package(self.ours_root, "6", "gfx", {"gfx/__init__.mpy": b"python"},
+                    native_v2={"6.3": {"armv6m": {"A": self.native["armv6m"]}}})
+        self.session.omip_install(["gfx"])
+        self.assertEqual(self.on_board()["/lib/gfx/__init__.mpy"], b"python")
+
+    def test_matching_c_build_wins_over_a_fallback(self):
+        self.board.mpy = native_mpy("armv7emdp")
+        self.board.identity = ((1, 29, 0, ""), "MicroPython v1.29.0 on Giga", (1, 3, 5), (22, 38))
+        add_package(self.ours_root, "6", "gfx", {"gfx/__init__.mpy": b"python"},
+                    native_v2={"6.3": {"armv7emsp": {"C": self.native["armv7emsp"]},
+                                         "armv6m": {"A": self.native["armv6m"]}}})
+        self.session.omip_install(["gfx"])
+        self.assertEqual(self.on_board()["/lib/gfx/__init__.mpy"], b"armv7emsp")
+
+    def test_rp2040_representation_a_accepts_armv6m(self):
+        self.board.mpy = native_mpy("armv6m")
+        self.session.omip_install(["gfx"])
+        self.assertEqual(self.on_board()["/lib/gfx/__init__.mpy"], b"armv6m")
+
+    def test_legacy_and_unknown_identity_never_select_native(self):
+        self.board.mpy = native_mpy("xtensawin")
+        add_package(self.ours_root, "6", "oldgfx", {"oldgfx.py": b"python"}, native={"6.3": self.native})
+        self.session.omip_install(["oldgfx"])
+        self.assertEqual(self.on_board()["/lib/oldgfx.py"], b"python")
+        self.board.identity = None
+        self.session.omip_install(["gfx"])
+        self.assertEqual(self.on_board()["/lib/gfx/__init__.mpy"], b"python")
 
     def test_the_build_for_the_boards_architecture_goes_on(self):
         self.board.mpy = native_mpy("xtensawin")
@@ -1094,18 +1155,18 @@ class NativeBuilds(Base):
     def test_with_no_build_that_fits_the_python_goes_on_and_it_says_so(self):
         self.board.mpy = native_mpy("rv32imc")
         result = self.session.omip_install(["gfx"])
-        self.assertIn("No native gfx for this MicroPython (rv32imc, .mpy 6.3): installing the Python one", result["output"])
+        self.assertIn("No native gfx for this MicroPython (rv32imc, .mpy 6.3, object representation A): installing the Python one", result["output"])
         self.assertEqual(sorted(self.on_board()), ["/lib/gfx/__init__.mpy", "/lib/gfx/_draw.mpy", "/lib/gfx/_font.mpy"])
         self.assertEqual(self.on_board()["/lib/gfx/__init__.mpy"], b"python")
 
     def test_another_sub_version_gets_the_python(self):
         self.board.mpy = native_mpy("xtensawin", sub=2)
         result = self.session.omip_install(["gfx"])
-        self.assertIn("No native gfx for this MicroPython (xtensawin, .mpy 6.2)", result["output"])
+        self.assertIn("No native gfx for this MicroPython (xtensawin, .mpy 6.2, object representation A)", result["output"])
 
     def test_a_board_without_native_code_gets_the_python(self):
         result = self.session.omip_install(["gfx"])
-        self.assertIn("No native gfx for this MicroPython (no native code, .mpy 6.0)", result["output"])
+        self.assertIn("No native gfx for this MicroPython (no native code, .mpy 6.0, object representation A)", result["output"])
 
     def test_the_python_files_go_when_the_native_build_replaces_them(self):
         self.board.mpy = native_mpy("rv32imc")
@@ -1116,19 +1177,19 @@ class NativeBuilds(Base):
         self.assertEqual(self.records()["gfx"], ["1.0", "/lib/gfx/__init__.mpy", "/lib/gfx/_font.mpy"])
 
     def test_a_native_only_package_with_no_build_that_fits_stops_before_a_write(self):
-        add_package(self.ours_root, "6", "pngcodec", {}, native={"6.3": {"xtensawin": self.native["xtensawin"]}})
+        add_package(self.ours_root, "6", "pngcodec", {}, native_v2={"6.3": {"xtensawin": {"A": self.native["xtensawin"]}}})
         self.board.mpy = native_mpy("rv32imc")
-        with self.assertRaisesRegex(omip.OmipError, "No native pngcodec for this MicroPython .rv32imc, .mpy 6.3., and it has no Python version. It's built for xtensawin"):
+        with self.assertRaisesRegex(omip.OmipError, "No native pngcodec for this MicroPython .rv32imc, .mpy 6.3, object representation A., and it has no Python version. Verified builds: xtensawin"):
             self.session.omip_install(["pngcodec"])
         self.assertEqual(self.on_board(), {})
 
 
     def test_a_native_only_package_another_needs_is_skipped_when_none_fits(self):
-        add_package(self.ours_root, "6", "pngcodec", {}, native={"6.3": {"xtensawin": [["pngcodec.mpy", self.font_hash()]]}})
+        add_package(self.ours_root, "6", "pngcodec", {}, native_v2={"6.3": {"xtensawin": {"A": [["pngcodec.mpy", self.font_hash()]]}}})
         add_package(self.ours_root, "6", "draws", {"draws.mpy": b"draws"}, deps=[["pngcodec", "latest"]])
         self.board.mpy = native_mpy("rv32imc")
         result = self.session.omip_install(["draws"])
-        self.assertIn("Skipping pngcodec: no native build for this MicroPython (rv32imc, .mpy 6.3), and it has no Python version", result["output"])
+        self.assertIn("Skipping pngcodec: no native build for this MicroPython (rv32imc, .mpy 6.3, object representation A), and it has no Python version", result["output"])
         self.assertEqual(self.on_board(), {"/lib/draws.mpy": b"draws"})
         self.board.mpy = native_mpy("xtensawin")
         self.session.omip_install(["draws"])
