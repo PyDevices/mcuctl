@@ -23,6 +23,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from mcuctl import omip
@@ -120,6 +121,8 @@ class FolderBoard:
             return self.major
         if expr == "storage.getmount('/').readonly":
             return self.readonly
+        if expr == "__import__('os').getcwd()":
+            return "/"
         if "statvfs" in expr:
             free = 1 << 30 if self.space is None else max(self.space - self.used(), 0)
             return (self.block, self.block, 1 << 30, free // self.block)
@@ -132,6 +135,12 @@ class FolderBoard:
             # mpremote's fs_exists turns only an ENOENT it recognises into False.
             raise TransportExecError(1, "Traceback (most recent call last):\r\nOSError: [Errno 2] No such file/directory\r\n")
         return False
+
+    def fs_listdir(self, path):
+        return [
+            SimpleNamespace(name=p.name, st_mode=p.stat().st_mode)
+            for p in self._at(path).iterdir()
+        ]
 
     def fs_readfile(self, path, chunk_size=256, progress_callback=None):
         return self._at(path).read_bytes()
@@ -586,6 +595,120 @@ class Records(Base):
         self.assertEqual(self.on_board(), {"/lib/a.mpy": b"a2"})
         self.assertEqual(self.records()["shrinks"], ["1.0", "/lib/a.mpy"])
 
+    def test_bytecode_replaces_source_owned_by_other_packages(self):
+        add_package(self.ours_root, "py", "spibus", {"spibus.py": b"old spibus"})
+        add_package(self.ours_root, "py", "extras", {"wifi.py": b"old wifi", "keep.py": b"keep"})
+        add_package(self.ours_root, "6", "stock", {"spibus.mpy": b"new spibus", "wifi.mpy": b"new wifi"})
+        self.session.omip_install(["spibus", "extras"], mpy=False)
+        old_record = self.board_root / "lib" / omip.RECORDS / "extras"
+        old_record.write_text("1.0\nlib/wifi.py\nlib/keep.py\n")
+
+        self.session.omip_install(["stock"])
+
+        self.assertEqual(self.on_board(), {
+            "/lib/spibus.mpy": b"new spibus",
+            "/lib/wifi.mpy": b"new wifi",
+            "/lib/keep.py": b"keep",
+        })
+        self.assertEqual(self.records(), {
+            "extras": ["1.0", "/lib/keep.py"],
+            "stock": ["1.0", "/lib/spibus.mpy", "/lib/wifi.mpy"],
+        })
+
+    def test_a_new_record_can_take_over_the_exact_path_an_old_record_drops(self):
+        add_package(self.ours_root, "6", "stock", {"i80bus.py": b"old bus", "keep.py": b"keep"})
+        self.session.omip_install(["stock"])
+        add_package(self.ours_root, "py", "i80bus", {"i80bus.py": b"new bus"})
+        add_package(self.ours_root, "py", "stock", {"keep.py": b"keep"}, deps=[["i80bus", "latest"]])
+
+        self.session.omip_install(["stock"], mpy=False)
+
+        self.assertEqual(self.on_board(), {"/lib/i80bus.py": b"new bus", "/lib/keep.py": b"keep"})
+        self.assertEqual(self.records(), {
+            "i80bus": ["1.0", "/lib/i80bus.py"],
+            "stock": ["1.0", "/lib/keep.py"],
+        })
+
+    def test_unrecorded_source_survives_with_a_warning_on_reinstall(self):
+        add_package(self.ours_root, "6", "stock", {"spibus.mpy": b"new spibus"})
+        self.session.omip_install(["stock"])
+        (self.board_root / "lib" / "spibus.py").write_bytes(b"user spibus")
+
+        result = self.session.omip_install(["stock"])
+
+        self.assertEqual(self.on_board(), {
+            "/lib/spibus.mpy": b"new spibus",
+            "/lib/spibus.py": b"user spibus",
+        })
+        self.assertIn(
+            "Keeping /lib/spibus.py: it will load ahead of the newly installed .mpy",
+            result["output"],
+        )
+
+    def test_source_replaces_recorded_bytecode_and_keeps_unrecorded_bytecode(self):
+        add_package(self.ours_root, "6", "old", {"spibus.mpy": b"old spibus"})
+        add_package(self.ours_root, "py", "stock", {"spibus.py": b"new spibus", "wifi.py": b"new wifi"})
+        self.session.omip_install(["old"])
+        (self.board_root / "lib" / "wifi.mpy").write_bytes(b"user wifi")
+
+        self.session.omip_install(["stock"], mpy=False)
+
+        self.assertEqual(self.on_board(), {
+            "/lib/spibus.py": b"new spibus",
+            "/lib/wifi.mpy": b"user wifi",
+            "/lib/wifi.py": b"new wifi",
+        })
+        self.assertEqual(self.records(), {"stock": ["1.0", "/lib/spibus.py", "/lib/wifi.py"]})
+
+    def test_a_replacement_that_doesnt_fit_leaves_the_source_and_its_record(self):
+        add_package(self.ours_root, "py", "old", {"spibus.py": b"old spibus"})
+        add_package(self.ours_root, "6", "stock", {"spibus.mpy": b"new spibus"})
+        self.session.omip_install(["old"], mpy=False)
+        self.board.space = self.board.used()
+
+        result = self.session.omip_install(["stock"])
+
+        self.assertEqual(result["skipped"], ["stock"])
+        self.assertEqual(self.on_board(), {"/lib/spibus.py": b"old spibus"})
+        self.assertEqual(self.records(), {"old": ["1.0", "/lib/spibus.py"]})
+
+    def test_a_failed_record_rewrite_leaves_ownership_for_a_retry(self):
+        add_package(self.ours_root, "py", "old", {"spibus.py": b"old spibus", "keep.py": b"keep"})
+        add_package(self.ours_root, "6", "stock", {"spibus.mpy": b"new spibus"})
+        self.session.omip_install(["old"], mpy=False)
+        write = self.board.fs_writefile
+
+        def fill_during_record_write(path, data, **kwargs):
+            if path == "/lib/.omip-installed/old.part":
+                write(path, b"", **kwargs)
+                raise OSError(errno.ENOSPC, "No space left on device")
+            write(path, data, **kwargs)
+
+        with mock.patch.object(self.board, "fs_writefile", fill_during_record_write):
+            with self.assertRaises(OSError):
+                self.session.omip_install(["stock"])
+
+        self.assertEqual(self.on_board()["/lib/spibus.py"], b"old spibus")
+        self.assertEqual(self.records()["old"], ["1.0", "/lib/spibus.py", "/lib/keep.py"])
+        self.assertNotIn("old.part", self.records())
+
+        self.session.omip_install(["stock"])
+
+        self.assertNotIn("/lib/spibus.py", self.on_board())
+        self.assertEqual(self.records()["old"], ["1.0", "/lib/keep.py"])
+
+    def test_both_siblings_stay_if_both_are_in_the_install(self):
+        add_package(self.ours_root, "6", "source", {"spibus.py": b"old spibus"})
+        add_package(self.ours_root, "6", "stock", {"spibus.mpy": b"new spibus"})
+
+        result = self.session.omip_install(["source", "stock"])
+
+        self.assertEqual(self.on_board(), {
+            "/lib/spibus.py": b"old spibus",
+            "/lib/spibus.mpy": b"new spibus",
+        })
+        self.assertNotIn("Keeping /lib/spibus.py", result["output"])
+
     def test_a_board_on_omnipython_stock_leaves_omnipython_out(self):
         add_package(self.ours_root, "6", "omnipython", {"full.mpy": b"full"})
         add_package(self.ours_root, "6", "omnipython-stock", {"stock.mpy": b"stock"})
@@ -985,6 +1108,21 @@ class CircuitPython(Base):
             landed = sorted(p.relative_to(drive).as_posix() for p in Path(drive).rglob("*.py"))
         self.assertEqual(landed, [])
         self.assertEqual(result["skipped"], ["big", "suite", "small", "after"])
+
+    def test_a_replacement_on_the_drive_prunes_the_old_record(self):
+        add_package(self.ours_root, "11.x", "old", {"spibus.py": b"old spibus", "keep.py": b"keep"})
+        add_package(self.ours_root, "11.x", "new", {"spibus.mpy": b"new spibus"})
+        self.board.readonly = True
+        self.session._circuitpy_msc_root = lambda: self.board_root
+        self.session.omip_install(["old"])
+
+        self.session.omip_install(["new"])
+
+        self.assertEqual(self.on_board(), {"/lib/spibus.mpy": b"new spibus", "/lib/keep.py": b"keep"})
+        self.assertEqual(self.records(), {
+            "old": ["1.0", "/lib/keep.py"],
+            "new": ["1.0", "/lib/spibus.mpy"],
+        })
 
     def test_through_the_drive_while_the_board_has_it_read_only(self):
         self.board.readonly = True
