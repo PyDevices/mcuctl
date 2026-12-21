@@ -33,9 +33,9 @@ test("connect does not open an ESP32 display for the desktop simulator", async (
   assert.equal(connected, true);
 });
 
-test("forgetting a saved Wi-Fi board sends its uid and reports it gone", async () => {
+test("forgetting a board with a saved password sends its uid and says so", async () => {
   const calls: Array<[string, Record<string, unknown> | undefined]> = [];
-  const said: string[] = [];
+  const said: Array<[string, string]> = [];
   const gone = await forgetWifiBoard(
     {
       call: async (method, params) => {
@@ -43,12 +43,23 @@ test("forgetting a saved Wi-Fi board sends its uid and reports it gone", async (
         return { ok: true };
       },
     },
-    { uid: "e8f60ae0f070", name: "mpy-esp32p4" },
-    (text) => said.push(text)
+    { uid: "e8f60ae0f070", name: "mpy-esp32p4", hasPassword: true },
+    (text, kind) => said.push([kind, text])
   );
   assert.equal(gone, true);
   assert.deepEqual(calls, [["wifi_board_forget", { uid: "e8f60ae0f070" }]]);
-  assert.match(said[0], /mpy-esp32p4/);
+  assert.deepEqual(said, [["info", "Forgot mpy-esp32p4 and its saved password."]]);
+});
+
+test("forgetting a board with no saved password does not claim one", async () => {
+  const said: Array<[string, string]> = [];
+  const gone = await forgetWifiBoard(
+    { call: async () => ({ ok: true }) },
+    { uid: "e8f60ae0f070", name: "mpy-esp32p4", hasPassword: false },
+    (text, kind) => said.push([kind, text])
+  );
+  assert.equal(gone, true);
+  assert.deepEqual(said, [["info", "Forgot mpy-esp32p4."]]);
 });
 
 test("a failed forget says why and leaves the board listed", async () => {
@@ -59,7 +70,7 @@ test("a failed forget says why and leaves the board listed", async () => {
         throw new Error("config is read-only");
       },
     },
-    { uid: "e8f60ae0f070", name: "mpy-esp32p4" },
+    { uid: "e8f60ae0f070", name: "mpy-esp32p4", hasPassword: true },
     (text, kind) => said.push([kind, text])
   );
   assert.equal(gone, false);

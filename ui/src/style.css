@@ -516,6 +516,17 @@ a.mp-btn {
 .mp-dialog-hint {
   color: var(--text-muted);
 }
+.mp-dialog-status {
+  margin: 6px 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1.45;
+  background: var(--bg-panel-subtle);
+}
+.mp-dialog-status-error {
+  color: var(--accent-red);
+}
 .mp-field {
   display: flex;
   flex-direction: column;
