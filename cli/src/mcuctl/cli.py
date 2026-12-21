@@ -1035,7 +1035,9 @@ def _hint_for(msg: str) -> Optional[str]:
             "could not reach the extension RPC session. Try `mcuctl status`, "
             "or run again without one active to spawn a private sidecar."
         )
-    if "errno 2" in low or "no such file" in low:
+    if re.search(r"\berrno 28\b", low) or "no space left on device" in low:
+        return "filesystem full — free space on the board or host and retry."
+    if re.search(r"\berrno 2\b", low) or "no such file" in low:
         return "path not found — check it exists (on the board or host) and is spelled correctly."
     return None
 

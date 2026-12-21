@@ -30,6 +30,16 @@ class HintForTests(unittest.TestCase):
         hint = _hint_for("[Errno 2] No such file or directory: '/result.txt'")
         self.assertIn("path not found", hint)
 
+    def test_full_filesystem_gets_a_space_hint(self):
+        for msg in ("OSError: [Errno 28]", "[Errno 28] No space left on device"):
+            with self.subTest(msg=msg):
+                hint = _hint_for(msg)
+                self.assertIn("filesystem full", hint)
+                self.assertNotIn("path not found", hint)
+
+    def test_other_errno_starting_with_two_is_not_a_missing_path(self):
+        self.assertIsNone(_hint_for("OSError: [Errno 20]"))
+
     def test_not_connected_points_at_device_and_hold(self):
         # Without the extension, `connect` then `ls` lands in two sidecars,
         # and the second one has no board.
