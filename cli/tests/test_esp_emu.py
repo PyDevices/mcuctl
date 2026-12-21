@@ -392,7 +392,7 @@ class EmuDetectTests(unittest.TestCase):
                 "cam = cameraif.Camera(i2c_port=1, sda=7, scl=8)\n"
                 "sd = SDCard(slot=0)\n"
             ),
-            "/lib/secrets.py": (
+            "/boot.py": (
                 "WIFI_SSID = 'test-net'\n"
                 "WIFI_PASSWORD = 'super-secret-value'\n"
             ),

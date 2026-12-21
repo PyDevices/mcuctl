@@ -45,7 +45,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import __version__, ble, boards, config, hold, package_search, webrepl, wifiboard
+from . import __version__, ble, boards, config, convert_secrets, hold, package_search, webrepl, wifiboard
 from .firmware_download import (
     DOWNLOAD_BOARD_HELP,
     DOWNLOAD_VERSION_HELP,
@@ -2110,6 +2110,39 @@ def cmd_wifi_status(ns: argparse.Namespace) -> None:
             client.close()
 
 
+def cmd_convert_secrets(ns: argparse.Namespace) -> None:
+    """Write a settings.toml from a secrets.py. Runs here; no board involved.
+
+    Prints key names, a count and the output path, never a value.
+    """
+    source = Path(ns.file)
+    try:
+        done = convert_secrets.convert_file(source, Path(ns.output) if ns.output else None)
+    except convert_secrets.ConvertError as e:
+        raise SystemExit(f"mcuctl: {e}") from None
+    except Exception as e:
+        # Not the exception's text: it could carry a line of the file.
+        raise SystemExit(f"mcuctl: couldn't convert {source} ({type(e).__name__})") from None
+    if done.added:
+        print(f"Wrote {len(done.added)} key(s) to {done.path}: {', '.join(done.added)}")
+    if done.same:
+        print(f"Already in {done.path} with the same value: {', '.join(done.same)}")
+    if not done.added:
+        print(f"Nothing to add to {done.path}.")
+    print(
+        f"Boards read Wi-Fi from settings.toml, not {source.name}. Copy the new file to the board "
+        f"with mcuctl put; once the board has joined, you can delete {source.name} (mcuctl doesn't)."
+    )
+    if done.skipped:
+        print("Not carried over (settings.toml holds strings and whole numbers):", file=sys.stderr)
+        for name, why in done.skipped:
+            print(f"  {name}: {why}", file=sys.stderr)
+        raise SystemExit(
+            f"mcuctl: {len(done.skipped)} entr{'y' if len(done.skipped) == 1 else 'ies'} "
+            "couldn't be carried over; the rest was written."
+        )
+
+
 def cmd_wifi_access(ns: argparse.Namespace) -> None:
     """Enable/Disable Wi-Fi access: show the change to the board's files, ask, then write it."""
     action = ns.wifi_cmd
@@ -2144,7 +2177,7 @@ def cmd_wifi_access(ns: argparse.Namespace) -> None:
         }
         if plan.get("needs_credentials"):
             # The computer has the CircuitPython drive mounted, so the board can't write
-            # settings.toml and copy its own secrets.py: the Wi-Fi login comes from you.
+            # settings.toml itself: the Wi-Fi login comes from you.
             import getpass
 
             print(
@@ -3299,6 +3332,18 @@ def build_parser() -> argparse.ArgumentParser:
     mnt.add_argument("--unsafe-links", action="store_true")
     mnt.set_defaults(func=cmd_mount)
     sub.add_parser("umount", parents=[device_opts], help="Umount local mount (MicroPython)").set_defaults(func=cmd_umount)
+
+    cs = sub.add_parser(
+        "convert-secrets",
+        help="Write a settings.toml from a secrets.py (runs here, needs no board; never prints a value)",
+    )
+    cs.add_argument("file", help="the secrets.py to read (it is parsed, never run)")
+    cs.add_argument(
+        "-o",
+        "--output",
+        help="settings.toml to write (default: beside FILE). One that exists keeps what it has and gets only the missing keys",
+    )
+    cs.set_defaults(func=cmd_convert_secrets)
 
     wifi = sub.add_parser(
         "wifi",

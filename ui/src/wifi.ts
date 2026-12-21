@@ -488,10 +488,10 @@ export function wifiAccessDialog(rpc: Rpc, device: string): Promise<string | nul
       h(
         "p",
         { class: "mp-dialog-note" },
-        "MicroPython: adds a marked block to the top of boot.py that joins Wi-Fi with the board's " +
-          "own secrets.py and starts WebREPL, and writes this password to webrepl_cfg.py. " +
-          "CircuitPython: adds the Wi-Fi settings and this web workflow password to the top of settings.toml, " +
-          "copying the Wi-Fi name and password from the board's own secrets.py. " +
+        "MicroPython: adds a marked block to the top of boot.py that joins Wi-Fi with the name and password " +
+          "in the board's settings.toml and starts WebREPL, and writes this password to webrepl_cfg.py. " +
+          "CircuitPython: adds this web workflow password to the top of settings.toml, which already holds " +
+          "CIRCUITPY_WIFI_SSID and CIRCUITPY_WIFI_PASSWORD. " +
           (overWifi ? "Connect over USB to enable it." : "")
       ),
       h("label", { class: "mp-field" }, "New password", pw1),

@@ -14,15 +14,55 @@ writes nothing until you say yes, and refuses to write if one of those files
 changed after you looked. It works with stock firmware: nothing beyond what
 MicroPython or CircuitPython ship has to be on the board.
 
-Either way the Wi-Fi name and password come from a file on the board, never
-from your computer: mcuctl only checks it is there, and the board reads it.
-Copy yours on first (`mcuctl put secrets.py /secrets.py`).
+Either way the Wi-Fi name and password come from the board's `settings.toml`,
+never from mcuctl: it only checks they are there, and the board reads them.
+They are two lines, with the keys CircuitPython itself uses:
+
+```toml
+CIRCUITPY_WIFI_SSID = "your network name"
+CIRCUITPY_WIFI_PASSWORD = "your password"
+```
+
+If your board has them in a `secrets.py` instead, [move them across](#move-secrets-py-to-settings-toml)
+first.
+
+## Move secrets.py to settings.toml
+
+Boards no longer read `secrets.py`. `mcuctl convert-secrets` turns one into a
+`settings.toml` on your computer, with no board attached:
+
+```bash
+mcuctl get /secrets.py secrets.py
+mcuctl convert-secrets secrets.py
+mcuctl put settings.toml /settings.toml
+```
+
+It reads `secrets.py` as text and never runs it. The Wi-Fi name and password,
+under any of the names people used (`WIFI_SSID`, `SSID`, `ssid`, or Adafruit's
+`secrets = {"ssid": ..., "password": ...}`), become `CIRCUITPY_WIFI_SSID` and
+`CIRCUITPY_WIFI_PASSWORD`. Every other string or whole number keeps its own
+name. It prints the names it wrote and how many, never a value:
+
+```text
+Wrote 4 key(s) to settings.toml: CIRCUITPY_WIFI_SSID, CIRCUITPY_WIFI_PASSWORD, API_TOKEN, PORT
+Boards read Wi-Fi from settings.toml, not secrets.py. Copy the new file to the board with mcuctl put; once the board has joined, you can delete secrets.py (mcuctl doesn't).
+```
+
+A float, a list, a `True`, a calculation or a name that can't be a settings key
+can't go into `settings.toml`. Those are listed by name on the error output, the
+rest is still written, and the command exits with status 1.
+
+If the board already has a `settings.toml`, `mcuctl get /settings.toml settings.toml`
+first, then run `mcuctl convert-secrets secrets.py -o settings.toml`. It keeps
+every byte already in that file and adds only the keys it lacks, above the first
+`[table]`. A key that's already there with a different value stops it, naming the
+key, and nothing is written. Delete `secrets.py` from the board once it has joined.
 
 ### MicroPython
 
-The board needs a `secrets.py` that defines `WIFI_SSID` and `WIFI_PASSWORD`,
-and the `webrepl` module. **Enable** then writes two files in the folder the
-board runs `boot.py` from. That's `/` on most boards, and `/flash` (or `/sd`)
+The board needs the two Wi-Fi keys in its `settings.toml` and the `webrepl`
+module. **Enable** then writes two files in the folder the board runs `boot.py`
+from. That's `/` on most boards, and `/flash` (or `/sd`)
 on an STM32 board such as the Arduino Giga R1; mcuctl asks the board, and the
 change it shows you names the full paths.
 
@@ -30,8 +70,11 @@ change it shows you names the full paths.
   writes. WebREPL reads its password from there, so it isn't in `boot.py`.
 - `/boot.py` gets a block between `# >>> mcuctl wifi-access >>>` and
   `# <<< mcuctl wifi-access <<<` at the top. It joins your network with the
-  built-in `network.WLAN` and `secrets.py`, waits up to 20 seconds (with `wifi_manager`, see below), then calls
-  `webrepl.start()`. If it can't join it prints a line and boot carries on.
+  built-in `network.WLAN` and the Wi-Fi keys in the `settings.toml` beside it
+  (`/flash/settings.toml` on an STM32 board), waits up to 20 seconds (with
+  `wifi_manager`, see below), then calls `webrepl.start()`. If it can't join it
+  prints a line and boot carries on. The block reads those two keys itself, so it
+  needs nothing else on the board.
 
 A `webrepl_cfg.py` that is already there is kept as it is, and `mcuctl wifi enable`
 asks for no password unless the board has none. Give `--password` to replace it:
@@ -41,23 +84,27 @@ created it), and puts the old `webrepl_cfg.py` back or deletes the one mcuctl
 wrote. `mcuctl wifi disable` also forgets the password mcuctl saved for the board,
 since it no longer matches.
 
-If the board has a `wifi_manager` module, the block tries
-`wifi_manager.connect(setup=False, deadline_s=30)`. It reads the same
-`secrets.py`, remembers networks and joins faster. If it hasn't joined after 30
-seconds the block stops waiting, and the manager keeps trying in the
-background; the block doesn't start a second join. A board without
-`wifi_manager` gets the plain join described above.
+If the board has a `wifi_manager` module that can `remember` a network, the
+block hands it the name and password and then tries
+`wifi_manager.connect(setup=False, deadline_s=30)`. It remembers networks and
+joins faster. If it hasn't joined after 30 seconds the block stops waiting, and
+the manager keeps trying in the background; the block doesn't start a second
+join. A board without `wifi_manager`, or with an older one, gets the plain join
+described above.
+
+A board that already has a block from an older mcuctl, one that read
+`secrets.py`, gets it replaced in place when you run **Enable** again: the change
+shows the old lines going and the new ones arriving, and the rest of `boot.py` is
+untouched. **Disable** removes either kind.
 
 ### CircuitPython
 
-The board needs a `secrets.py` with `WIFI_SSID` and `WIFI_PASSWORD` (or
-Adafruit's older `secrets = {"ssid": ..., "password": ...}`), unless
-`settings.toml` already has `CIRCUITPY_WIFI_SSID` and
-`CIRCUITPY_WIFI_PASSWORD`. **Enable** puts the settings the file lacks at the top
-of `/settings.toml`: `CIRCUITPY_WIFI_SSID`, `CIRCUITPY_WIFI_PASSWORD` and
-`CIRCUITPY_WEB_API_PASSWORD`, which is your password. Code running on the board
-copies the Wi-Fi name and password from `secrets.py`, so mcuctl never holds them,
-and the change you confirm shows them as `*****`.
+The board's `settings.toml` needs `CIRCUITPY_WIFI_SSID` and
+`CIRCUITPY_WIFI_PASSWORD`. **Enable** puts `CIRCUITPY_WEB_API_PASSWORD`, which is
+your password, at the top of `/settings.toml`, and the change you confirm shows
+it as `*****`. If the Wi-Fi keys are missing, mcuctl says which two lines to add,
+or, when the board still has a `secrets.py`, the three commands that
+[move it across](#move-secrets-py-to-settings-toml).
 
 CircuitPython has no WebREPL, so `webrepl_cfg.py` is MicroPython-only and mcuctl
 writes none here. Reset the board afterwards: CircuitPython reads `settings.toml` at boot, then
@@ -69,11 +116,11 @@ example `mcuctl circup --host`.
 
 While your computer has the board's `CIRCUITPY` drive mounted, the board can't
 write its own files. Then mcuctl writes `settings.toml` through the drive, which
-means it can't use the board's `secrets.py`: `mcuctl wifi enable` asks you to type
-the Wi-Fi name and password (nothing is printed or logged). The browser and
-editor stop with an error instead; turn the board's USB drive off with
-`storage.disable_usb_drive()` in `boot.py` and try again, and the board copies
-from its own `secrets.py` as above.
+means the Wi-Fi keys can't come from the board: `mcuctl wifi enable` asks you to
+type the Wi-Fi name and password (nothing is printed or logged), and writes them
+with the web password. The browser and editor stop with an error instead; turn
+the board's USB drive off with `storage.disable_usb_drive()` in `boot.py` and try
+again, or add the two Wi-Fi lines to `settings.toml` yourself first.
 
 ## Connect
 

@@ -83,10 +83,11 @@ def parse_boot_dir(text: Any) -> Optional[str]:
 
 
 def mp_paths(boot_dir: str) -> dict[str, str]:
-    """boot.py, webrepl_cfg.py and the kept copy of it, in the board's boot folder."""
+    """boot.py, webrepl_cfg.py, the kept copy of it and settings.toml, in the board's boot folder."""
     base = boot_dir.rstrip("/")
     return {
         "boot": f"{base}/boot.py",
+        "settings": f"{base}/settings.toml",
         "cfg": f"{base}/webrepl_cfg.py",
         "backup": f"{base}/webrepl_cfg.py.mcuctl-orig",
     }
@@ -185,21 +186,57 @@ def check_new_password(password: Optional[str]) -> str:
 
 #: What the MicroPython block runs, as a function so the names it uses don't
 #: stay behind in boot.py. It needs only what stock MicroPython has (`network`,
-#: `webrepl` and a `secrets.py` that holds WIFI_SSID and WIFI_PASSWORD).
-#: `wifi_manager`, when the board has it, joins from the same file and
-#: remembers networks, and the block waits for it at most 30 s; a board
-#: without it gets the plain join below, which waits 20 s.
-_BLOCK_BODY = """\
+#: `webrepl`): it reads CIRCUITPY_WIFI_SSID and CIRCUITPY_WIFI_PASSWORD from
+#: settings.toml itself (the first line for a key wins, a [table] ends the
+#: search, strings take \\ \" \n \r \t and \uXXXX). `wifi_manager`, when the
+#: board has one that can `remember` a network, is told the pair and joins
+#: and keeps joining in the background, and the block waits for it at most 30 s.
+#: Without it, a board gets the plain join below, which waits 20 s. ``@PATH@``
+#: is the board's settings.toml, filled in by ``render_block``.
+_BLOCK_BODY = r"""
 def _mcuctl_wifi():
     import network, time, webrepl
     w = network.WLAN(network.STA_IF)
     w.active(True)
     if not w.isconnected():
+        c = {}
+        try:
+            f = open(@PATH@)
+            for ln in f:
+                ln = ln.strip()
+                if ln[:1] == "[":
+                    break
+                k, e, v = ln.partition("=")
+                k = k.strip()
+                v = v.strip()
+                if e and v[:1] == '"' and k in ("CIRCUITPY_WIFI_SSID", "CIRCUITPY_WIFI_PASSWORD") and k not in c:
+                    s = ""
+                    i = 1
+                    while i < len(v) and v[i] != '"':
+                        if v[i] == "\\":
+                            i += 1
+                            if v[i : i + 1] == "u":
+                                s += chr(int(v[i + 1 : i + 5], 16))
+                                i += 4
+                            else:
+                                s += {"n": "\n", "r": "\r", "t": "\t"}.get(v[i : i + 1], v[i : i + 1])
+                        else:
+                            s += v[i]
+                        i += 1
+                    c[k] = s
+            f.close()
+        except OSError:
+            pass
+        ssid = c.get("CIRCUITPY_WIFI_SSID")
+        pw = c.get("CIRCUITPY_WIFI_PASSWORD", "")
         try:
             import wifi_manager
         except ImportError:
             wifi_manager = None
-        if wifi_manager:
+        if ssid is None:
+            print("mcuctl wifi-access: no CIRCUITPY_WIFI_SSID in", @PATH@)
+        elif wifi_manager and hasattr(wifi_manager, "remember"):
+            wifi_manager.remember(ssid, pw)
             # It keeps joining in the background after the deadline, so a
             # second join of our own would restart it.
             try:
@@ -209,8 +246,7 @@ def _mcuctl_wifi():
             except Exception as e:
                 print("mcuctl wifi-access:", e)
         else:
-            from secrets import WIFI_SSID, WIFI_PASSWORD
-            w.connect(WIFI_SSID, WIFI_PASSWORD)
+            w.connect(ssid, pw)
             t = time.ticks_ms()
             while not w.isconnected() and time.ticks_diff(time.ticks_ms(), t) < 20000:
                 time.sleep_ms(100)
@@ -221,18 +257,20 @@ def _mcuctl_wifi():
 try:
     _mcuctl_wifi()
 except Exception as e:
-    print("mcuctl wifi-access:", e)
+    print("mcuctl wifi-access:", type(e).__name__)
 del _mcuctl_wifi
 """
 
 
-def render_block(*, created: bool = False) -> str:
+def render_block(*, created: bool = False, settings_path: str = SETTINGS_PATH) -> str:
     """The lines "Enable Wi-Fi access" puts at the top of boot.py.
 
-    The password is not in it: webrepl reads it from /webrepl_cfg.py.
+    Neither password is in it: the block reads the Wi-Fi login from
+    ``settings_path`` on the board, and webrepl reads its own from /webrepl_cfg.py.
     """
     begin = BLOCK_BEGIN + (_CREATED_NOTE if created else _BEGIN_NOTE)
-    return f"{begin}\n{_BLOCK_BODY}{BLOCK_END}\n"
+    body = _BLOCK_BODY.lstrip("\n").replace("@PATH@", repr(settings_path))
+    return f"{begin}\n{body}{BLOCK_END}\n"
 
 
 def find_block(content: str) -> Optional[tuple[int, int]]:
@@ -251,7 +289,16 @@ def find_block(content: str) -> Optional[tuple[int, int]]:
     return start, end
 
 
-def add_block(content: Optional[str]) -> str:
+def block_is_current(content: str, settings_path: str = SETTINGS_PATH) -> bool:
+    """Whether the block in ``content`` is the one this mcuctl writes (its first line aside)."""
+    span = find_block(content)
+    if span is None:
+        return False
+    found = content[span[0] : span[1]].partition("\n")[2]
+    return found == render_block(settings_path=settings_path).partition("\n")[2]
+
+
+def add_block(content: Optional[str], settings_path: str = SETTINGS_PATH) -> str:
     """boot.py with the block on top. ``content`` None means there is no boot.py.
 
     It goes first so a failure further down boot.py can't cost you Wi-Fi
@@ -259,7 +306,12 @@ def add_block(content: Optional[str]) -> str:
     """
     if content is not None and find_block(content):
         raise ValueError("boot.py already has mcuctl's Wi-Fi block; disable it first")
-    return render_block(created=content is None) + (content or "")
+    return render_block(created=content is None, settings_path=settings_path) + (content or "")
+
+
+def replace_block(content: str, settings_path: str = SETTINGS_PATH) -> str:
+    """boot.py with an older mcuctl block swapped for the current one, in place."""
+    return add_block(remove_block(content), settings_path)
 
 
 def remove_block(content: str) -> Optional[str]:
@@ -337,49 +389,80 @@ def sha256_text(content: Optional[str]) -> Optional[str]:
 
 
 #: What "Enable Wi-Fi access" needs on a MicroPython board, checked without
-#: printing anything from secrets.py: webrepl, a secrets module somewhere on
-#: sys.path, and the two names the block reads from it.
+#: printing a value: webrepl, whether settings.toml exists and defines the two
+#: Wi-Fi keys, and the path of a secrets file found by name only (never
+#: imported), so the message can say how to move it. ``@PATH@`` is the board's
+#: settings.toml.
 PREREQ_CODE = """\
-_r={}
+_r={'webrepl':False,'settings':False,'wifi':False,'secrets':None}
 try:
  import webrepl
  _r['webrepl']=True
 except Exception:
- _r['webrepl']=False
+ pass
 import os,sys
-_r['secrets']=False
+try:
+ _k=set()
+ for _l in open(@PATH@):
+  _l=_l.strip()
+  if _l[:1]=='[':
+   break
+  _k.add(_l.partition('=')[0].strip())
+ _r['settings']=True
+ _r['wifi']='CIRCUITPY_WIFI_SSID' in _k and 'CIRCUITPY_WIFI_PASSWORD' in _k
+except OSError:
+ pass
 for _d in sys.path:
  for _n in ('secrets.py','secrets.mpy'):
+  _p=(_d.rstrip('/') or '')+'/'+_n
   try:
-   os.stat((_d.rstrip('/') or '')+'/'+_n)
-   _r['secrets']=True
+   os.stat(_p)
+   if not _r['secrets']:
+    _r['secrets']=_p
   except OSError:
    pass
-_r['names']=False
-if _r['secrets']:
- try:
-  import secrets as _s
-  _r['names']=hasattr(_s,'WIFI_SSID') and hasattr(_s,'WIFI_PASSWORD')
- except Exception:
-  pass
 print(repr(_r))
 del _r
 """
 
 
-def prereq_problems(prereqs: dict[str, Any]) -> list[str]:
+def prereq_code(settings_path: str = SETTINGS_PATH) -> str:
+    return PREREQ_CODE.replace("@PATH@", repr(settings_path))
+
+
+def wifi_missing_message(secrets_path: Optional[str], settings_path: str, settings_exists: bool) -> str:
+    """What to say when a board has no Wi-Fi name and password in its settings.toml.
+
+    With a secrets.py on the board, the three commands that carry it across;
+    without one, the two lines to add.
+    """
+    if secrets_path:
+        steps = [f"mcuctl get {secrets_path} secrets.py"]
+        if settings_exists:
+            steps.insert(0, f"mcuctl get {settings_path} settings.toml")
+        steps += ["mcuctl convert-secrets secrets.py -o settings.toml", f"mcuctl put settings.toml {settings_path}"]
+        return (
+            f"The board has a {secrets_path}, but boards no longer read secrets.py: the Wi-Fi name "
+            f"and password belong in {settings_path} as CIRCUITPY_WIFI_SSID and CIRCUITPY_WIFI_PASSWORD. "
+            "To move them across, run these, then enable again: " + "; ".join(steps) + "."
+        )
+    return (
+        f"{settings_path} has no CIRCUITPY_WIFI_SSID and CIRCUITPY_WIFI_PASSWORD, so the board "
+        "can't join your network. Add these two lines to it "
+        + ("(mcuctl get it, edit it, mcuctl put it back)" if settings_exists else f"(mcuctl put a new settings.toml to {settings_path})")
+        + ': CIRCUITPY_WIFI_SSID = "your network name" and CIRCUITPY_WIFI_PASSWORD = "your password".'
+    )
+
+
+def prereq_problems(prereqs: dict[str, Any], settings_path: str = SETTINGS_PATH) -> list[str]:
     """Plain sentences for whatever a MicroPython board is missing."""
     problems = []
     if not prereqs.get("webrepl"):
         problems.append("This firmware has no webrepl module, so it can't be reached over Wi-Fi.")
-    if not prereqs.get("secrets"):
+    if not prereqs.get("wifi"):
         problems.append(
-            "The board has no secrets.py holding WIFI_SSID and WIFI_PASSWORD, so it "
-            "can't join your network. Copy one on with mcuctl put (the board reads it; "
-            "mcuctl never does)."
+            wifi_missing_message(prereqs.get("secrets"), settings_path, bool(prereqs.get("settings")))
         )
-    elif not prereqs.get("names"):
-        problems.append("The board's secrets.py doesn't define WIFI_SSID and WIFI_PASSWORD.")
     return problems
 
 
@@ -387,20 +470,20 @@ def prereq_problems(prereqs: dict[str, Any]) -> list[str]:
 # CircuitPython: the settings.toml block
 # --------------------------------------------------------------------------
 
-#: What "Enable Wi-Fi access" checks on a CircuitPython board, without printing
-#: anything from secrets.py: whether it has Wi-Fi credentials to copy, in the
-#: form this stack uses (WIFI_SSID, WIFI_PASSWORD) or Adafruit's old
-#: ``secrets = {"ssid": ..., "password": ...}``.
+#: Looks for a secrets file on a CircuitPython board by name only, never
+#: importing it, so the message can say how to move it into settings.toml.
 CP_PREREQ_CODE = """\
-_r={'secrets':False}
-try:
- import secrets as _s
- _d=getattr(_s,'secrets',None)
- if not isinstance(_d,dict):
-  _d={}
- _r['secrets']=bool((getattr(_s,'WIFI_SSID',None) or _d.get('ssid')) and (getattr(_s,'WIFI_PASSWORD',None) is not None or _d.get('password') is not None))
-except Exception:
- pass
+import os,sys
+_r={'secrets':None}
+for _d in sys.path:
+ for _n in ('secrets.py','secrets.mpy'):
+  _p=(_d.rstrip('/') or '')+'/'+_n
+  try:
+   os.stat(_p)
+   if not _r['secrets']:
+    _r['secrets']=_p
+  except OSError:
+   pass
 print(repr(_r))
 del _r
 """
@@ -439,11 +522,9 @@ def render_settings_block(keys: list[str], *, created: bool = False, values: Opt
     return "\n".join(lines) + "\n"
 
 
-#: Runs on the CircuitPython board: builds the settings.toml block there, from
-#: its own secrets.py, and puts it at the top of the file. The Wi-Fi name and
-#: password never leave the board; it prints only an ``MCUCTL-`` status line.
-#: ``{path}``, ``{begin}``, ``{end}``, ``{keys}``, ``{webpw}`` are filled in by
-#: ``cp_enable_code``.
+#: Runs on the CircuitPython board: puts the settings.toml block at the top of
+#: the file. The Wi-Fi login is already in the file, so the block holds only the
+#: web workflow password, and it prints only an ``MCUCTL-`` status line.
 CP_ENABLE_CODE = """\
 def _mcuctl_cp(path, begin, note_new, note_old, end, keys, webpw):
  try:
@@ -455,22 +536,6 @@ def _mcuctl_cp(path, begin, note_new, note_old, end, keys, webpw):
   old=''
   created=True
  v={{'CIRCUITPY_WEB_API_PASSWORD':webpw}}
- if 'CIRCUITPY_WIFI_SSID' in keys or 'CIRCUITPY_WIFI_PASSWORD' in keys:
-  try:
-   import secrets as s
-  except ImportError:
-   return 'MCUCTL-ERR no secrets.py'
-  d=getattr(s,'secrets',None)
-  if not isinstance(d,dict):
-   d={{}}
-  ssid=getattr(s,'WIFI_SSID',None) or d.get('ssid')
-  pw=getattr(s,'WIFI_PASSWORD',None)
-  if pw is None:
-   pw=d.get('password')
-  if not ssid or pw is None:
-   return 'MCUCTL-ERR secrets.py has no Wi-Fi name and password'
-  v['CIRCUITPY_WIFI_SSID']=ssid
-  v['CIRCUITPY_WIFI_PASSWORD']=pw
  out=begin+(note_new if created else note_old)+'\\n'
  for k in keys:
   out+=k+' = "'+str(v[k]).replace('\\\\','\\\\\\\\').replace('"','\\\\"')+'"\\n'

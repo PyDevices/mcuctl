@@ -72,24 +72,27 @@ The rule is that it works on stock MicroPython and stock CircuitPython, using
 the files each already reads. A helper library on the board would be one more
 thing to install first, and mcuctl has no business requiring one.
 
-On MicroPython that is `secrets.py` for the network, `webrepl_cfg.py` for the
+On MicroPython that is `settings.toml` for the network, `webrepl_cfg.py` for the
 password and a short `boot.py` block that uses only `network` and `webrepl`.
+`settings.toml` is the one file you edit on both interpreters, with the keys
+CircuitPython already reads, so the block carries a small reader for those two
+keys instead of needing a library on a stock board.
 The password lives in `webrepl_cfg.py` because that is where `webrepl.start()`
 looks for it, which keeps it out of a file people paste into issues. The block
 runs inside a function so its names don't linger in `boot.py`'s namespace, and
 gives up after 20 seconds (30 with `wifi_manager`) so a missing network never holds a boot forever.
 
-On CircuitPython the same job is three settings in `settings.toml`, which the
-firmware reads itself. They go at the top of the file, as the `boot.py` block
-does, so removing them gives back the original bytes and they can't land inside
-a TOML table. The Wi-Fi name and password are copied by code running on the board, because
-the other choices were worse: prompting for them would put credentials through
-the host and its logs, and reading `secrets.py` from the host is exactly what
-mcuctl avoids. The exception is a board whose USB drive your computer has
+On CircuitPython the same job is a setting in `settings.toml`, which the firmware
+reads itself. It goes at the top of the file, as the `boot.py` block does, so
+removing it gives back the original bytes and it can't land inside a TOML table.
+The Wi-Fi name and password are never asked for or read by mcuctl: they have to
+be in the file already, because prompting for them would put credentials through
+the host and its logs. The exception is a board whose USB drive your computer has
 mounted: CircuitPython won't let the board write then, so mcuctl writes through
 the drive and asks you to type the login, which goes straight into the file.
-If `settings.toml` already has them, mcuctl
-leaves them alone.
+If `settings.toml` already has them, mcuctl leaves them alone. Getting them out
+of an old `secrets.py` is `mcuctl convert-secrets`, which parses the file as text
+and prints key names only.
 
 Everything the confirmation shows has passwords and the Wi-Fi name replaced, and
 none of them reaches a log. The browser, VS Code and `mcuctl wifi enable` all
