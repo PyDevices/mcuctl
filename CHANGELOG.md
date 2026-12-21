@@ -1,3 +1,7 @@
+## v0.3.1rc17 (2026-12-21)
+
+- omip: preserve installs when ownership staging runs out of space (#389)
+
 ## v0.3.1rc16 (2026-12-21)
 
 - omip: remove superseded source and bytecode files (#386)
