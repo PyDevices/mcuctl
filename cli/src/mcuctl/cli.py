@@ -45,7 +45,17 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import __version__, ble, boards, config, convert_secrets, hold, package_search, webrepl, wifiboard
+from . import (
+    __version__,
+    ble,
+    boards,
+    config,
+    convert_secrets,
+    hold,
+    package_search,
+    webrepl,
+    wifiboard,
+)
 from .firmware_download import (
     DOWNLOAD_BOARD_HELP,
     DOWNLOAD_VERSION_HELP,
@@ -2129,10 +2139,16 @@ def cmd_convert_secrets(ns: argparse.Namespace) -> None:
         print(f"Already in {done.path} with the same value: {', '.join(done.same)}")
     if not done.added:
         print(f"Nothing to add to {done.path}.")
-    print(
-        f"Boards read Wi-Fi from settings.toml, not {source.name}. Copy the new file to the board "
-        f"with mcuctl put; once the board has joined, you can delete {source.name} (mcuctl doesn't)."
-    )
+    if done.skipped:
+        print(
+            f"Boards read Wi-Fi from settings.toml, not {source.name}. Copy the new file to the board "
+            f"with mcuctl put. Keep {source.name} until you've dealt with the entries listed below."
+        )
+    else:
+        print(
+            f"Boards read Wi-Fi from settings.toml, not {source.name}. Copy the new file to the board "
+            f"with mcuctl put; once the board has joined, you can delete {source.name} (mcuctl doesn't)."
+        )
     if done.skipped:
         print("Not carried over (settings.toml holds strings and whole numbers):", file=sys.stderr)
         for name, why in done.skipped:

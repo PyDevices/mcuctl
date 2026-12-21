@@ -765,6 +765,49 @@ class WifiAccessTests(unittest.TestCase):
         plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
         self.assertIn("mcuctl get /settings.toml settings.toml;", plan["problems"][0])
 
+    def test_a_compiled_secrets_file_is_not_offered_for_conversion(self):
+        for settings in (False, True):
+            board = FakeBoard(
+                prereqs={"webrepl": True, "settings": settings, "wifi": False, "secrets": "/lib/secrets.mpy"}
+            )
+            message = self.serial_session(board).wifi_access_plan("enable", "p4wifi")["problems"][0]
+            self.assertNotIn("mcuctl get /lib/secrets.mpy", message)
+            self.assertIn("original secrets.py", message)
+            self.assertIn("CIRCUITPY_WIFI_SSID", message)
+        board = FakeBoard(boot=None)
+        board.cp_secrets_path = "/secrets.mpy"
+        plan = self.serial_session(board, "circuitpython").wifi_access_plan("enable", "web1")
+        self.assertNotIn("mcuctl get /secrets.mpy", plan["problems"][0])
+        self.assertIn("original secrets.py", plan["problems"][0])
+
+    def test_a_py_beats_an_mpy_wherever_they_sit_on_the_path(self):
+        for code in (wifiboard.prereq_code(), wifiboard.CP_PREREQ_CODE):
+            with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+                Path(first, "secrets.mpy").write_bytes(b"")
+                Path(second, "secrets.py").write_bytes(b"")
+                out = io.StringIO()
+                with (
+                    mock.patch.object(sys, "path", [first, second]),
+                    contextlib.redirect_stdout(out),
+                ):
+                    exec(code, {})
+                self.assertIn(str(Path(second, "secrets.py")), out.getvalue())
+
+    def test_the_check_wants_a_double_quoted_value_as_the_boot_block_does(self):
+        def ready(text):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp, "settings.toml")
+                path.write_text(text)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    exec(wifiboard.prereq_code(str(path)), {})
+                return eval(out.getvalue())["wifi"]
+
+        self.assertTrue(ready('CIRCUITPY_WIFI_SSID = "n"\nCIRCUITPY_WIFI_PASSWORD = "p"\n'))
+        self.assertFalse(ready("CIRCUITPY_WIFI_SSID = 'n'\nCIRCUITPY_WIFI_PASSWORD = \"p\"\n"))
+        self.assertFalse(ready('CIRCUITPY_WIFI_SSID = "n"\nCIRCUITPY_WIFI_PASSWORD = 7\n'))
+        self.assertFalse(ready('CIRCUITPY_WIFI_SSID = "n"\n'))
+
     def test_the_board_check_never_imports_the_secrets_file(self):
         for code in (wifiboard.prereq_code(), wifiboard.CP_PREREQ_CODE):
             self.assertNotIn("import secrets", code)

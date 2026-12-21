@@ -140,6 +140,36 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(parsed.values, {"OK": "x"})
         self.assertEqual({n for n, _ in parsed.skipped}, {"F", "B", "L", "E", "N", "C", "BY", "(line 9)"})
 
+    def test_assignments_inside_blocks_are_reported_by_name_and_line_never_value(self):
+        source = (
+            "import os\n"
+            "try:\n"
+            '    A = "a-marker"\n'
+            "except Exception:\n"
+            '    A = "b-marker"\n'
+            "if os.name:\n"
+            '    B = "c-marker"\n'
+            "with open('x') as f:\n"
+            '    C = "d-marker"\n'
+            "for i in range(2):\n"
+            '    D = "e-marker"\n'
+            "while 0:\n"
+            '    E: str = "f-marker"\n'
+            "if 1:\n"
+            "    if 1:\n"
+            '        secrets = {"ssid": "g-marker"}\n'
+            'OK = "x"\n'
+            'OK += "y-marker"\n'
+        )
+        parsed = convert_secrets.parse_secrets(source.encode())
+        self.assertEqual(parsed.values, {"OK": "x"})
+        names = {n for n, _ in parsed.skipped}
+        for want in ("A (line 3)", "A (line 5)", "B (line 7)", "C (line 9)", "D (line 11)", "E (line 13)"):
+            self.assertIn(want, names)
+        self.assertTrue(any(n.startswith("secrets") and "line 16" in n for n in names), names)
+        self.assertTrue(any("line 18" in n for n in names), names)
+        self.assertNotIn("marker", repr(parsed.skipped))
+
     def test_nothing_is_ever_executed(self):
         marker = Path(tempfile.gettempdir()) / "mcuctl-convert-must-not-run"
         marker.unlink(missing_ok=True)
@@ -187,11 +217,20 @@ class ConvertTests(Scratch):
         self.assertIn(str(dest), out)
         self.assertIn("RATIO", err)
         self.assertIn("couldn't be carried over", err)
-        self.assertIn("you can delete secrets.py", out)
+        self.assertNotIn("you can delete", out)
+        self.assertIn("Keep secrets.py", out)
         self.assertTrue(src.exists())
         for text in (out, err, logs):
             for marker in MARKERS:
                 self.assertNotIn(marker, text)
+
+    def test_a_skipped_block_assignment_stops_the_delete_advice_and_exits_one(self):
+        src = self.write('WIFI_SSID = "n"\ntry:\n    WIFI_PASSWORD = "p-marker"\nexcept OSError:\n    pass\n')
+        status, out, err, _ = self.run_cli(src)
+        self.assertEqual(status, 1)
+        self.assertIn("WIFI_PASSWORD (line 3)", err)
+        self.assertNotIn("you can delete", out)
+        self.assertNotIn("marker", out + err)
 
     def test_a_clean_file_exits_zero(self):
         src = self.write('WIFI_SSID = "n"\nWIFI_PASSWORD = "p"\n')
@@ -508,6 +547,13 @@ exec(open(sys.argv[1]).read())
         text = b'# caf\xe9\nCIRCUITPY_WIFI_SSID = "n"\nCIRCUITPY_WIFI_PASSWORD = "p"\n'
         stdout, stderr = self.run_block(text)
         self.assertIn("JOIN %s %s" % (b"n".hex(), b"p".hex()), stdout, stderr)
+
+    def test_an_eight_digit_escape_reads_the_same_as_the_converter_reads_it(self):
+        stdout, stderr = self.run_block(
+            'CIRCUITPY_WIFI_SSID = "a\\U0001f4f6b"\nCIRCUITPY_WIFI_PASSWORD = "p\\u00e9"\n', "manager"
+        )
+        want = "REMEMBER %s %s" % ("a\U0001f4f6b".encode().hex(), "p\u00e9".encode().hex())
+        self.assertIn(want, stdout.splitlines(), stderr)
 
     def test_a_bad_escape_prints_no_part_of_the_value(self):
         stdout, stderr = self.run_block('CIRCUITPY_WIFI_SSID = "n"\nCIRCUITPY_WIFI_PASSWORD = "pw-marker-\\uZZZZ"\n')

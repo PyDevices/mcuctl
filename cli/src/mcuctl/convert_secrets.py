@@ -141,15 +141,42 @@ def parse_secrets(source: bytes) -> Conversion:
         else:
             skip(label, _type_name(value))
 
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Assign):
-            for target in stmt.targets:
-                if isinstance(target, ast.Name):
-                    take(target.id, stmt.value, stmt.lineno)
-                else:
+    #: Statements that hold other statements. A def or class is left out: what
+    #: it assigns is local to it, not a setting.
+    nested = (ast.If, ast.Try, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)
+    if hasattr(ast, "TryStar"):
+        nested += (ast.TryStar,)
+
+    def visit(stmts: list[ast.stmt], inside: bool) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if not isinstance(target, ast.Name):
+                        skip(f"(line {stmt.lineno})", "not a plain name")
+                    elif inside:
+                        skip(f"{target.id} (line {stmt.lineno})", "inside an if, try, with or loop block")
+                    else:
+                        take(target.id, stmt.value, stmt.lineno)
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                if not isinstance(stmt.target, ast.Name):
                     skip(f"(line {stmt.lineno})", "not a plain name")
-        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
-            take(stmt.target.id, stmt.value, stmt.lineno)
+                elif inside:
+                    skip(f"{stmt.target.id} (line {stmt.lineno})", "inside an if, try, with or loop block")
+                else:
+                    take(stmt.target.id, stmt.value, stmt.lineno)
+            elif isinstance(stmt, ast.AugAssign):
+                who = stmt.target.id if isinstance(stmt.target, ast.Name) else "an expression"
+                skip(f"{who} (line {stmt.lineno})", "changed by an operator such as +=")
+            elif isinstance(stmt, nested):
+                for body in ("body", "orelse", "finalbody"):
+                    visit(getattr(stmt, body, []), True)
+                for handler in getattr(stmt, "handlers", []):
+                    visit(handler.body, True)
+            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    visit(case.body, True)
+
+    visit(tree.body, False)
 
     for key, shapes in found.items():
         if len({(type(v), v) for v in shapes.values()}) > 1:

@@ -16,7 +16,8 @@ MicroPython or CircuitPython ship has to be on the board.
 
 Either way the Wi-Fi name and password come from the board's `settings.toml`,
 never from mcuctl: it only checks they are there, and the board reads them.
-They are two lines, with the keys CircuitPython itself uses:
+They are two lines, with the keys CircuitPython itself uses and the values in
+double quotes:
 
 ```toml
 CIRCUITPY_WIFI_SSID = "your network name"
@@ -25,38 +26,6 @@ CIRCUITPY_WIFI_PASSWORD = "your password"
 
 If your board has them in a `secrets.py` instead, [move them across](#move-your-old-secrets-file)
 first.
-
-## Move your old secrets file
-
-Boards no longer read `secrets.py`. `mcuctl convert-secrets` turns one into a
-`settings.toml` on your computer, with no board attached:
-
-```bash
-mcuctl get /secrets.py secrets.py
-mcuctl convert-secrets secrets.py
-mcuctl put settings.toml /settings.toml
-```
-
-It reads `secrets.py` as text and never runs it. The Wi-Fi name and password,
-under any of the names people used (`WIFI_SSID`, `SSID`, `ssid`, or Adafruit's
-`secrets = {"ssid": ..., "password": ...}`), become `CIRCUITPY_WIFI_SSID` and
-`CIRCUITPY_WIFI_PASSWORD`. Every other string or whole number keeps its own
-name. It prints the names it wrote and how many, never a value:
-
-```text
-Wrote 4 key(s) to settings.toml: CIRCUITPY_WIFI_SSID, CIRCUITPY_WIFI_PASSWORD, API_TOKEN, PORT
-Boards read Wi-Fi from settings.toml, not secrets.py. Copy the new file to the board with mcuctl put; once the board has joined, you can delete secrets.py (mcuctl doesn't).
-```
-
-A float, a list, a `True`, a calculation or a name that can't be a settings key
-can't go into `settings.toml`. Those are listed by name on the error output, the
-rest is still written, and the command exits with status 1.
-
-If the board already has a `settings.toml`, `mcuctl get /settings.toml settings.toml`
-first, then run `mcuctl convert-secrets secrets.py -o settings.toml`. It keeps
-every byte already in that file and adds only the keys it lacks, above the first
-`[table]`. A key that's already there with a different value stops it, naming the
-key, and nothing is written. Delete `secrets.py` from the board once it has joined.
 
 ### MicroPython
 
@@ -106,7 +75,7 @@ The board's `settings.toml` needs `CIRCUITPY_WIFI_SSID` and
 `CIRCUITPY_WIFI_PASSWORD`. **Enable** puts `CIRCUITPY_WEB_API_PASSWORD`, which is
 your password, at the top of `/settings.toml`, and the change you confirm shows
 it as `*****`. If the Wi-Fi keys are missing, mcuctl says which two lines to add,
-or, when the board still has a `secrets.py`, the three commands that
+or, when the board still has a `secrets.py`, the commands that
 [move it across](#move-your-old-secrets-file).
 
 CircuitPython has no WebREPL, so `webrepl_cfg.py` is MicroPython-only and mcuctl
@@ -124,6 +93,42 @@ type the Wi-Fi name and password (nothing is printed or logged), and writes them
 with the web password. The browser and editor stop with an error instead; turn
 the board's USB drive off with `storage.disable_usb_drive()` in `boot.py` and try
 again, or add the two Wi-Fi lines to `settings.toml` yourself first.
+
+## Move your old secrets file
+
+Boards no longer read `secrets.py`. `mcuctl convert-secrets` turns one into a
+`settings.toml` on your computer, with no board attached:
+
+```bash
+mcuctl get /secrets.py secrets.py
+mcuctl convert-secrets secrets.py
+mcuctl put settings.toml /settings.toml
+```
+
+It reads `secrets.py` as text and never runs it, so a compiled `secrets.mpy` can't
+be converted: use the original `secrets.py`, or write the two lines yourself. The Wi-Fi name and password,
+under any of the names people used (`WIFI_SSID`, `SSID`, `ssid`, or Adafruit's
+`secrets = {"ssid": ..., "password": ...}`), become `CIRCUITPY_WIFI_SSID` and
+`CIRCUITPY_WIFI_PASSWORD`. Every other string or whole number keeps its own
+name. It prints the names it wrote and how many, never a value:
+
+```text
+Wrote 4 key(s) to settings.toml: CIRCUITPY_WIFI_SSID, CIRCUITPY_WIFI_PASSWORD, API_TOKEN, PORT
+Boards read Wi-Fi from settings.toml, not secrets.py. Copy the new file to the board with mcuctl put; once the board has joined, you can delete secrets.py (mcuctl doesn't).
+```
+
+A float, a list, a `True`, a calculation or a name that can't be a settings key
+can't go into `settings.toml`. Neither can an assignment inside a `try`, `if`,
+`with` or loop, or one changed with `+=`. Those are listed by name (and line,
+for the ones inside a block) on the error output, the rest is still written, the
+command exits with status 1, and it doesn't tell you `secrets.py` can be deleted.
+
+If the board already has a `settings.toml`, `mcuctl get /settings.toml settings.toml`
+first, then run `mcuctl convert-secrets secrets.py -o settings.toml`. It keeps
+every byte already in that file and adds only the keys it lacks, above the first
+`[table]`. A key that's already there with a different value stops it, naming the
+key, and nothing is written. Delete `secrets.py` from the board once it has joined,
+and only if the command listed nothing as left behind.
 
 ## Connect
 

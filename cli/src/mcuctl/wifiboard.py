@@ -188,7 +188,7 @@ def check_new_password(password: Optional[str]) -> str:
 #: stay behind in boot.py. It needs only what stock MicroPython has (`network`,
 #: `webrepl`): it reads CIRCUITPY_WIFI_SSID and CIRCUITPY_WIFI_PASSWORD from
 #: settings.toml itself (the first line for a key wins, a [table] ends the
-#: search, strings take \\ \" \n \r \t and \uXXXX). `wifi_manager`, when the
+#: search, strings take \\ \" \n \r \t, \uXXXX and \UXXXXXXXX). `wifi_manager`, when the
 #: board has one that can `remember` a network, is told the pair and joins
 #: and keeps joining in the background, and the block waits for it at most 30 s.
 #: Without it, a board gets the plain join below, which waits 20 s. ``@PATH@``
@@ -219,6 +219,9 @@ def _mcuctl_wifi():
                             if v[i : i + 1] == "u":
                                 s += chr(int(v[i + 1 : i + 5], 16))
                                 i += 4
+                            elif v[i : i + 1] == "U":
+                                s += chr(int(v[i + 1 : i + 9], 16))
+                                i += 8
                             else:
                                 s += {"n": "\n", "r": "\r", "t": "\t"}.get(v[i : i + 1], v[i : i + 1])
                         else:
@@ -393,7 +396,8 @@ def sha256_text(content: Optional[str]) -> Optional[str]:
 
 #: What "Enable Wi-Fi access" needs on a MicroPython board, checked without
 #: printing a value: webrepl, whether settings.toml exists and defines the two
-#: Wi-Fi keys, and the path of a secrets file found by name only (never
+#: Wi-Fi keys with a double-quoted value (the only kind the boot block reads),
+#: and the path of a secrets file found by name only (never
 #: imported), so the message can say how to move it. ``@PATH@`` is the board's
 #: settings.toml.
 PREREQ_CODE = """\
@@ -410,13 +414,15 @@ try:
   _l=_l.strip()
   if _l[:1]==b'[':
    break
-  _k.add(_l.partition(b'=')[0].strip())
+  _a,_e,_v=_l.partition(b'=')
+  if _e and _v.strip()[:1]==b'"':
+   _k.add(_a.strip())
  _r['settings']=True
  _r['wifi']=b'CIRCUITPY_WIFI_SSID' in _k and b'CIRCUITPY_WIFI_PASSWORD' in _k
 except OSError:
  pass
-for _d in sys.path:
- for _n in ('secrets.py','secrets.mpy'):
+for _n in ('secrets.py','secrets.mpy'):
+ for _d in sys.path:
   _p=(_d.rstrip('/') or '')+'/'+_n
   try:
    os.stat(_p)
@@ -436,10 +442,15 @@ def prereq_code(settings_path: str = SETTINGS_PATH) -> str:
 def wifi_missing_message(secrets_path: Optional[str], settings_path: str, settings_exists: bool) -> str:
     """What to say when a board has no Wi-Fi name and password in its settings.toml.
 
-    With a secrets.py on the board, the three commands that carry it across;
-    without one, the two lines to add.
+    With a secrets.py on the board, the commands that carry it across (one more
+    when a settings.toml is already there to merge into); with only a compiled
+    secrets.mpy, which can't be converted, or with neither, the two lines to add.
     """
-    if secrets_path:
+    add_lines = (
+        ("(mcuctl get it, edit it, mcuctl put it back)" if settings_exists else f"(mcuctl put a new settings.toml to {settings_path})")
+        + ': CIRCUITPY_WIFI_SSID = "your network name" and CIRCUITPY_WIFI_PASSWORD = "your password".'
+    )
+    if secrets_path and secrets_path.endswith(".py"):
         steps = [f"mcuctl get {secrets_path} secrets.py"]
         if settings_exists:
             steps.insert(0, f"mcuctl get {settings_path} settings.toml")
@@ -449,11 +460,16 @@ def wifi_missing_message(secrets_path: Optional[str], settings_path: str, settin
             f"and password belong in {settings_path} as CIRCUITPY_WIFI_SSID and CIRCUITPY_WIFI_PASSWORD. "
             "To move them across, run these, then enable again: " + "; ".join(steps) + "."
         )
+    if secrets_path:
+        return (
+            f"The board has a {secrets_path}, which is compiled, so mcuctl can't convert it, and boards "
+            f"no longer read it: the Wi-Fi name and password belong in {settings_path}. If you still have the "
+            f"original secrets.py, run mcuctl convert-secrets on it and mcuctl put the result to {settings_path}. "
+            f"Or add these two lines to {settings_path} " + add_lines
+        )
     return (
         f"{settings_path} has no CIRCUITPY_WIFI_SSID and CIRCUITPY_WIFI_PASSWORD, so the board "
-        "can't join your network. Add these two lines to it "
-        + ("(mcuctl get it, edit it, mcuctl put it back)" if settings_exists else f"(mcuctl put a new settings.toml to {settings_path})")
-        + ': CIRCUITPY_WIFI_SSID = "your network name" and CIRCUITPY_WIFI_PASSWORD = "your password".'
+        "can't join your network. Add these two lines to it " + add_lines
     )
 
 
@@ -478,8 +494,8 @@ def prereq_problems(prereqs: dict[str, Any], settings_path: str = SETTINGS_PATH)
 CP_PREREQ_CODE = """\
 import os,sys
 _r={'secrets':None}
-for _d in sys.path:
- for _n in ('secrets.py','secrets.mpy'):
+for _n in ('secrets.py','secrets.mpy'):
+ for _d in sys.path:
   _p=(_d.rstrip('/') or '')+'/'+_n
   try:
    os.stat(_p)
