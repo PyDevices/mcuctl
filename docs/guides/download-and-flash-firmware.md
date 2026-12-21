@@ -145,6 +145,12 @@ back on, found by the MAC in its USB serial number. If no download port
 appears, hold BOOT, tap RESET, choose the new port and flash again;
 [Recover a board](recover-a-board.md) covers the stubborn cases.
 
+An image's header names the chip revisions it runs on, and mcuctl refuses one
+whose range leaves out the attached chip before writing anything, because the
+board wouldn't boot it. The message gives both revisions and, for a P4
+download on the wrong side of v3.0, the variant to try instead.
+`esptool image-info FILE` shows an image's range.
+
 `--before` and `--after` choose esptool's reset on either side of the write:
 `--before no-reset` for a board already in its ROM loader, or `--after
 watchdog-reset` for one that a plain reset leaves in download mode.
