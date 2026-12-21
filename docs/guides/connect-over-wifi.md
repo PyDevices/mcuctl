@@ -97,9 +97,11 @@ again, or add the two Wi-Fi lines to `settings.toml` yourself first.
 ## Move your old secrets file
 
 `mcuctl wifi enable` reads the Wi-Fi name and password from `settings.toml`, and
-`secrets.py` is being retired. The command changes nothing until the board has a
-`settings.toml`. `mcuctl convert-secrets` turns a `secrets.py` into one on your computer, with no
-board attached:
+`secrets.py` is being retired. If `CIRCUITPY_WIFI_SSID` or
+`CIRCUITPY_WIFI_PASSWORD` is missing, the command stops and changes nothing,
+unless your computer has a CircuitPython board's drive mounted, when it asks you
+for them. `mcuctl convert-secrets` turns a `secrets.py` into a `settings.toml`
+on your computer, with no board attached:
 
 ```bash
 mcuctl get /secrets.py secrets.py
@@ -127,8 +129,8 @@ command exits with status 1, and it doesn't tell you `secrets.py` can be deleted
 
 If the board already has a `settings.toml`, `mcuctl get /settings.toml settings.toml`
 first, then run the same `mcuctl convert-secrets secrets.py`: it merges into the
-`settings.toml` it finds beside it. It keeps every byte already in that file and adds only the keys it lacks, above the first
-`[table]`. A key that's already there with a different value stops it, naming the
+`settings.toml` it finds beside it. It keeps every byte already in that file and
+adds only the keys it lacks, above the first `[table]`. A key that's already there with a different value stops it, naming the
 key, and nothing is written. Delete `secrets.py` from the board once it has joined,
 and only if the command listed nothing as left behind.
 
