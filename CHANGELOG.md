@@ -1,3 +1,9 @@
+## v0.3.1rc14 (2026-12-21)
+
+- WSL: retry the Windows sidecar on init’s interop socket (#380)
+- mcuctl put: report a full filesystem for Errno 28 (#381)
+- wifi enable: only mention the password when one was refused (#378)
+
 ## v0.3.1rc13 (2026-12-21)
 
 - convert-secrets: settings.toml from a secrets.py; Wi-Fi access reads settings.toml (#375)
