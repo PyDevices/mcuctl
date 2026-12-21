@@ -20,7 +20,7 @@ import json
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -135,6 +135,9 @@ class FolderBoard:
             # mpremote's fs_exists turns only an ENOENT it recognises into False.
             raise TransportExecError(1, "Traceback (most recent call last):\r\nOSError: [Errno 2] No such file/directory\r\n")
         return False
+
+    def fs_isdir(self, path):
+        return self._at(path).is_dir()
 
     def fs_listdir(self, path):
         return [
@@ -251,6 +254,112 @@ class Base(unittest.TestCase):
         folder = self.board_root / libs.lstrip("/") / omip.RECORDS
         return {p.name: p.read_text().splitlines() for p in sorted(folder.glob("*"))}
 
+
+    def assert_interrupted_install_can_retry(self, channel: str, *, drive: bool = False):
+        files = {f"{name}.mpy": name.encode() * 3000 for name in "abc"}
+        add_package(self.ours_root, channel, "big", files)
+        self.board.space = 12000
+        disconnected = False
+        serial_write = self.board.fs_writefile
+        drive_write = Path.write_bytes
+        drive_unlink = Path.unlink
+
+        def check_link(path):
+            nonlocal disconnected
+            if str(path).endswith("c.mpy.part"):
+                disconnected = True
+            if disconnected:
+                raise TransportError("unplugged")
+
+        def write_serial(path, data, **kwargs):
+            check_link(path)
+            return serial_write(path, data, **kwargs)
+
+        def write_drive(path, data):
+            check_link(path)
+            return drive_write(path, data)
+
+        def unlink_drive(path, **kwargs):
+            check_link(path)
+            drive_unlink(path, **kwargs)
+
+        def guard(method):
+            def call(path):
+                check_link(path)
+                return method(path)
+            return call
+
+        with ExitStack() as patches:
+            if drive:
+                patches.enter_context(mock.patch.object(Path, "write_bytes", write_drive))
+                patches.enter_context(mock.patch.object(Path, "unlink", unlink_drive))
+            else:
+                patches.enter_context(mock.patch.object(self.board, "fs_writefile", write_serial))
+                for name in ("fs_rmfile", "fs_rmdir"):
+                    patches.enter_context(mock.patch.object(self.board, name, guard(getattr(self.board, name))))
+            with self.assertRaisesRegex(TransportError, "unplugged"):
+                self.install_with_room("big", drive=drive)
+
+        self.assertEqual(self.on_board(), {f"/lib/{name}.mpy.part": files[f"{name}.mpy"] for name in "ab"})
+        # A disconnect later in the stage could also leave the package record.
+        records = self.board_root / "lib" / omip.RECORDS
+        records.mkdir(exist_ok=True)
+        (records / "big.part").write_bytes(b"r" * 3000)
+        (self.board_root / "lib" / "other.part").write_bytes(b"unrelated")
+
+        result = self.install_with_room("big", drive=drive)
+
+        self.assertEqual(result["skipped"], [])
+        self.assertEqual(self.on_board(), {f"/lib/{path}": data for path, data in files.items()} | {
+            "/lib/other.part": b"unrelated",
+        })
+        self.assertEqual(self.records(), {"big": ["1.0", "/lib/a.mpy", "/lib/b.mpy", "/lib/c.mpy"]})
+
+    def install_with_room(self, spec: str, *, drive: bool):
+        if not drive:
+            return self.session.omip_install([spec])
+        with mock.patch.object(
+            self.mod.shutil, "disk_usage",
+            side_effect=lambda path: SimpleNamespace(free=self.board.space - self.board.used()),
+        ):
+            return self.session.omip_install([spec])
+
+    def assert_reclaims_owner_part(self, channel: str, *, drive: bool = False):
+        add_package(self.ours_root, channel, "old", {"a.py": b"old source", "keep.py": b"keep"})
+        add_package(self.ours_root, channel, "unrelated", {"other.py.part": b"installed part"})
+        self.session.omip_install(["old", "unrelated"])
+        lib = self.board_root / "lib"
+        records = lib / omip.RECORDS
+        part_name = "A.MPY.PART" if drive else "a.mpy.part"
+        (lib / part_name).write_bytes(b"planned part")
+        (lib / "sample.py.part").mkdir()
+        self.board.space = self.board.used() + 4700
+        (records / "old.part").write_bytes(b"r" * 5000)
+        (records / "unrelated.part").write_bytes(b"unrelated staging")
+        (lib / "a.mpy.part.part").write_bytes(b"abandoned stage for a.mpy")
+        add_package(self.ours_root, channel, "stock", {
+            "a.mpy": b"new bytecode", part_name: b"planned part",
+            "other.py": b"new other", "sample.py": b"sample",
+        })
+
+        result = self.install_with_room("stock", drive=drive)
+
+        self.assertEqual(result["skipped"], [])
+        self.assertEqual(self.on_board(), {
+            "/lib/a.mpy": b"new bytecode",
+            f"/lib/{part_name}": b"planned part",
+            "/lib/keep.py": b"keep",
+            "/lib/other.py": b"new other",
+            "/lib/other.py.part": b"installed part",
+            "/lib/sample.py": b"sample",
+        })
+        self.assertTrue((lib / "sample.py.part").is_dir())
+        self.assertEqual(self.records(), {
+            "old": ["1.0", "/lib/keep.py"],
+            "stock": ["1.0", "/lib/a.mpy", f"/lib/{part_name}", "/lib/other.py", "/lib/sample.py"],
+            "unrelated": ["1.0", "/lib/other.py.part"],
+            "unrelated.part": ["unrelated staging"],
+        })
 
     def assert_record_staging_failure(self, channel: str):
         add_package(self.ours_root, channel, "stock", {"spibus.mpy": b"old bytecode"})
@@ -806,6 +915,12 @@ class Records(Base):
         self.assertEqual(self.on_board(), {"/lib/spibus.py": b"old spibus"})
         self.assertEqual(self.records(), {"old": ["1.0", "/lib/spibus.py"]})
 
+    def test_an_interrupted_install_can_retry_on_a_tight_filesystem(self):
+        self.assert_interrupted_install_can_retry("6")
+
+    def test_reclaims_owner_part_and_preserves_live_parts(self):
+        self.assert_reclaims_owner_part("6")
+
     def test_a_failed_record_rewrite_leaves_ownership_for_a_retry(self):
         self.assert_record_staging_failure("6")
 
@@ -1225,6 +1340,16 @@ class CircuitPython(Base):
         self.board.readonly = True
         self.session._circuitpy_msc_root = lambda: self.board_root
         self.assert_install_ignores_unreadable_records("11.x")
+
+    def test_an_interrupted_drive_install_can_retry_on_a_tight_filesystem(self):
+        self.board.readonly = True
+        self.session._circuitpy_msc_root = lambda: self.board_root
+        self.assert_interrupted_install_can_retry("11.x", drive=True)
+
+    def test_reclaims_drive_owner_part_and_preserves_live_parts(self):
+        self.board.readonly = True
+        self.session._circuitpy_msc_root = lambda: self.board_root
+        self.assert_reclaims_owner_part("11.x", drive=True)
 
     def test_a_failed_drive_record_rewrite_leaves_ownership_for_a_retry(self):
         self.board.readonly = True

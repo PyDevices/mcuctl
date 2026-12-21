@@ -282,22 +282,50 @@ def _omip_room_needed(unit: dict[str, Any], block: int) -> int:
 
 def _omip_land(
     first_removals, units, write, rename, remove, present, logs, remove_folder, room, asked,
-    target, record_names, read_record,
+    target, record_names, read_record, destinations, is_dir,
 ) -> list[str]:
     """Stage package files and ownership records before publishing either."""
+    from . import omip
+
     skipped: list[str] = []
     ordered = _omip_in_order(units)
     package_parts: dict[int, list[tuple[str, str]]] = {}
     owner_parts: list[tuple[str, str]] = []
     folders_there = {"", "/"}
     new_folders: list[str] = []
-    destinations = {path for unit in units for path, _ in unit["writes"]}
-    destinations.update(unit["record"][0] for unit in units if unit["record"] is not None)
+    records = _omip_read_records(target, record_names, read_record, logs) if destinations else {}
+    protected = destinations | {omip.record_path(target, name) for name in records}
+    possible_siblings = set()
+    for unit in units:
+        files = set(unit.get("files", ()))
+        possible_siblings.update({_omip_sibling(path) for path in files} - files - {None})
+    owner_records = set()
+    for name, (_, files) in records.items():
+        protected.update(files)
+        if possible_siblings.intersection(files):
+            owner_records.add(omip.record_path(target, name))
+
+    # A lost connection can leave parts on the board. Reclaim only the slots
+    # this plan can use before they count against its first space check.
+    # FAT can give the same path different spellings by case.
+    reserved = {path.casefold() for path in protected}
+    stage_paths: dict[str, str] = {}
+    for dest in sorted(destinations | owner_records, key=lambda path: (path.casefold(), path)):
+        part = dest + ".part"
+        while True:
+            key = part.casefold()
+            if key not in reserved:
+                if not present(part):
+                    break
+                if not is_dir(part):
+                    remove(part)
+                    break
+            part += ".part"
+        stage_paths[dest] = part
+        reserved.add(key)
 
     def stage(parts: list[tuple[str, str]], dest: str, data: bytes) -> None:
-        part = dest + ".part"
-        while part in destinations or present(part):
-            part += ".part"
+        part = stage_paths[dest]
         folder = dest.rpartition("/")[0]
         parents: list[str] = []
         while folder not in folders_there:
@@ -307,7 +335,8 @@ def _omip_land(
             if not present(folder):
                 new_folders.append(folder)
             folders_there.add(folder)
-        parts.append((part, dest))
+        if (part, dest) not in parts:
+            parts.append((part, dest))
         write(part, data)
 
     def discard(parts: list[tuple[str, str]]) -> None:
@@ -389,7 +418,7 @@ def _omip_land(
             active = staged_units()
             installed = {path for unit in active for path in unit.get("files", ())}
             siblings, owned, empty, pruned = _omip_sibling_records(
-                target, active, installed, record_names, read_record, logs,
+                target, active, installed, records,
             )
             for path, data, superseded in pruned:
                 try:
@@ -449,7 +478,26 @@ def _omip_sibling(path: str) -> Optional[str]:
     return None
 
 
-def _omip_sibling_records(target, units, installed, record_names, read_record, logs):
+def _omip_read_records(target, record_names, read_record, logs) -> dict[str, tuple[str, list[str]]]:
+    from . import omip
+
+    records = {}
+    for name in sorted(record_names()):
+        # macOS can put AppleDouble sidecars beside records on CIRCUITPY.
+        if name.startswith("._") or name.endswith(".part"):
+            continue
+        path = omip.record_path(target, name)
+        try:
+            record = read_record(path)
+        except UnicodeDecodeError:
+            logs.append(f"Warning: ignoring {path}: invalid UTF-8")
+            continue
+        if record is not None:
+            records[name] = record
+    return records
+
+
+def _omip_sibling_records(target, units, installed, records):
     """Find recorded siblings and the changes their owners' records need."""
     from . import omip
 
@@ -461,21 +509,10 @@ def _omip_sibling_records(target, units, installed, record_names, read_record, l
         return siblings, owned, empty, pruned
 
     replacing = {unit["name"] for unit in units if "files" in unit}
-    for name in sorted(record_names()):
-        # macOS can put AppleDouble sidecars beside records on CIRCUITPY.
-        if name in replacing or name.startswith("._") or name.endswith(".part"):
+    for name, (version, files) in records.items():
+        if name in replacing:
             continue
         path = omip.record_path(target, name)
-        try:
-            record = read_record(path)
-        except UnicodeDecodeError:
-            warning = f"Warning: ignoring {path}: invalid UTF-8"
-            if warning not in logs:
-                logs.append(warning)
-            continue
-        if record is None:
-            continue
-        version, files = record
         superseded = siblings.intersection(files)
         if not superseded:
             continue
@@ -4761,6 +4798,7 @@ print(repr(_out))
             units: list[dict[str, Any]] = []
             unit_of: dict[str, dict[str, Any]] = {}
             claimed = {file for _, _, files in records for file in files}
+            destinations = {dest for dest, _ in planned_files} | {path for path, _, _ in records}
             for path, version, files in records:
                 old = read_record(path)
                 name = path.rpartition("/")[2]
@@ -4834,7 +4872,7 @@ print(repr(_out))
                     target_path,
                     lambda: [e.name for e in self._board_listdir(t, folder) if not e.st_mode & 0x4000]
                     if present(folder) else [],
-                    read_record,
+                    read_record, destinations, t.fs_isdir,
                 )
                 self._sync_remote_fs(t)
             else:
@@ -4849,10 +4887,10 @@ print(repr(_out))
                 "via": "serial" if drive is None else "circuitpy_msc",
                 "skipped": skipped,
                 "_drive": drive,
-                "_land": (first_removals, units, asked, cwd),
+                "_land": (first_removals, units, asked, cwd, destinations),
             }
 
-        def land_on_drive(drive, first_removals, units, asked, cwd, output):
+        def land_on_drive(drive, first_removals, units, asked, cwd, destinations, output):
             # Written by the computer, once the board is back at its REPL.
             logs = _OmipLog([output] if output else [])
 
@@ -4903,7 +4941,7 @@ print(repr(_out))
                 first_removals, units, write, rename, remove, present, logs, remove_folder, room, asked,
                 target_path,
                 lambda: [p.name for p in records_folder.iterdir() if p.is_file()] if records_folder.is_dir() else [],
-                read_record,
+                read_record, destinations, lambda path: map_circuitpy_remote_path(drive, path).is_dir(),
             )
             return skipped, "\n".join(logs)
 
