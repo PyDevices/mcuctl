@@ -642,16 +642,23 @@ def daemon_main(key: str) -> int:
     _write_json(d / STATE, state)
 
     env = spec.get("pump_env")
-    pump = subprocess.Popen(
-        [*cli.own_module_argv(spec["pump_python"], "mcuctl.hold"), "pump"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
-    )
-    assert pump.stdin and pump.stdout and pump.stderr
-    pump.stdin.write((json.dumps(pump_spec) + "\n").encode("utf-8"))
-    pump.stdin.flush()
+    def start_pump(env: Optional[dict]) -> subprocess.Popen:
+        proc = subprocess.Popen(
+            [*cli.own_module_argv(spec["pump_python"], "mcuctl.hold"), "pump"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        assert proc.stdin and proc.stdout and proc.stderr
+        try:
+            proc.stdin.write((json.dumps(pump_spec) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+        except BrokenPipeError:
+            pass  # Read stderr to diagnose the failed launch.
+        return proc
+
+    pump = start_pump(env)
     wlock = threading.Lock()
     # One ask at a time per board: a client leases this for the whole of an
     # ask, from its first byte to the prompt, and it frees when that client's
@@ -665,9 +672,9 @@ def daemon_main(key: str) -> int:
         state.update(kw)
         _write_json(d / STATE, state)
 
-    def read_out() -> None:
+    def read_out(proc: subprocess.Popen) -> None:
         while True:
-            data = pump.stdout.read1(65536)
+            data = proc.stdout.read1(65536)
             if not data:
                 break
             with wlock:
@@ -675,11 +682,12 @@ def daemon_main(key: str) -> int:
                 stream.flush()
                 written[0] += len(data)
             tr.device(data)
-        done.set()
 
-    def read_err() -> None:
-        for raw in pump.stderr:
+    def read_err(proc: subprocess.Popen, stderr_lines: list[str]) -> None:
+        for raw in proc.stderr:
             line = raw.decode("utf-8", "replace").rstrip()
+            if state.get("state") == "starting":
+                stderr_lines.append(line)
             if line.startswith(READY):
                 info = json.loads(line[len(READY) :].strip() or "{}")
                 set_state(state="ready", endpoint=info)
@@ -765,11 +773,42 @@ def daemon_main(key: str) -> int:
 
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
-    for fn in (read_out, read_err, serve):
-        threading.Thread(target=fn, daemon=True).start()
-
-    while not done.wait(0.5):
-        if pump.poll() is not None:
+    threading.Thread(target=serve, daemon=True).start()
+    initial_error = ""
+    for attempt in range(2):
+        stderr_lines = []
+        readers = [threading.Thread(target=read_out, args=(pump,), daemon=True),
+                   threading.Thread(target=read_err, args=(pump, stderr_lines), daemon=True)]
+        for thread in readers:
+            thread.start()
+        while not done.wait(0.5) and pump.poll() is None:
+            pass
+        if done.is_set():
+            break
+        # A descendant may have inherited a pipe; do not wait forever for EOF.
+        for thread in readers:
+            thread.join(timeout=0.5)
+        stderr = "\n".join(stderr_lines)
+        retry_env = (cli._interop_retry_env(spec["pump_python"], env, stderr)
+                     if attempt == 0 and not done.is_set() and state.get("state") == "starting" else None)
+        if retry_env is None:
+            if (initial_error and state.get("state") != "ready") or (
+                state.get("state") == "starting" and cli._interop_failure(stderr)
+            ):
+                set_state(state="failed", error=cli._sidecar_died_message(initial_error + "\n" + stderr))
+            break
+        initial_error = stderr
+        try:
+            pump.stdin.close()
+        except BrokenPipeError:
+            pass
+        if done.is_set():
+            break
+        env = retry_env
+        try:
+            pump = start_pump(env)
+        except OSError as exc:
+            set_state(state="failed", error=cli._sidecar_died_message(initial_error + "\n" + str(exc)))
             break
     # Closing the pump's stdin is its signal to let go of the device.
     try:
