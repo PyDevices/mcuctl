@@ -750,13 +750,13 @@ class WifiAccessTests(unittest.TestCase):
         plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
         self.assertEqual(len(plan["problems"]), 2)
 
-    def test_an_old_secrets_py_gets_the_three_commands_that_carry_it_across(self):
+    def test_an_old_secrets_py_gets_the_commands_that_carry_it_across(self):
         board = FakeBoard(prereqs={"webrepl": True, "settings": False, "wifi": False, "secrets": "/secrets.py"})
         plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
         message = plan["problems"][0]
         for command in (
             "mcuctl get /secrets.py secrets.py",
-            "mcuctl convert-secrets secrets.py -o settings.toml",
+            "mcuctl convert-secrets secrets.py",
             "mcuctl put settings.toml /settings.toml",
         ):
             self.assertIn(command, message)
@@ -764,6 +764,17 @@ class WifiAccessTests(unittest.TestCase):
         board = FakeBoard(prereqs={"webrepl": True, "settings": True, "wifi": False, "secrets": "/lib/secrets.py"})
         plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
         self.assertIn("mcuctl get /settings.toml settings.toml;", plan["problems"][0])
+
+    def test_a_block_already_there_mentions_the_password_only_when_one_was_given(self):
+        boot = wifiboard.render_block() + ORIGINAL_BOOT
+        board = FakeBoard(boot=boot, prereqs={"webrepl": True, "settings": False, "wifi": False, "secrets": "/secrets.py"})
+        board.files["/webrepl_cfg.py"] = b'PASS = "kept"\n'
+        plan = self.serial_session(board).wifi_access_plan("enable", None)
+        self.assertEqual(len(plan["problems"]), 1, plan)
+        self.assertNotIn("change the password", " ".join(plan["problems"]))
+        board = FakeBoard(boot=boot)
+        plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
+        self.assertIn("Disable Wi-Fi access first to change the password", " ".join(plan["problems"]))
 
     def test_a_compiled_secrets_file_is_not_offered_for_conversion(self):
         for settings in (False, True):
@@ -989,7 +1000,7 @@ class WifiAccessTests(unittest.TestCase):
         for command in (
             "mcuctl get /settings.toml settings.toml",
             "mcuctl get /secrets.py secrets.py",
-            "mcuctl convert-secrets secrets.py -o settings.toml",
+            "mcuctl convert-secrets secrets.py",
             "mcuctl put settings.toml /settings.toml",
         ):
             self.assertIn(command, plan["problems"][0])

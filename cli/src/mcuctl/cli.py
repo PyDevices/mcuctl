@@ -2141,12 +2141,12 @@ def cmd_convert_secrets(ns: argparse.Namespace) -> None:
         print(f"Nothing to add to {done.path}.")
     if done.skipped:
         print(
-            f"Boards read Wi-Fi from settings.toml, not {source.name}. Copy the new file to the board "
+            f"Wi-Fi access reads settings.toml, and {source.name} is being retired. Copy the new file to the board "
             f"with mcuctl put. Keep {source.name} until you've dealt with the entries listed below."
         )
     else:
         print(
-            f"Boards read Wi-Fi from settings.toml, not {source.name}. Copy the new file to the board "
+            f"Wi-Fi access reads settings.toml, and {source.name} is being retired. Copy the new file to the board "
             f"with mcuctl put; once the board has joined, you can delete {source.name} (mcuctl doesn't)."
         )
     if done.skipped:
