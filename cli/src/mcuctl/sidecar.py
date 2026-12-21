@@ -4651,6 +4651,7 @@ print(repr(_out))
             t.exec("import sys")
             cwd = t.eval("__import__('os').getcwd()")
             drive = None
+            object_repr = None
             if circuitpython:
                 major = int(t.eval("sys.implementation.version[0]"))
                 channel = omip.channel_for(interpreter, mpy, cp_major=major)
@@ -4673,6 +4674,14 @@ print(repr(_out))
                 major = None
                 # The .mpy version, and the architecture of native code the board loads.
                 board_mpy = int(t.eval("getattr(sys.implementation, '_mpy', 0)") or 0)
+                try:
+                    identity = t.eval(
+                        "(sys.implementation.version, sys.version, (id(0), id(1), id(2)),"
+                        " (id('__name__'), id('__main__')))"
+                    )
+                    object_repr = omip._object_repr_from_identity(identity)
+                except Exception:
+                    object_repr = None
                 mpy_version = board_mpy & 0xFF if mpy else None
                 channel = omip.channel_for(interpreter, mpy, mpy_version=mpy_version)
             # What the firmware has frozen in isn't copied, as omip on the board
@@ -4766,7 +4775,7 @@ print(repr(_out))
                 plan = omip.Plan(
                     str(channel), resolved_target, seen=seen, firmware=firmware,
                     interpreter=interpreter, cp_major=major, read_record=read_record,
-                    mpy=board_mpy, firmware_packages=firmware_packages,
+                    mpy=board_mpy, object_repr=object_repr, firmware_packages=firmware_packages,
                     requires=requires, names=names, versions=versions, builtins=builtins, frozen=frozen,
                 )
                 omip.walk(plan, name, version or None, indexes)
