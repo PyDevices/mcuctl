@@ -155,18 +155,22 @@ export async function pickDevice(rpc: Rpc): Promise<string | null> {
         forget.classList.add("mp-device-forget");
         forget.title = `Forget ${b.name}${b.hasPassword ? " and its saved password" : ""}`;
         forget.setAttribute("aria-label", `Forget ${b.name}`);
+        const entry = h("div", { class: "mp-device-row" }, pick, forget);
         forget.addEventListener("click", (event) => {
           event.stopPropagation();
+          pick.disabled = true;
           forget.disabled = true;
           void forgetWifiBoard(rpc, b, report).then((gone) => {
             if (gone) {
+              entry.remove();
               void load();
             } else {
+              pick.disabled = false;
               forget.disabled = false;
             }
           });
         });
-        list.append(h("div", { class: "mp-device-row" }, pick, forget));
+        list.append(entry);
       }
       list.append(row("Look for Wi-Fi boards…", "boards in Home on this network", () => finish({ scanWifi: true })));
       list.append(row("Type an address…", "IP address or NAME.local", () => finish({ typeAddress: true })));
@@ -177,7 +181,7 @@ export async function pickDevice(rpc: Rpc): Promise<string | null> {
 
     refresh.addEventListener("click", () => void load());
     cancel.addEventListener("click", () => finish(null));
-    body.append(note, status, list, buttons(refresh, cancel));
+    body.append(note, list, status, buttons(refresh, cancel));
     void load();
   });
   if (!choice) {

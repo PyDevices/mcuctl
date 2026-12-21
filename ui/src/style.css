@@ -517,6 +517,9 @@ a.mp-btn {
   color: var(--text-muted);
 }
 .mp-dialog-status {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
   margin: 6px 0;
   padding: 6px 10px;
   border-radius: 6px;
