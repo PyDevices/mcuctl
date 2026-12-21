@@ -750,7 +750,7 @@ class WifiAccessTests(unittest.TestCase):
         plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
         self.assertEqual(len(plan["problems"]), 2)
 
-    def test_an_old_secrets_py_gets_the_three_commands_that_carry_it_across(self):
+    def test_an_old_secrets_py_gets_the_commands_that_carry_it_across(self):
         board = FakeBoard(prereqs={"webrepl": True, "settings": False, "wifi": False, "secrets": "/secrets.py"})
         plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
         message = plan["problems"][0]
