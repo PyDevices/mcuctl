@@ -1,3 +1,7 @@
+## v0.3.1rc16 (2026-12-21)
+
+- omip: remove superseded source and bytecode files (#386)
+
 ## v0.3.1rc15 (2026-12-21)
 
 - Desktop app: forget a remembered Wi-Fi board from the Connect list (#383)
