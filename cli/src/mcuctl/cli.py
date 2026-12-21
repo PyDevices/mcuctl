@@ -896,6 +896,7 @@ _PROBE = "import mpremote, serial; print('ok')"
 
 def _probe_python(cand: str, timeout: float) -> Optional[str]:
     """None when ``cand`` can run the sidecar, else why it can't."""
+    deadline = time.monotonic() + timeout
     try:
         r = subprocess.run(
             [cand, "-c", _PROBE],
@@ -905,6 +906,15 @@ def _probe_python(cand: str, timeout: float) -> Optional[str]:
             stdin=subprocess.DEVNULL,
             timeout=timeout,
         )
+        if r.returncode != 0:
+            stderr = (r.stderr or b"").decode("utf-8", "replace")
+            retry_env = _interop_retry_env(cand, None, stderr)
+            remaining = deadline - time.monotonic()
+            if retry_env is not None and remaining > 0:
+                r = subprocess.run(
+                    [cand, "-c", _PROBE], capture_output=True,
+                    stdin=subprocess.DEVNULL, timeout=remaining, env=retry_env,
+                )
     except FileNotFoundError:
         return "not found"
     except subprocess.TimeoutExpired:

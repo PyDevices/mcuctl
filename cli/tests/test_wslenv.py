@@ -255,6 +255,50 @@ class SidecarRetryTests(unittest.TestCase):
         self.assertIn('ImportError', err.getvalue())
 
 
+class DiscoveryRetryTests(unittest.TestCase):
+    def test_resolve_retries_interop_failures_within_probe_timeout(self):
+        for message in ('UtilAcceptVsock: accept4 failed 110',
+                        'UtilConnectUnix: connect failed 111'):
+            with self.subTest(message=message):
+                def run(argv, *, failure=message, **kwargs):
+                    recovered = (kwargs.get('env') or {}).get('WSL_INTEROP') == _WSL_INTEROP_FALLBACK
+                    success = recovered or not argv[0].endswith('.exe')
+                    return mock.Mock(returncode=0 if success else 1,
+                                     stderr=b'' if success else failure.encode())
+
+                env = {'WSL_DISTRO_NAME': 'Ubuntu', 'WSL_INTEROP': '/stale'}
+                with mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.object(cli.config, 'resolve', return_value=None), \
+                        mock.patch('os.path.exists', return_value=True), \
+                        mock.patch.object(cli.subprocess, 'run', side_effect=run) as probe:
+                    result = cli.resolve_python()
+                    self.assertEqual(os.environ['WSL_INTEROP'], '/stale')
+                self.assertTrue(result.endswith('python.exe'))
+                self.assertEqual(probe.call_count, 2)
+                retry = probe.call_args.kwargs
+                self.assertGreater(retry['timeout'], 0)
+                self.assertLessEqual(retry['timeout'], 15)
+                self.assertEqual(retry['env']['WSL_INTEROP'], _WSL_INTEROP_FALLBACK)
+
+    def test_unrelated_probe_failure_is_not_retried(self):
+        failed = mock.Mock(returncode=1, stderr=b'ImportError: missing serial')
+        with mock.patch.dict(os.environ, {'WSL_INTEROP': '/stale'}, clear=True), \
+                mock.patch('os.path.exists', return_value=True), \
+                mock.patch.object(cli.subprocess, 'run', return_value=failed) as run:
+            self.assertEqual(cli._probe_python('python.exe', 15), 'ImportError: missing serial')
+        self.assertEqual(run.call_count, 1)
+
+    def test_retry_uses_only_remaining_probe_time(self):
+        failed = mock.Mock(returncode=1, stderr=b'accept4 failed 110')
+        ready = mock.Mock(returncode=0, stderr=b'')
+        with mock.patch.dict(os.environ, {'WSL_INTEROP': '/stale'}, clear=True), \
+                mock.patch('os.path.exists', return_value=True), \
+                mock.patch.object(cli.time, 'monotonic', side_effect=[100, 104]), \
+                mock.patch.object(cli.subprocess, 'run', side_effect=[failed, ready]) as run:
+            self.assertIsNone(cli._probe_python('python.exe', 15))
+        self.assertEqual(run.call_args_list[1].kwargs['timeout'], 11)
+
+
 class HolderRetryTests(unittest.TestCase):
     def test_pump_retries_before_ready(self):
         self.run_holder("ready")
