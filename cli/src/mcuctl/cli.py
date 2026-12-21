@@ -511,6 +511,20 @@ def _live_wsl_interop() -> Optional[str]:
     return None
 
 
+def _interop_failure(stderr: str) -> bool:
+    return ("UtilAcceptVsock" in stderr or "accept4 failed" in stderr
+            or ("UtilConnectUnix" in stderr and "connect failed" in stderr))
+
+
+def _interop_retry_env(python: str, env: Optional[dict], stderr: str) -> Optional[dict]:
+    current = env if env is not None else os.environ
+    socket = current.get("WSL_INTEROP")
+    if (not _is_windows_python(python) or not socket or socket == _WSL_INTEROP_FALLBACK
+            or not _interop_failure(stderr) or not os.path.exists(_WSL_INTEROP_FALLBACK)):
+        return None
+    return dict(current, WSL_INTEROP=_WSL_INTEROP_FALLBACK)
+
+
 def _sidecar_died_message(stderr: str) -> str:
     """What to tell the user when the sidecar dies before ``ready``.
 
@@ -520,7 +534,7 @@ def _sidecar_died_message(stderr: str) -> str:
     time out on ``accept4`` (mcuctl#28). If the sidecar's stderr says so, say so.
     """
     text = stderr or ""
-    if "UtilAcceptVsock" in text or "accept4 failed" in text:
+    if _interop_failure(text):
         return (
             "the Windows-python sidecar could not be launched over WSL interop "
             "(stale WSL_INTEROP socket) -- this is not the serial port, and not "
@@ -641,36 +655,44 @@ class SidecarClient(RpcClient):
 
     def __init__(self, python: str) -> None:
         self.python = python
-        self.proc = subprocess.Popen(
-            own_module_argv(python, "mcuctl.sidecar"),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            env=_wslenv_forwarded_env(python),
-        )
         self._id = 0
         self._reader_active = False
-        # Drain stderr as it comes, so a chatty sidecar can't fill the pipe and
-        # stall, and pass it on: it's where anything the sidecar printed goes.
-        self._stderr_lines: list[str] = []
-        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
-        self._stderr_thread.start()
-        assert self.proc.stdout
-        # wait for ready
-        deadline = time.time() + 20
-        while time.time() < deadline:
-            line = self.proc.stdout.readline()
-            if not line:
-                _die(_sidecar_died_message(self._stderr_text()))
-            msg = _sidecar_message(line)
-            if msg is None:
-                continue
-            if msg.get("type") == "notify" and msg.get("method") == "ready":
-                break
-        else:
-            _die("sidecar ready timeout")
+        env = _wslenv_forwarded_env(python)
+        initial_error = ""
+        for attempt in range(2):
+            self.proc = subprocess.Popen(
+                own_module_argv(python, "mcuctl.sidecar"),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
+            self._stderr_lines: list[str] = []
+            self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+            self._stderr_thread.start()
+            assert self.proc.stdout
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                line = self.proc.stdout.readline()
+                if not line:
+                    stderr = self._stderr_text()
+                    retry_env = _interop_retry_env(python, env, stderr) if attempt == 0 else None
+                    if retry_env is None:
+                        _die(_sidecar_died_message(initial_error + "\n" + stderr if initial_error else stderr))
+                    initial_error = stderr
+                    for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                        if stream:
+                            stream.close()
+                    self.proc.wait()
+                    env = retry_env
+                    break
+                msg = _sidecar_message(line)
+                if msg is not None and msg.get("type") == "notify" and msg.get("method") == "ready":
+                    return
+            else:
+                _die("sidecar ready timeout")
 
     def _drain_stderr(self) -> None:
         stream = self.proc.stderr
