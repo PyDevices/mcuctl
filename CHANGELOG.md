@@ -1,3 +1,7 @@
+## v0.3.1rc13 (2026-12-21)
+
+- convert-secrets: settings.toml from a secrets.py; Wi-Fi access reads settings.toml (#375)
+
 ## v0.3.1rc12 (2026-12-18)
 
 - eval: return the board's text when a result isn't a Python literal (#373)
