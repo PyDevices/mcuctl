@@ -587,6 +587,23 @@ class Records(Base):
         self.session.omip_install([], omip_file=True)
         self.assertEqual(self.records(), {"omip": ["", "/lib/omip.py"]})
 
+    def test_reinstall_through_a_target_alias_keeps_the_installed_file(self):
+        add_package(self.ours_root, "6", "stock", {"spibus.mpy": b"stock bus"})
+        installed = {"/lib/spibus.mpy": b"stock bus"}
+        self.session.omip_install(["stock"], target="/lib/.")
+        self.assertEqual(self.on_board(), installed)
+
+        self.board.writes.clear()
+        for target in ("/lib/.", "//lib//.", "/lib/folder/.."):
+            with self.subTest(target=target):
+                result = self.session.omip_install(["stock"], target=target)
+
+                self.assertEqual(result["target"], target)
+                self.assertEqual(result["skipped"], [])
+                self.assertEqual(self.on_board(), installed)
+        self.assertEqual(self.records(), {"stock": ["1.0", "/lib/spibus.mpy"]})
+        self.assertEqual(self.board.writes, [])
+
     def test_a_new_version_with_fewer_files_takes_the_old_ones_away(self):
         add_package(self.ours_root, "6", "shrinks", {"a.mpy": b"a", "b.mpy": b"b"})
         self.session.omip_install(["shrinks"])
