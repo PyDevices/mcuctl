@@ -12,6 +12,8 @@ it through the same functions the CLI calls.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import shutil
 import sys
@@ -22,7 +24,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcuctl import hold
+from mcuctl import cli, hold
 
 
 class KeyTests(unittest.TestCase):
@@ -32,6 +34,16 @@ class KeyTests(unittest.TestCase):
         self.assertEqual(hold.key_for("ws://192.168.1.9:8266"), "ws-192.168.1.9-8266")
         self.assertEqual(hold.spawn_name(["micropython", "-X", "heapsize=8M"]), "micropython")
         self.assertEqual(hold.spawn_name(["/x/bin/micropython.exe"]), "micropython-exe")
+
+
+class HelpTests(unittest.TestCase):
+    def test_ask_help_says_to_pass_the_started_name(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            cli.build_parser().parse_args(["hold", "ask", "--help"])
+        text = " ".join(out.getvalue().split())
+        self.assertIn("pass the name given to `hold start --name`", text)
+        self.assertIn("not found by its COM port", text)
 
 
 class ParseReplyTests(unittest.TestCase):
