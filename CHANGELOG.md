@@ -1,3 +1,9 @@
+## v0.3.1rc18 (2026-12-22)
+
+- firmware flash: refuse an ESP32 image built for other chip revisions (#394)
+- AGENTS: how to show a new test fails on the old code (#393)
+- omip: check native package representation on the connected board (#391)
+
 ## v0.3.1rc17 (2026-12-21)
 
 - omip: preserve installs when ownership staging runs out of space (#389)
