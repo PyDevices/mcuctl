@@ -135,10 +135,9 @@ class FolderBoard:
         return self.mpy
 
     def fs_exists(self, path):
-        if self.circuitpython_errors and path.endswith("/") and path != "/":
-            # CircuitPython's os.stat refuses a trailing slash on a folder that is there.
-            if self._at(path).exists():
-                raise TransportExecError(1, "Traceback (most recent call last):\r\nOSError: [Errno 22] Invalid argument\r\n")
+        # CircuitPython's os.stat refuses a trailing slash on a folder that is there.
+        if self.circuitpython_errors and path.endswith("/") and path != "/" and self._at(path).exists():
+            raise TransportExecError(1, "Traceback (most recent call last):\r\nOSError: [Errno 22] Invalid argument\r\n")
         if self._at(path).exists():
             return True
         if self.circuitpython_errors:
