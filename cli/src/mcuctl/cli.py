@@ -42,6 +42,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -335,10 +336,10 @@ class TcpClient(RpcClient):
         params: Optional[dict] = None,
         on_notify: Optional[Callable[[str, dict], None]] = None,
     ) -> Any:
-        # The extension's session answers with one line and sends its notes
-        # to the editor, so on_notify hears nothing here.
         self._id += 1
         req = {"id": self._id, "method": method, "params": params or {}}
+        if method == "omip_install" and on_notify is not None:
+            return self._call_omip(req, on_notify)
         with socket.create_connection((self.host, self.port), timeout=self.call_timeout) as s:
             s.sendall((json.dumps(req) + "\n").encode("utf-8"))
             buf = b""
@@ -363,6 +364,56 @@ class TcpClient(RpcClient):
         if msg.get("type") == "error":
             raise _rpc_error(msg, "rpc error")
         return msg.get("result")
+
+    def _call_omip(self, req: dict, on_notify: Callable[[str, dict], None]) -> Any:
+        token = uuid.uuid4().hex
+        request_id = req["id"]
+        req["_omip_wait"] = token
+        sent = False
+        for recovering in (False, True):
+            acknowledged = False
+            try:
+                with socket.create_connection((self.host, self.port), timeout=self.call_timeout) as s:
+                    sent = True  # A failed send may still have delivered the request.
+                    s.sendall((json.dumps(req) + "\n").encode("utf-8"))
+                    buf = b""
+                    while True:
+                        chunk = s.recv(65536)
+                        if not chunk:
+                            raise EOFError("connection closed before the install result arrived")
+                        buf += chunk
+                        while b"\n" in buf:
+                            line, buf = buf.split(b"\n", 1)
+                            if not line.strip():
+                                continue
+                            msg = json.loads(line)
+                            if msg.get("id") != request_id:
+                                continue
+                            kind = msg.get("type")
+                            if kind == "notify":
+                                method = msg.get("method")
+                                if method == "_omip_wait":
+                                    acknowledged = True
+                                if acknowledged:
+                                    on_notify(method, msg.get("params") or {})
+                            elif kind in ("result", "error"):
+                                if recovering and not acknowledged:
+                                    raise EOFError("the session could not recover the install result")
+                                if kind == "error":
+                                    raise _rpc_error(msg, "rpc error")
+                                return msg.get("result")
+            except (OSError, EOFError, json.JSONDecodeError) as exc:
+                if not sent:
+                    raise
+                if acknowledged and not recovering:
+                    on_notify("_omip_reconnecting", {})
+                    # A request without an install method can only retrieve a result.
+                    req = {"id": request_id, "_omip_wait": token}
+                    continue
+                raise RuntimeError(
+                    f"Lost the omip install result ({exc}). The install may still be running. "
+                    "Check the installed files and package records before retrying."
+                ) from exc
 
     def stream_repl(
         self, on_notify: Callable[[str, dict], None], duration: Optional[float] = None
@@ -1049,6 +1100,8 @@ def _hint_for(msg: str) -> Optional[str]:
     repeat them.
     """
     low = msg.lower()
+    if low.startswith("lost the omip install result"):
+        return None
     if low == "not connected":
         return NOT_CONNECTED_HINT
     if "no response from mcuctl rpc session" in low:
@@ -1962,7 +2015,11 @@ class _OmipProgress:
         self.writing: set[str] = set()
 
     def __call__(self, method: str, params: dict) -> None:
-        if method == "mip_progress" and params.get("phase") == "start":
+        if method == "_omip_wait":
+            self._say("Waiting for the install result...")
+        elif method == "_omip_reconnecting":
+            self._say("Reconnecting to wait for the install result...")
+        elif method == "mip_progress" and params.get("phase") == "start":
             self._say(f"looking up {params.get('package')} and what it needs")
         elif method == "omip_log" and params.get("line"):
             self._say(str(params["line"]))

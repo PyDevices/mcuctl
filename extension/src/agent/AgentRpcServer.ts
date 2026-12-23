@@ -9,6 +9,14 @@ import { FirmwareEngine } from "../firmware/engine";
 import { getConfig } from "../platform";
 
 const HOST = "127.0.0.1";
+const OMIP_HEARTBEAT_MS = 10_000;
+const OMIP_RESULTS_TO_KEEP = 16;
+type Reply = Record<string, unknown>;
+type OmipWait = {
+  notify?: (method: string, params?: unknown) => void;
+  finish?: (reply: Reply) => void;
+  detach?: () => void;
+};
 
 /**
  * Local JSON-line TCP RPC so agents/CLI share the extension's sidecar session.
@@ -28,6 +36,8 @@ const HOST = "127.0.0.1";
 export class AgentRpcServer {
   private server: net.Server | undefined;
   private port: number | undefined;
+  private readonly omipWaits = new Map<string, OmipWait>();
+  private readonly omipResults = new Map<string, Reply>();
 
   private readonly firmware: FirmwareEngine;
 
@@ -52,6 +62,7 @@ export class AgentRpcServer {
     this.server = net.createServer((socket) => {
       let buf = "";
       socket.setEncoding("utf8");
+      socket.on("error", () => socket.destroy());
       socket.on("data", (chunk: string) => {
         buf += chunk;
         let idx: number;
@@ -182,7 +193,12 @@ export class AgentRpcServer {
   }
 
   private async handleLine(socket: net.Socket, line: string): Promise<void> {
-    let msg: { id?: number; method?: string; params?: Record<string, unknown> };
+    let msg: {
+      id?: number;
+      method?: string;
+      params?: Record<string, unknown>;
+      _omip_wait?: string;
+    };
     try {
       msg = JSON.parse(line);
     } catch {
@@ -192,20 +208,105 @@ export class AgentRpcServer {
     const id = msg.id ?? 0;
     const method = msg.method || "";
     const params = msg.params || {};
+    const token = msg._omip_wait;
+    if (typeof token === "string" && /^[a-f0-9]{32}$/.test(token)) {
+      if (method === "omip_install" || !method) {
+        // A reconnect carries the token alone, so it cannot start an install.
+        this.handleOmipWait(socket, id, token, method === "omip_install" ? params : undefined);
+        return;
+      }
+    }
     if (method === "repl_stream") {
       await this.handleReplStream(socket, id);
       return;
     }
+    const reply = await this.dispatchReply(method, params);
+    socket.write(JSON.stringify({ ...reply, id }) + "\n");
+  }
+
+  private async dispatchReply(
+    method: string,
+    params: Record<string, unknown>,
+    notify?: OmipWait["notify"]
+  ): Promise<Reply> {
     try {
-      const result = await this.dispatch(method, params);
-      socket.write(JSON.stringify({ type: "result", id, result }) + "\n");
+      const result = await this.dispatch(method, params, notify);
+      return { type: "result", result };
     } catch (e: any) {
-      const reply: Record<string, unknown> = { type: "error", id, error: e?.message || String(e) };
+      const reply: Reply = { type: "error", error: e?.message || String(e) };
       if (e?.partialOutput !== undefined) {
         reply.partialOutput = e.partialOutput; // mcuctl#25
       }
-      socket.write(JSON.stringify(reply) + "\n");
+      return reply;
     }
+  }
+
+  private handleOmipWait(
+    socket: net.Socket,
+    id: number,
+    token: string,
+    params?: Record<string, unknown>
+  ): void {
+    const send = (reply: Reply) => {
+      if (socket.writable) {
+        socket.write(JSON.stringify({ ...reply, id }) + "\n");
+      }
+    };
+    const heartbeat = { type: "notify", method: "_omip_wait" };
+    const cached = this.omipResults.get(token);
+    if (cached) {
+      send(heartbeat);
+      send(cached);
+      return;
+    }
+
+    let wait = this.omipWaits.get(token);
+    if (!wait) {
+      if (!params) {
+        send({ type: "error", error: "omip install result unavailable" });
+        return;
+      }
+      const install: OmipWait = {};
+      this.omipWaits.set(token, install);
+      void this.dispatchReply("omip_install", params, (method, data) => {
+        install.notify?.(method, data);
+      }).then((reply) => {
+        this.omipWaits.delete(token);
+        this.omipResults.set(token, reply);
+        if (this.omipResults.size > OMIP_RESULTS_TO_KEEP) {
+          const oldest = this.omipResults.keys().next().value!;
+          this.omipResults.delete(oldest);
+        }
+        install.finish?.(reply);
+      });
+      wait = install;
+    }
+    // The install belongs to the sidecar. Only the subscription belongs to this socket.
+    wait.detach?.();
+    const install = wait;
+    const timer = setInterval(() => {
+      if (!socket.writableNeedDrain) {
+        send(heartbeat);
+      }
+    }, OMIP_HEARTBEAT_MS);
+    const detach = () => {
+      clearInterval(timer);
+      socket.off("close", detach);
+      install.notify = install.finish = install.detach = undefined;
+    };
+    install.detach = detach;
+    install.finish = (reply) => {
+      detach();
+      send(reply);
+    };
+    install.notify = (method, data) => {
+      if (!socket.writableNeedDrain) {
+        send({ type: "notify", method, params: data });
+        timer.refresh();
+      }
+    };
+    socket.once("close", detach);
+    send(heartbeat);
   }
 
   /**
@@ -250,7 +351,11 @@ export class AgentRpcServer {
     socket.write(JSON.stringify({ type: "result", id, result: { ok: true, streaming: true } }) + "\n");
   }
 
-  private async dispatch(method: string, params: Record<string, unknown>): Promise<unknown> {
+  private async dispatch(
+    method: string,
+    params: Record<string, unknown>,
+    notify?: OmipWait["notify"]
+  ): Promise<unknown> {
     this.activity.event("agent_rpc", {
       source: "agent",
       message: method,
@@ -311,7 +416,7 @@ export class AgentRpcServer {
     if (method.startsWith("firmware_")) {
       return this.dispatchFirmware(method.slice("firmware_".length), params);
     }
-    return this.bridge.request(method, params);
+    return this.bridge.request(method, params, notify);
   }
 
   /** Host-side firmware engine methods (build/flash never touch the sidecar). */
