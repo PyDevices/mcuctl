@@ -11,12 +11,15 @@ session and mpremote's own helpers. Only the board is a stand-in, a folder.
 from __future__ import annotations
 
 import argparse
+import atexit
 import ast
 import errno
 import hashlib
 import http.server
 import io
 import json
+import os
+import socket
 import tempfile
 import threading
 import unittest
@@ -27,7 +30,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from mcuctl import omip
-from mcuctl.cli import SidecarClient, build_parser, cmd_omip
+from mcuctl.cli import RpcError, SidecarClient, TcpClient, build_parser, cmd_omip
 from mpremote.transport import TransportError, TransportExecError
 from test_helpers import _load_sidecar
 
@@ -190,6 +193,7 @@ class FolderBoard:
 class Base(unittest.TestCase):
     def setUp(self):
         self.mod = _load_sidecar()
+        self.real_notify = self.mod._notify
         quiet = mock.patch.object(self.mod, "_notify")
         quiet.start()
         self.addCleanup(quiet.stop)
@@ -1565,6 +1569,35 @@ class Progress(Base):
         self.assertEqual(notes, [("omip_log", {"line": "Copying: /lib/a.mpy"})])
         self.assertEqual(result, {"output": "Copying: /lib/a.mpy"})
 
+    def test_sidecar_tags_only_the_requested_installs_progress(self):
+        def install(_):
+            self.mod._notify("omip_log", {"line": "Copying"})
+            self.mod._notify("repl_data", {"data": "background"})
+            return {}
+
+        requests = [
+            json.dumps({"id": 1, "method": "omip_install", "_omip_wait": True}),
+            json.dumps({"id": 2, "method": "omip_install"}),
+        ]
+        with ExitStack() as patches:
+            patches.enter_context(redirect_stdout(io.StringIO()))
+            patches.enter_context(mock.patch.object(self.mod, "_rpc_out", None))
+            patches.enter_context(mock.patch.dict(os.environ))
+            patches.enter_context(mock.patch.object(atexit, "register"))
+            patches.enter_context(mock.patch("mcuctl.config.adopt_legacy_state_dir"))
+            patches.enter_context(mock.patch.object(self.mod, "_notify", self.real_notify))
+            patches.enter_context(mock.patch.object(self.mod, "_requests", return_value=requests))
+            patches.enter_context(mock.patch.object(self.mod, "SESSION", self.session))
+            patches.enter_context(mock.patch.dict(self.mod.METHODS, omip_install=install))
+            for name in ("kill_children_with_me", "exit_with_parent", "claim_sidecar_pid",
+                         "release_sidecar_pid", "cleanup_stale_sidecars"):
+                patches.enter_context(mock.patch.object(self.mod, name, return_value=None))
+            emit = patches.enter_context(mock.patch.object(self.mod, "_emit"))
+            self.mod.main()
+        notes = [c.args[0] for c in emit.call_args_list if c.args[0].get("method") in ("omip_log", "repl_data")]
+        self.assertEqual([(m["method"], m.get("id")) for m in notes],
+                         [("omip_log", 1), ("repl_data", None), ("omip_log", None), ("repl_data", None)])
+
     def test_the_cli_prints_them_to_stderr(self):
         ns = build_parser().parse_args(["omip", "ourble"])
 
@@ -1592,6 +1625,117 @@ class Progress(Base):
                 "mcuctl omip: Writing: /lib/a.mpy",
             ],
         )
+
+
+class TcpProgress(Base):
+    def test_cli_waits_for_the_result_of_an_install_longer_than_the_stock_timeout(self):
+        client = TcpClient("127.0.0.1", 1234)
+        ns = build_parser().parse_args(["omip", "ourble"])
+        connection = mock.MagicMock()
+        connection.__enter__.return_value = connection
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        elapsed = 0
+        replies = []
+        notes_seen_during_install = []
+
+        def frame(msg):
+            return (json.dumps(msg) + "\n").encode()
+
+        def send(payload):
+            request = json.loads(payload)
+            self.assertEqual(request["method"], "omip_install")
+            if request.get("_omip_wait"):
+                replies.extend([
+                    (0, frame({"type": "notify", "id": request["id"], "method": "_omip_wait"})),
+                    (60, frame({"type": "notify", "id": request["id"], "method": "omip_log",
+                                "params": {"line": "Copying: /lib/ourhelper.mpy"}})),
+                    (110, frame({"type": "notify", "id": request["id"], "method": "_omip_wait"})),
+                ])
+            result = self.session.omip_install(**request["params"])
+            replies.append((150, frame({"type": "result", "id": request["id"], "result": result})))
+
+        def receive(_size):
+            nonlocal elapsed
+            at, payload = replies.pop(0)
+            if at - elapsed > client.call_timeout:
+                raise TimeoutError("timed out")
+            if at == 150:
+                notes_seen_during_install.extend(stderr.getvalue().splitlines())
+                self.assertEqual(stdout.getvalue(), "")
+            elapsed = at
+            return payload
+
+        connection.sendall.side_effect = send
+        connection.recv.side_effect = receive
+        with (
+            mock.patch("mcuctl.cli.get_client", return_value=(client, "tcp")),
+            mock.patch("mcuctl.cli.socket", wraps=socket) as sockets,
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            sockets.create_connection.return_value = connection
+            try:
+                cmd_omip(ns)
+            finally:
+                self.assertEqual(self.on_board()["/lib/ourhelper.mpy"], b"helper")
+        sockets.create_connection.assert_called_once_with(("127.0.0.1", 1234), timeout=120)
+        self.assertGreater(elapsed, 120)
+        self.assertEqual(json.loads(stdout.getvalue())["skipped"], [])
+        self.assertIn("mcuctl omip: Copying: /lib/ourhelper.mpy", notes_seen_during_install)
+        self.assertTrue(any("waiting" in line.lower() for line in notes_seen_during_install))
+
+
+class TcpOmipReplies(unittest.TestCase):
+    def reply(self, *chunks):
+        conn = mock.MagicMock()
+        conn.__enter__.return_value = conn
+        conn.recv.side_effect = chunks
+        return conn
+
+    def call(self, *connections):
+        notes = []
+        client = TcpClient("127.0.0.1", 1234)
+        with mock.patch("mcuctl.cli.socket.create_connection", side_effect=connections):
+            result = client.call("omip_install", {"packages": ["ourble"]},
+                                 on_notify=lambda method, _: notes.append(method))
+        return result, notes
+
+    def test_final_reply_from_an_older_server(self):
+        conn = self.reply(b'{"type":"result","id":1,"result":{"target":"/lib"}}\n')
+        self.assertEqual(self.call(conn), ({"target": "/lib"}, []))
+
+    def test_legacy_timeout_reports_uncertainty(self):
+        with self.assertRaisesRegex(RuntimeError, "install may still be running"):
+            self.call(self.reply(TimeoutError("timed out")))
+
+    def test_reconnect_reads_the_original_result_without_resubmitting(self):
+        initial = self.reply(b'{"type":"notify","id":1,"method":"_omip_wait"}\n', b"")
+        recovered = self.reply(
+            b'{"type":"notify","id":1,"method":"_omip_wait"}\n{"type":"res',
+            b'ult","id":1,"result":{"target":"/lib"}}\n',
+        )
+        result, notes = self.call(initial, recovered)
+        self.assertEqual(result, {"target": "/lib"})
+        self.assertEqual(notes, ["_omip_wait", "_omip_reconnecting", "_omip_wait"])
+        first = json.loads(initial.sendall.call_args.args[0])
+        second = json.loads(recovered.sendall.call_args.args[0])
+        self.assertEqual(second, {"id": first["id"], "_omip_wait": first["_omip_wait"]})
+
+    def test_terminal_error_is_preserved(self):
+        conn = self.reply(
+            b'{"type":"notify","id":1,"method":"_omip_wait"}\n'
+            b'{"type":"error","id":1,"error":"no space left","partialOutput":"copied a"}\n',
+        )
+        with self.assertRaisesRegex(RpcError, "^no space left$") as error:
+            self.call(conn)
+        self.assertEqual(error.exception.partial_output, "copied a")
+
+    def test_unknown_recovery_still_reports_uncertainty(self):
+        initial = self.reply(b'{"type":"notify","id":1,"method":"_omip_wait"}\n', b"")
+        recovery = self.reply(b'{"type":"error","id":1,"error":"omip install result unavailable"}\n')
+        with self.assertRaisesRegex(RuntimeError, "install may still be running"):
+            self.call(initial, recovery)
 
 
 class Cli(unittest.TestCase):

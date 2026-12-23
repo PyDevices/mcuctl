@@ -90,6 +90,7 @@ export type BleBoard = {
 type Pending = {
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
+  notify?: (method: string, params: unknown) => void;
 };
 
 /**
@@ -286,6 +287,7 @@ export class SidecarBridge extends EventEmitter {
         continue;
       }
       if (msg.type === "notify") {
+        this.pending.get(msg.id)?.notify?.(msg.method, msg.params);
         if (msg.method === "ready") {
           this.emit("ready", msg.params);
         } else if (msg.method === "repl_data") {
@@ -359,7 +361,11 @@ export class SidecarBridge extends EventEmitter {
     }
   }
 
-  async request<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+  async request<T = unknown>(
+    method: string,
+    params: Record<string, unknown> = {},
+    notify?: Pending["notify"]
+  ): Promise<T> {
     await this.ensureStarted();
     if (!this.proc) {
       throw new Error("sidecar not running");
@@ -372,7 +378,7 @@ export class SidecarBridge extends EventEmitter {
       this.connectInFlight = true;
     }
     const id = this.nextId++;
-    const payload = JSON.stringify({ id, method, params }) + "\n";
+    const payload = JSON.stringify({ id, method, params, _omip_wait: notify ? true : undefined }) + "\n";
     this.activity?.event("rpc", {
       message: method,
       data: summarizeParams(method, params),
@@ -399,6 +405,7 @@ export class SidecarBridge extends EventEmitter {
           }, CONNECT_TIMEOUT_MS)
         : undefined;
       this.pending.set(id, {
+        notify,
         resolve: (v) => {
           if (timer) {
             clearTimeout(timer);

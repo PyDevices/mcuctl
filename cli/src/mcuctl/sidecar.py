@@ -1224,8 +1224,17 @@ def _emit(obj: dict[str, Any]) -> None:
         out.flush()
 
 
+# The sidecar runs requests in order, while background threads can still notify.
+_omip_request = threading.local()
+
+
 def _notify(method: str, params: Optional[dict[str, Any]] = None) -> None:
-    _emit({"type": "notify", "method": method, "params": params or {}})
+    msg = {"type": "notify", "method": method, "params": params or {}}
+    if method in ("omip_log", "mip_progress", "transfer_progress"):
+        req_id = getattr(_omip_request, "id", None)
+        if req_id is not None:
+            msg["id"] = req_id
+    _emit(msg)
 
 
 def _progress_notifier(path: str, interval: float = 0.5):
@@ -6954,8 +6963,11 @@ def main() -> None:
                 continue
             _BUSY.set()
             try:
+                if method == "omip_install" and msg.get("_omip_wait") is True:
+                    _omip_request.id = req_id
                 result = METHODS[method](params)
             finally:
+                _omip_request.id = None
                 _BUSY.clear()
             _result(req_id, result)
         except Exception as e:
