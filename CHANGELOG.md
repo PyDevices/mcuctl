@@ -1,3 +1,7 @@
+## v0.3.1rc20 (2026-12-23)
+
+- omip: report the result of long installs over RPC (#400)
+
 ## v0.3.1rc19 (2026-12-23)
 
 - omip: migrate aliases that no longer ship files (#397)
