@@ -11,8 +11,8 @@ session and mpremote's own helpers. Only the board is a stand-in, a folder.
 from __future__ import annotations
 
 import argparse
-import atexit
 import ast
+import atexit
 import errno
 import hashlib
 import http.server
