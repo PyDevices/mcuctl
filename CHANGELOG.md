@@ -1,3 +1,8 @@
+## v0.3.1rc19 (2026-12-23)
+
+- omip: migrate aliases that no longer ship files (#397)
+- hold ask: help says -d takes the name given to hold start --name (#396)
+
 ## v0.3.1rc18 (2026-12-22)
 
 - firmware flash: refuse an ESP32 image built for other chip revisions (#394)
