@@ -827,6 +827,51 @@ class Records(Base):
         self.assertEqual(self.on_board(), {"/lib/a.mpy": b"a2"})
         self.assertEqual(self.records()["shrinks"], ["1.0", "/lib/a.mpy"])
 
+    def test_an_alias_upgrade_retries_cleanup_after_its_dependency_is_installed(self):
+        old = "omnipython/mp4mux/__init__.mpy"
+        alias = "omnipython-mp4mux"
+        shared = "omnipython/shared.mpy"
+        add_package(self.ours_root, "6", alias, {old: b"old", shared: b"shared"}, version="0.10.0rc32")
+        add_package(self.ours_root, "6", "other", {shared: b"shared"})
+        self.session.omip_install([alias, "other"])
+        (self.board_root / "lib" / "unrelated").mkdir()
+
+        add_package(self.ours_root, "6", alias, {}, version="0.10.0rc34", deps=[["omnipython", "latest"]])
+        add_package(
+            self.ours_root, "6", "omnipython",
+            {"omnipython/__init__.mpy": b"new", "avmp4mux.mpy": b"moved"},
+            version="0.10.0rc34",
+        )
+        self.session.omip_install(["omnipython"])
+        remove = self.board.fs_rmfile
+
+        def disconnected(path):
+            if path == "/lib/" + old:
+                raise ConnectionError("lost connection during cleanup")
+            remove(path)
+
+        with (
+            mock.patch.object(self.board, "fs_rmfile", side_effect=disconnected),
+            self.assertRaisesRegex(ConnectionError, "lost connection during cleanup"),
+        ):
+            self.session.omip_install([alias])
+        self.assertEqual(self.records()[alias], ["0.10.0rc32", "/lib/" + old, "/lib/" + shared])
+
+        self.assertEqual(self.session.omip_install([alias])["skipped"], [])
+        self.assertEqual(self.records()[alias], ["0.10.0rc34"])
+        self.assertEqual(self.records()["other"], ["1.0", "/lib/" + shared])
+        self.assertEqual(self.on_board(), {
+            "/lib/avmp4mux.mpy": b"moved",
+            "/lib/omnipython/__init__.mpy": b"new",
+            "/lib/" + shared: b"shared",
+        })
+        self.assertFalse((self.board_root / "lib" / "omnipython" / "mp4mux").exists())
+        self.assertTrue((self.board_root / "lib" / "unrelated").is_dir())
+
+        self.board.writes.clear()
+        self.assertEqual(self.session.omip_install([alias])["skipped"], [])
+        self.assertEqual(self.board.writes, [])
+
     def test_bytecode_replaces_source_owned_by_other_packages(self):
         add_package(self.ours_root, "py", "spibus", {"spibus.py": b"old spibus"})
         add_package(self.ours_root, "py", "extras", {"wifi.py": b"old wifi", "keep.py": b"keep"})

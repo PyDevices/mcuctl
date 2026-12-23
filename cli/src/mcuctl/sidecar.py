@@ -435,21 +435,62 @@ def _omip_land(
             else:
                 break
 
+        empty_units = [unit for unit in active if unit.get("files") == [] and unit["record"] is not None]
+        empty_stale = set()
+        package_folders = set()
+        if any(unit["stale"] or unit["shared_stale"] for unit in empty_units):
+            replacing = {unit["record"][0] for unit in active if unit["record"] is not None}
+            records_by_target = {target: records}
+            for unit in empty_units:
+                libs = unit["record"][0].rsplit("/", 2)[0] or "/"
+                if libs not in records_by_target:
+                    records_by_target[libs] = _omip_read_records(libs, record_names, read_record, logs)
+            still_owned = {
+                file
+                for libs, previous in records_by_target.items()
+                for name, (_, files) in previous.items()
+                if omip.record_path(libs, name) not in replacing
+                for file in files
+            }
+            for unit in empty_units:
+                libs = unit["record"][0].rsplit("/", 2)[0] or "/"
+                obsolete = set(unit["stale"] + unit["shared_stale"]) - installed - still_owned
+                empty_stale.update(obsolete)
+                for path in obsolete:
+                    folder, _, leaf = path.rpartition("/")
+                    if leaf in ("__init__.py", "__init__.mpy") and folder.startswith(libs.rstrip("/") + "/"):
+                        package_folders.add(folder)
+
         if first_removals and "/main.py" in installed:
             logs.append("Removing /code.py: CircuitPython's default, which would run ahead of /main.py")
             for path in first_removals:
                 remove(path)
         for unit in active:
+            if unit in empty_units:
+                continue
             parts = package_parts[id(unit)]
             for part, path in parts:
                 rename(part, path)
             parts.clear()
         # Keep the sibling ownership records until those files are gone, so
         # an interrupted removal can be retried using the same records.
-        stale = {path for unit in active for path in unit["stale"] + unit.get("shared_stale", [])}
-        for path in sorted((stale - installed) | owned):
+        stale = {
+            path for unit in active if unit not in empty_units
+            for path in unit["stale"] + unit.get("shared_stale", [])
+        }
+        for path in sorted((stale - installed) | owned | empty_stale):
             if present(path):
                 remove(path)
+        # An empty package directory can still import. Keep the old record
+        # until cleanup so a retry knows which files and folders it owned.
+        for folder in sorted(package_folders, reverse=True):
+            if present(folder) and is_dir(folder):
+                remove_folder(folder)
+        for unit in empty_units:
+            parts = package_parts[id(unit)]
+            for part, path in parts:
+                rename(part, path)
+            parts.clear()
         for part, path in owner_parts:
             rename(part, path)
         owner_parts.clear()
@@ -482,7 +523,7 @@ def _omip_read_records(target, record_names, read_record, logs) -> dict[str, tup
     from . import omip
 
     records = {}
-    for name in sorted(record_names()):
+    for name in sorted(record_names(omip.record_path(target, ""))):
         # macOS can put AppleDouble sidecars beside records on CIRCUITPY.
         if name.startswith("._") or name.endswith(".part"):
             continue
@@ -4872,11 +4913,10 @@ print(repr(_out))
                 def room() -> tuple[int, int]:
                     return _omip_remote_room(t, target_path)
 
-                folder = omip.record_path(target_path, "")
                 skipped = _omip_land(
                     first_removals, units, write, rename, t.fs_rmfile, present, logs, remove_folder, room, asked,
                     target_path,
-                    lambda: [e.name for e in self._board_listdir(t, folder) if not e.st_mode & 0x4000]
+                    lambda folder: [e.name for e in self._board_listdir(t, folder) if not e.st_mode & 0x4000]
                     if present(folder) else [],
                     read_record, destinations, t.fs_isdir,
                 )
@@ -4934,7 +4974,9 @@ print(repr(_out))
                             raise
                         path = path.parent
 
-            records_folder = map_circuitpy_remote_path(drive, target_path) / omip.RECORDS
+            def record_names(folder: str) -> list[str]:
+                records_folder = map_circuitpy_remote_path(drive, folder)
+                return [p.name for p in records_folder.iterdir() if p.is_file()] if records_folder.is_dir() else []
 
             def read_record(path: str) -> Optional[tuple[str, list[str]]]:
                 host = map_circuitpy_remote_path(drive, path)
@@ -4946,7 +4988,7 @@ print(repr(_out))
             skipped = _omip_land(
                 first_removals, units, write, rename, remove, present, logs, remove_folder, room, asked,
                 target_path,
-                lambda: [p.name for p in records_folder.iterdir() if p.is_file()] if records_folder.is_dir() else [],
+                record_names,
                 read_record, destinations, lambda path: map_circuitpy_remote_path(drive, path).is_dir(),
             )
             return skipped, "\n".join(logs)

@@ -161,6 +161,7 @@ class Plan:
     names: dict[str, str] = field(default_factory=dict)
 
     object_repr: Optional[str] = None
+    _empty_packages: list[Package] = field(default_factory=list, init=False, repr=False)
 
     @property
     def circuitpython(self) -> bool:
@@ -215,14 +216,14 @@ def parse_record(text: str) -> tuple[str, list[str]]:
 
 
 def records(plan: Plan) -> list[tuple[str, str, list[str]]]:
-    """Each package's record, as (path on the board, version, files), in the order its files come."""
+    """Each package's record as (path on the board, version, files), with empty packages last."""
     packages: list[Package] = []
     for file in plan.files:
         if file.package is not None and all(file.package is not p for p in packages):
             packages.append(file.package)
     return [
         (record_path(plan.libs, package.name), package.version, [plan.dest(f) for f in plan.files if f.package is package])
-        for package in packages
+        for package in packages + plan._empty_packages
     ]
 
 
@@ -676,6 +677,9 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
             plan.libs = libs_for_app(plan.target)
     hashes = list(body.get("hashes", ()))
     urls = list(body.get("urls", ()))
+    if not hashes and not urls and "native" not in body and "native_v2" not in body:
+        # A manifest with no payload can replace an older record that owned files.
+        plan._empty_packages.append(package)
     if not folder and skip_stand_in(plan, spec, body.get("stands_in_for")):
         hashes = urls = []
     elif not folder:
