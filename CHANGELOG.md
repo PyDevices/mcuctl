@@ -1,3 +1,7 @@
+## v0.3.1rc21 (2026-12-23)
+
+- omip: second install on CircuitPython no longer fails with Errno 22 (#402)
+
 ## v0.3.1rc20 (2026-12-23)
 
 - omip: report the result of long installs over RPC (#400)
