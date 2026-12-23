@@ -2970,6 +2970,13 @@ def cmd_watch(ns: argparse.Namespace) -> None:
                 time.sleep(0.25)
 
 
+# `-d` finds a holder by the name it was started under, not by its device.
+HOLD_NAME_NOTE = (
+    "With -d, pass the name given to `hold start --name`: a holder started with a name "
+    "is not found by its COM port or address."
+)
+
+
 def build_parser() -> argparse.ArgumentParser:
     device_opts = argparse.ArgumentParser(add_help=False)
     device_opts.add_argument(
@@ -3462,7 +3469,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("ask", cmd_hold_ask, "Type code and wait for the prompt; multi-line code goes in paste mode", 10.0),
         ("exec", cmd_hold_exec, "Run code through the raw REPL (Ctrl-A), then back to the friendly REPL", 30.0),
     ):
-        ha = hsub.add_parser(name, parents=[device_opts], help=text)
+        ha = hsub.add_parser(name, parents=[device_opts], help=text, description=text + ". " + HOLD_NAME_NOTE)
         ha.add_argument("code", nargs="?")
         ha.add_argument("--file", help="Read the code from a file")
         ha.add_argument("--timeout", type=float, default=default_t)

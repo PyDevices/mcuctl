@@ -49,7 +49,8 @@ can't open. Pass `MICROPYPATH` even if it is in your environment: without it,
 the Windows build silently loads `%USERPROFILE%\.micropython\lib`.
 
 With one holder running, the other `hold` commands find it. With several, name
-one with `-d` (the device, or the `--name`).
+one with `-d`: pass the `--name` you gave `hold start`, or the device when you
+gave none. A holder started with a name isn't found by its COM port.
 
 ## Commands
 
