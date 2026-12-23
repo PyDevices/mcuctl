@@ -205,7 +205,9 @@ def record_name(spec: str) -> str:
 
 
 def record_path(libs: str, name: str) -> str:
-    return f"{libs.rstrip('/')}/{RECORDS}/{name}"
+    """A record's path, or the records folder's for an empty name, with no trailing slash:
+    CircuitPython's os.stat raises Errno 22 for a folder spelled that way."""
+    return f"{libs.rstrip('/')}/{RECORDS}/{name}".rstrip("/")
 
 
 def parse_record(text: str) -> tuple[str, list[str]]:
