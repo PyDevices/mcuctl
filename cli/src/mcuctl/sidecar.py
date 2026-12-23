@@ -4758,7 +4758,8 @@ print(repr(_out))
 
             def present(path: str) -> bool:
                 try:
-                    return t.fs_exists(path)
+                    # CircuitPython's os.stat raises Errno 22 for a folder with a trailing slash.
+                    return t.fs_exists(path.rstrip("/") or "/")
                 except TransportExecError as e:
                     if missing(e):
                         return False

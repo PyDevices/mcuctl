@@ -135,6 +135,9 @@ class FolderBoard:
         return self.mpy
 
     def fs_exists(self, path):
+        # CircuitPython's os.stat refuses a trailing slash on a folder that is there.
+        if self.circuitpython_errors and path.endswith("/") and path != "/" and self._at(path).exists():
+            raise TransportExecError(1, "Traceback (most recent call last):\r\nOSError: [Errno 22] Invalid argument\r\n")
         if self._at(path).exists():
             return True
         if self.circuitpython_errors:
@@ -1294,6 +1297,14 @@ class CircuitPython(Base):
         self.assertIn("Skipping aioble: it's for MicroPython", result["output"])
         self.assertEqual(result["channel"], "11.x")
         self.assertEqual(sorted(self.records()), ["adafruit_ticks", "asyncio", "cpble"])
+
+    def test_a_second_install_reads_the_records_folder_without_a_trailing_slash(self):
+        # CircuitPython's os.stat raises Errno 22 for "/lib/.omip-installed/" once
+        # the folder exists, so every install after the first used to fail.
+        self.session.omip_install(["core"])
+        self.assertEqual(sorted(self.records()), ["core"])
+        self.session.omip_install(["twin-peripherals"])
+        self.assertEqual(sorted(self.records()), ["core", "cp-twin-peripherals"])
 
     def test_a_micropython_need_many_share_is_skipped_once_in_the_output(self):
         for channel in ("py", "10.x", "11.x"):
