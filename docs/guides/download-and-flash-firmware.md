@@ -184,6 +184,11 @@ complete image and rebooted. A volume still mounted after `--uf2-timeout`
 seconds (default 30) is reported as a failure naming the image's family,
 because a family mismatch is the usual cause.
 
+The flash also fails when the copy fails and the drive is still there, when `INFO_UF2.TXT` can't be read or
+gives no `Board-ID`, or when Windows can't be asked about a drive (on WSL,
+PowerShell exiting with an error). The message names the drive or the
+PowerShell command, with its exit status and output.
+
 mcuctl finds volumes by `INFO_UF2.TXT`, not by label. If more than one is
 mounted it stops and asks for `--device`. On WSL a removable drive is usually
 not mounted under `/mnt`, so discovery also asks Windows for drive letters, and

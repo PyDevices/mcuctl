@@ -39,7 +39,7 @@ class WindowsDriveTests(unittest.TestCase):
             self.assertFalse(uf2.is_windows_drive(Path("/mnt/h")))
 
     def test_copy_failure_on_such_a_drive_is_not_taken_for_a_reboot(self) -> None:
-        done = mock.Mock(returncode=1, stderr="no space", stdout="True")
+        done = mock.Mock(returncode=1, stderr="no space", stdout="")
         with (
             mock.patch.object(uf2.os, "name", "posix"),
             mock.patch.object(uf2.subprocess, "check_output", return_value="H:\\fw.uf2"),
@@ -48,7 +48,7 @@ class WindowsDriveTests(unittest.TestCase):
         ):
             src = Path(d) / "fw.uf2"
             src.write_bytes(b"x" * 512)
-            with self.assertRaises(OSError):
+            with self.assertRaisesRegex(OSError, "exit 1.*no space"):
                 uf2.copy_uf2(src, Path("H:\\") / "fw.uf2")
 
 
@@ -162,9 +162,9 @@ class InfoUf2Tests(unittest.TestCase):
         self.assertEqual(info["Board-ID"], "X")
         self.assertNotIn("junk", info)
 
-    def test_missing_file_gives_empty_info(self) -> None:
-        with tempfile.TemporaryDirectory() as d:
-            self.assertEqual(uf2.read_volume_info(Path(d)), {})
+    def test_missing_file_raises_naming_it(self) -> None:
+        with tempfile.TemporaryDirectory() as d, self.assertRaisesRegex(OSError, "INFO_UF2.TXT"):
+            uf2.read_volume_info(Path(d))
 
 
 class VolumeDiscoveryTests(unittest.TestCase):

@@ -306,15 +306,38 @@ def _powershell(command: str, timeout: int = 60) -> subprocess.CompletedProcess:
     )
 
 
+def _powershell_checked(command: str, timeout: int = 60) -> str:
+    """What a PowerShell command printed; OSError unless it ran and succeeded."""
+    name = command.split()[0]
+    try:
+        done = _powershell(command, timeout)
+    except subprocess.TimeoutExpired as e:
+        raise OSError(f"PowerShell {name} timed out after {timeout}s") from e
+    if done.returncode != 0:
+        raise OSError(f"PowerShell {name} failed (exit {done.returncode}): {done.stderr.strip()}")
+    return done.stdout
+
+
 def read_volume_info(root: Path) -> dict:
-    """Read INFO_UF2.TXT from a mounted bootloader volume, or {} if unreadable."""
+    """Read INFO_UF2.TXT from a mounted bootloader volume.
+
+    Raises OSError when the file can't be read or names no Board-ID.
+    """
+    if is_windows_drive(root):
+        path = f"{str(root)[:2]}\\INFO_UF2.TXT"
+    else:
+        path = str(root / "INFO_UF2.TXT")
     try:
         if is_windows_drive(root):
-            done = _powershell(f"Get-Content -Raw '{str(root)[:2]}\\INFO_UF2.TXT'", 15)
-            return parse_info_uf2(done.stdout) if done.returncode == 0 else {}
-        return parse_info_uf2((root / "INFO_UF2.TXT").read_text(errors="replace"))
-    except Exception:
-        return {}
+            text = _powershell_checked(f"Get-Content -Raw '{path}'", 15)
+        else:
+            text = Path(path).read_text(errors="replace")
+    except OSError as e:
+        raise OSError(f"Cannot read {path}: {e}") from e
+    info = parse_info_uf2(text)
+    if not info.get("Board-ID"):
+        raise OSError(f"{path} gives no Board-ID")
+    return info
 
 
 def _windows_volume_letters(timeout: int = 15) -> list[str]:
@@ -334,10 +357,17 @@ def _windows_volume_letters(timeout: int = 15) -> list[str]:
             ["powershell.exe", "-NoProfile", "-Command", ps],
             text=True,
             timeout=timeout,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
-    except Exception:
-        return []
+    except FileNotFoundError:
+        return []  # no PowerShell, so no Windows drives to reach
+    except subprocess.CalledProcessError as e:
+        raise OSError(
+            f"PowerShell could not list the Windows drives (exit {e.returncode}): "
+            f"{(e.stderr or '').strip()}"
+        ) from e
+    except subprocess.TimeoutExpired as e:
+        raise OSError(f"PowerShell could not list the Windows drives in {timeout}s") from e
     letters = []
     for line in out.splitlines():
         letter = line.strip().rstrip("\\/")
@@ -403,7 +433,7 @@ def find_uf2_volumes(host: str) -> list[dict]:
         found.append({
             "path": str(root),
             "info": info,
-            "board_id": info.get("Board-ID", ""),
+            "board_id": info["Board-ID"],
         })
     return found
 
@@ -418,11 +448,18 @@ def looks_like_volume(dev: str) -> bool:
 # --------------------------------------------------------------------------- #
 
 def volume_present(root: Path) -> bool:
-    """True while the bootloader volume is still mounted."""
+    """True while the bootloader volume is still mounted.
+
+    Raises OSError when PowerShell can't say for a Windows drive: no answer is
+    not the same as the drive being gone.
+    """
+    if is_windows_drive(root):
+        path = f"{str(root)[:2]}\\INFO_UF2.TXT"
+        answer = _powershell_checked(f"Test-Path '{path}'", 15).strip()
+        if answer not in ("True", "False"):
+            raise OSError(f"PowerShell Test-Path '{path}' answered {answer!r}")
+        return answer == "True"
     try:
-        if is_windows_drive(root):
-            done = _powershell(f"Test-Path '{str(root)[:2]}\\INFO_UF2.TXT'", 15)
-            return done.stdout.strip() == "True"
         return (root / "INFO_UF2.TXT").is_file()
     except OSError:
         # A vanishing removable volume can raise rather than return False.
@@ -488,14 +525,15 @@ def _copy_via_windows(src: Path, dest: Path) -> int:
     ``-ErrorAction Stop`` matters: ``Copy-Item`` otherwise fails without a
     nonzero exit, which reads as success.
     """
-    win_src = subprocess.check_output(["wslpath", "-w", str(src)], text=True).strip()
+    try:
+        win_src = subprocess.check_output(["wslpath", "-w", str(src)], text=True).strip()
+    except subprocess.CalledProcessError as e:
+        raise OSError(f"wslpath -w {src} failed (exit {e.returncode})") from e
     target = f"{str(dest.parent)[:2]}\\{dest.name}"
-    done = _powershell(
+    # A failure raises here; the caller's disappearance check adjudicates the
+    # board that unmounted before PowerShell saw the copy finish.
+    _powershell_checked(
         f"Copy-Item -LiteralPath '{win_src}' -Destination '{target}' -ErrorAction Stop",
         120,
     )
-    # The board may unmount before PowerShell sees the copy finish; the
-    # caller's disappearance check adjudicates that case.
-    if done.returncode != 0 and volume_present(dest.parent):
-        raise OSError(done.stderr.strip() or "Copy-Item failed")
     return src.stat().st_size
