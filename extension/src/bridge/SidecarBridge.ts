@@ -354,6 +354,10 @@ export class SidecarBridge extends EventEmitter {
           if (msg.partialOutput !== undefined) {
             (err as any).partialOutput = msg.partialOutput;
           }
+          // The sidecar's traceback: which call raised (mcuctl#404).
+          if (msg.data !== undefined) {
+            (err as any).data = msg.data;
+          }
           p.reject(err);
         }
         continue;

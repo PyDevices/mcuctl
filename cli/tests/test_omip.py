@@ -30,7 +30,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from mcuctl import omip
-from mcuctl.cli import RpcError, SidecarClient, TcpClient, build_parser, cmd_omip
+from mcuctl.cli import RpcError, SidecarClient, TcpClient, build_parser, cmd_omip, main
 from mpremote.transport import TransportError, TransportExecError
 from test_helpers import _load_sidecar
 
@@ -1747,6 +1747,52 @@ class TcpOmipReplies(unittest.TestCase):
         recovery = self.reply(b'{"type":"error","id":1,"error":"omip install result unavailable"}\n')
         with self.assertRaisesRegex(RuntimeError, "install may still be running"):
             self.call(initial, recovery)
+
+
+class BoardError(Base):
+    """A board error names only ``<stdin>``: which call raised is in the
+    traceback the session sends with it."""
+
+    def printed(self, raised: Exception) -> dict:
+        """What ``mcuctl omip`` prints when the board raises ``raised``."""
+        def fs_exists(path):
+            raise raised
+
+        self.board.fs_exists = fs_exists
+        replies = io.StringIO()
+        try:
+            self.session.omip_install(["ourble"])
+        except Exception as e:
+            with mock.patch.object(self.mod, "_rpc_out", replies):
+                self.mod._error_from_exception(1, e)
+        client = SidecarClient.__new__(SidecarClient)
+        client._id = 0
+        client.proc = mock.Mock()
+        client.proc.stdout = io.StringIO(replies.getvalue())
+        printed = io.StringIO()
+        with (
+            mock.patch("mcuctl.cli.get_client", return_value=(client, "tcp")),
+            mock.patch("mcuctl.cli.ensure_device"),
+            mock.patch("mcuctl.config.adopt_legacy_state_dir"),
+            redirect_stdout(printed),
+            self.assertRaises(SystemExit),
+        ):
+            main(["omip", "ourble"])
+        return json.loads(printed.getvalue())
+
+    def test_the_cli_prints_which_call_the_board_raised_on(self):
+        board = (
+            'Traceback (most recent call last):\r\n  File "<stdin>", line 1, in <module>\r\n'
+            "OSError: [Errno 22] Invalid argument\r\n"
+        )
+        envelope = self.printed(TransportExecError(1, board))
+        self.assertIn("OSError: [Errno 22]", envelope["error"])
+        self.assertIn("in present", envelope["traceback"])
+        self.assertIn('File "<stdin>", line 1', envelope["traceback"])
+
+    def test_an_error_that_is_not_the_boards_has_no_traceback(self):
+        envelope = self.printed(RuntimeError("no room"))
+        self.assertEqual(envelope, {"ok": False, "error": "no room"})
 
 
 class Cli(unittest.TestCase):

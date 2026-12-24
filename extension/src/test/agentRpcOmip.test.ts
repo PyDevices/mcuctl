@@ -78,14 +78,14 @@ test("the TCP install forwards only its own notes and recovers the original resu
   assert.equal(timers.size, 1);
   const result = { output: "copied", skipped: [] };
   fromSidecar({ id: ours.id, type: "result", result });
-  fromSidecar({ id: legacy.id, type: "error", error: "read-only filesystem", partialOutput: "copied" });
+  fromSidecar({ id: legacy.id, type: "error", error: "read-only filesystem", data: "trace", partialOutput: "copied" });
   await otherDone;
   assert.deepEqual(waiting.messages, [
     { type: "notify", id: 2, method: "_omip_wait" },
     { type: "result", id: 2, result },
   ]);
   assert.deepEqual(other.messages, [
-    { type: "error", id: 1, error: "read-only filesystem", partialOutput: "copied" },
+    { type: "error", id: 1, error: "read-only filesystem", data: "trace", partialOutput: "copied" },
   ]);
   assert.equal(timers.size, 0);
   assert.equal(waiting.listenerCount("close"), 0);
