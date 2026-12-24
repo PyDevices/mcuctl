@@ -1785,7 +1785,11 @@ def flash_uf2(ns: argparse.Namespace, artifact: Path) -> None:
     for warning in meta["warnings"]:
         emit_log(f"[mcuctl] warning: {warning}")
 
-    volume, ambiguous = _select_uf2_volume(ns)
+    try:
+        volume, ambiguous = _select_uf2_volume(ns)
+    except OSError as e:
+        emit_result(False, method="uf2", error=str(e))
+        return
     if ambiguous:
         emit_result(False, method="uf2", error=ambiguous)
         return
@@ -1794,7 +1798,7 @@ def flash_uf2(ns: argparse.Namespace, artifact: Path) -> None:
         return
 
     root = Path(volume["path"])
-    board_id = volume.get("board_id") or "unknown"
+    board_id = volume["board_id"]
     emit_log(f"[mcuctl] bootloader volume {root} (Board-ID: {board_id})")
 
     dest = root / artifact.name
@@ -1804,16 +1808,20 @@ def flash_uf2(ns: argparse.Namespace, artifact: Path) -> None:
     except OSError as e:
         # A write error part-way through can also mean the board rebooted early.
         # Check before blaming the copy.
-        if uf2.wait_for_volume_gone(root, timeout=2.0):
-            emit_log(f"[mcuctl] write ended with {e}, but the volume went away")
-            _uf2_success(ns, artifact, root, board_id, meta, written=-1)
-            return
+        error = f"Copy to {dest} failed: {e}"
+        try:
+            if uf2.wait_for_volume_gone(root, timeout=2.0):
+                emit_log(f"[mcuctl] write ended with {e}, but the volume went away")
+                _uf2_success(ns, artifact, root, board_id, meta, written=-1)
+                return
+        except OSError as check:
+            error += f"; and could not check {root}: {check}"
         emit_result(
             False,
             method="uf2",
             device=str(root),
             artifact=str(artifact),
-            error=f"Copy to {dest} failed: {e}",
+            error=error,
         )
         return
 
@@ -1830,7 +1838,19 @@ def flash_uf2(ns: argparse.Namespace, artifact: Path) -> None:
     emit_log(f"[mcuctl] wrote {written} bytes; waiting for the board to reboot")
 
     timeout = float(getattr(ns, "uf2_timeout", 0) or UF2_REBOOT_TIMEOUT)
-    if uf2.wait_for_volume_gone(root, timeout=timeout):
+    try:
+        gone = uf2.wait_for_volume_gone(root, timeout=timeout)
+    except OSError as e:
+        emit_result(
+            False,
+            method="uf2",
+            device=str(root),
+            artifact=str(artifact),
+            error=f"Copied {written} bytes to {dest}, but could not confirm that "
+                  f"the board took them: {e}",
+        )
+        return
+    if gone:
         _uf2_success(ns, artifact, root, board_id, meta, written)
         return
 
@@ -1886,7 +1906,7 @@ def _select_uf2_volume(ns: argparse.Namespace) -> tuple[Optional[dict], Optional
     if device and uf2.looks_like_volume(device):
         root = Path(device)
         return {"path": device,
-                "board_id": uf2.read_volume_info(root).get("Board-ID", "")}, None
+                "board_id": uf2.read_volume_info(root)["Board-ID"]}, None
 
     volumes = uf2.find_uf2_volumes(HOST)
     if len(volumes) == 1:

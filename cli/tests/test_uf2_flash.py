@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import struct
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -144,6 +145,84 @@ class FlashUf2Tests(unittest.TestCase):
              mock.patch.object(uf2, "wait_for_volume_gone", return_value=True):
             fe.flash_uf2(self._ns(device=""), self.artifact)
         self.assertTrue(self.result["ok"])
+
+
+VSOCK = "<3>WSL (1234) ERROR: UtilAcceptVsock:271: accept4 failed 110"
+INFO = "UF2 Bootloader v3.0\nBoard-ID: RPI-RP2\n"
+
+
+class WindowsSideFailureTests(unittest.TestCase):
+    """A UF2 drive reached through PowerShell (WSL), with PowerShell failing."""
+
+    setUp = FlashUf2Tests.setUp
+    _ns = FlashUf2Tests._ns
+    result = FlashUf2Tests.result
+
+    def _flash(self, fail: tuple, how: str = "exit", device: str = "H:\\", listing: str = "H:\n") -> None:
+        """Flash with the PowerShell cmdlets named in ``fail`` failing."""
+
+        def run(argv, **kw):
+            command = argv[-1]
+            if command.startswith(fail):
+                if how == "raise":
+                    raise subprocess.TimeoutExpired(argv, 15)
+                return subprocess.CompletedProcess(argv, 1, "", VSOCK)
+            out = {"Get-Content": INFO, "Test-Path": "True\n", "Copy-Item": ""}
+            return subprocess.CompletedProcess(argv, 0, out[command.split()[0]], "")
+
+        def check_output(argv, **kw):
+            if argv[0] == "wslpath":
+                return "C:\\firmware.uf2\n"
+            if "Get-CimInstance" in fail:
+                raise subprocess.CalledProcessError(1, argv, stderr=VSOCK)
+            return listing
+
+        with mock.patch.object(uf2.os, "name", "posix"), \
+             mock.patch.object(uf2.subprocess, "run", side_effect=run), \
+             mock.patch.object(uf2.subprocess, "check_output", side_effect=check_output), \
+             mock.patch.object(uf2.time, "sleep", lambda s: None):
+            fe.flash_uf2(self._ns(device=device, uf2_timeout=0.05), self.artifact)
+
+    def _assert_failed(self, *texts: str) -> None:
+        self.assertFalse(self.result["ok"], self.result)
+        for text in texts:
+            self.assertIn(text, self.result["error"])
+
+    def test_failed_copy_with_powershell_still_down_fails(self) -> None:
+        self._flash(("Copy-Item", "Test-Path"))
+        self._assert_failed("Copy-Item", "exit 1", "UtilAcceptVsock")
+
+    def test_copy_that_times_out_fails(self) -> None:
+        self._flash(("Copy-Item", "Test-Path"), how="raise")
+        self._assert_failed("Copy-Item", "timed out")
+
+    def test_drive_that_cannot_be_checked_after_the_copy_fails(self) -> None:
+        # Test-Path answers nothing: that is not the board rebooting.
+        self._flash(("Test-Path",))
+        self._assert_failed("could not confirm", "H:", "UtilAcceptVsock")
+
+    def test_unreadable_info_file_fails_before_the_copy(self) -> None:
+        self._flash(("Get-Content",))
+        self._assert_failed("H:\\INFO_UF2.TXT", "exit 1", "UtilAcceptVsock")
+
+    def test_failed_drive_listing_fails(self) -> None:
+        with mock.patch.object(uf2, "volume_present", return_value=False), \
+             mock.patch.object(fe.shutil, "which", return_value=None), \
+             mock.patch.object(fe, "HOST", "wsl"):
+            self._flash(("Get-CimInstance",), device="")
+        self._assert_failed("list the Windows drives", "UtilAcceptVsock")
+
+    def test_volume_without_an_info_file_fails(self) -> None:
+        (self.volume / "INFO_UF2.TXT").unlink()
+        fe.flash_uf2(self._ns(), self.artifact)
+        self._assert_failed(str(self.volume / "INFO_UF2.TXT"))
+        self.assertFalse((self.volume / "firmware.uf2").exists())
+
+    def test_info_file_without_a_board_id_fails(self) -> None:
+        (self.volume / "INFO_UF2.TXT").write_text("UF2 Bootloader v3.0\n")
+        fe.flash_uf2(self._ns(), self.artifact)
+        self._assert_failed(str(self.volume / "INFO_UF2.TXT"), "Board-ID")
+        self.assertFalse((self.volume / "firmware.uf2").exists())
 
 
 class DoFlashUf2RoutingTests(unittest.TestCase):
