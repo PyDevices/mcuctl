@@ -237,6 +237,9 @@ export class AgentRpcServer {
       if (e?.partialOutput !== undefined) {
         reply.partialOutput = e.partialOutput; // mcuctl#25
       }
+      if (e?.data !== undefined) {
+        reply.data = e.data; // mcuctl#404
+      }
       return reply;
     }
   }

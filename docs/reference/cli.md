@@ -7,7 +7,8 @@ same. `mcuctl COMMAND --help` lists a command's options. Board commands take
 networked serial bridge, `emu://[NAME]` for a running ESP32 emulator,
 `ws://HOST[:8266]` for WebREPL, or `ble://NAME` for a `bledev` board. With an editor session connected and no `-d`, a command uses
 that session. A failure prints `{"ok": false, "error": "...", "hint": "..."}`
-and exits non-zero.
+and exits non-zero. An error the board raised also has
+`"traceback"`, which shows the `mcuctl` call that raised it.
 
 ## Session and connection
 

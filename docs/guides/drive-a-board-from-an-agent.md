@@ -100,7 +100,8 @@ program you just started. When you are testing a running program, use these:
 
 A command that fails prints `{"ok": false, "error": "...", "hint": "..."}` to
 stdout and exits non-zero. `hint` is present only when there is an actionable
-next step that isn't already in `error`. A successful command's JSON has the
+next step that isn't already in `error`. When the board raised the error,
+`traceback` shows which `mcuctl` call did it. A successful command's JSON has the
 same shape, so parse stdout as JSON either way instead of branching on the exit
 code first.
 

@@ -227,16 +227,20 @@ class RpcError(RuntimeError):
     """An ``{"type": "error"}`` reply from the sidecar or extension RPC.
 
     ``partial_output`` is what the board printed before a ``run --follow``
-    timed out (mcuctl#25); None for every other error.
+    timed out (mcuctl#25); None for every other error. ``data`` is the session's
+    own traceback, which shows the call that raised.
     """
 
-    def __init__(self, message: str, partial_output: Optional[str] = None) -> None:
+    def __init__(
+        self, message: str, partial_output: Optional[str] = None, data: Optional[str] = None
+    ) -> None:
         super().__init__(message)
         self.partial_output = partial_output
+        self.data = data
 
 
 def _rpc_error(msg: dict, default: str) -> RpcError:
-    return RpcError(msg.get("error") or default, msg.get("partialOutput"))
+    return RpcError(msg.get("error") or default, msg.get("partialOutput"), msg.get("data"))
 
 
 _TEE_NOTIFIES = ("debug_tee_data", "debug_tee_error", "debug_tee_open", "debug_tee_lost")
@@ -1131,7 +1135,9 @@ def _emit_error_envelope(exc: BaseException) -> None:
     """Structured {"ok": false, "error", "hint"} on stdout, matching the JSON
     shape a successful command's `out()` would have produced (mcuctl#15).
     A timed-out ``run --follow`` adds "partialOutput": what the board printed
-    before it stopped, on the stream the output would have gone to (mcuctl#25)."""
+    before it stopped, on the stream the output would have gone to (mcuctl#25).
+    A board error adds "traceback": the board only says ``<stdin>``, so this is
+    where the failing call shows (mcuctl#404)."""
     # Never an empty "error": say at least what kind of failure it was (mcuctl#316).
     msg = str(exc).strip() or f"{type(exc).__name__} with no message"
     envelope: dict[str, Any] = {"ok": False, "error": msg}
@@ -1141,6 +1147,9 @@ def _emit_error_envelope(exc: BaseException) -> None:
     partial = getattr(exc, "partial_output", None)
     if partial is not None:
         envelope["partialOutput"] = partial
+    data = getattr(exc, "data", None)
+    if data and "Traceback (most recent call last)" in msg:
+        envelope["traceback"] = data
     print(json.dumps(envelope, indent=2, ensure_ascii=False))
 
 
