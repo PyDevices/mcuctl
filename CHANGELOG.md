@@ -1,3 +1,7 @@
+## v0.3.1rc23 (2026-12-24)
+
+- wifi enable: webrepl_cfg.py gets BASE, so a board's WebREPL page opens Workbench (#408)
+
 ## v0.3.1rc22 (2026-12-24)
 
 - errors: a board error shows the mcuctl call that raised it (#405)
