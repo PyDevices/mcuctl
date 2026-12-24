@@ -633,6 +633,29 @@ def _circuitpy_write_error(exc: OSError) -> Exception:
     return exc
 
 
+def _drive_takes_writes(root: Path) -> bool:
+    """False when the computer has the CIRCUITPY drive write-protected.
+
+    A board whose ``boot.py`` took the filesystem for itself
+    (``storage.remount``) shows its drive that way. The computer is asked
+    rather than the board, so a drive the computer can write is still used
+    without a byte on the serial line.
+    """
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            flags = ctypes.c_ulong()
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            volume = os.path.splitdrive(str(root))[0] + "\\"
+            if not kernel32.GetVolumeInformationW(volume, None, 0, None, None, ctypes.byref(flags), None, 0):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return not flags.value & 0x00080000  # FILE_READ_ONLY_VOLUME
+        return not os.statvfs(root).f_flag & os.ST_RDONLY
+    except OSError as e:
+        raise RuntimeError(f"can't tell whether the CIRCUITPY drive at {root} takes writes: {e}") from e
+
+
 def is_read_only_error(exc: BaseException) -> bool:
     """True when ``exc`` is the board saying its filesystem is read-only (errno 30)."""
     import errno
@@ -5208,7 +5231,11 @@ print(repr(_out))
         return uid
 
     def _circuitpy_msc_root(self) -> Optional[Path]:
-        """Host CIRCUITPY mount when interpreter is CircuitPython and the drive is up.
+        """Host CIRCUITPY mount when interpreter is CircuitPython and the computer can write it.
+
+        A write-protected drive counts as no drive, for reads too: the board
+        owns the filesystem, and the computer's cached copy of it may not show
+        what the board has written since.
 
         While USB MSC is exposed, the board FS is read-only over serial/Web.
         Host writes to this volume are the default CircuitPython file workflow
@@ -5231,11 +5258,12 @@ print(repr(_out))
         for root_str in self._circuitpy_roots_for_device():
             p = Path(root_str)
             try:
-                if p.is_dir():
-                    found = p
-                    break
+                if not p.is_dir():
+                    continue
             except OSError:
                 continue
+            found = p if _drive_takes_writes(p) else None
+            break
         self._msc_root_cache = (self.device, found, now)
         return found
 
@@ -5460,9 +5488,9 @@ Write-Output $n
                 web_fallback_err: Optional[BaseException] = None
 
                 # --- 1. Prefer mounted CIRCUITPY (no board edits needed) ---
-                roots = self._circuitpy_roots_for_device()
-                if roots:
-                    root = roots[0]
+                drive = self._circuitpy_msc_root()
+                if drive is not None:
+                    root = str(drive)
                     # Prefer a Windows drive path for circup.exe under WSL.
                     path_for_circup = root
                     if root.startswith("/mnt/") and len(root) >= 6:

@@ -128,7 +128,7 @@ again, and with no network the search runs on the cached copies and says so.
 
 `mcuctl circup` picks the fastest route available:
 
-1. With **CIRCUITPY** mounted, `circup --path` writes to the drive.
+1. With **CIRCUITPY** mounted and writable, `circup --path` writes to the drive.
 2. Otherwise, if Wi-Fi is up and `/settings.toml` holds `CIRCUITPY_WIFI_*` and
    `CIRCUITPY_WEB_API_PASSWORD`, and the filesystem is writable over the web
    workflow, `circup --host` installs over Wi-Fi. While USB storage is enabled,

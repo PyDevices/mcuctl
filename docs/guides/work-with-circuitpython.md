@@ -18,8 +18,8 @@ before raw. Prefer the CDC REPL port; CDC2 data interfaces are filtered.
 
 ## File operations don't interrupt the running program
 
-With the **CIRCUITPY** drive mounted, `put`, `get`, `ls` and `hash` go through
-the drive, not the serial port, and say so:
+With the **CIRCUITPY** drive mounted and writable to the computer, `put`, `get`,
+`ls` and `hash` go through the drive, not the serial port, and say so:
 
 ```bash
 mcuctl put -d PORT ./probe.py /probe.py
@@ -36,6 +36,15 @@ drives into WSL), so the sidecar uses the Windows path with Windows Python.
 `boot_out.txt` on the drive identifies the board without any serial contact, and
 its `UID` equals the port's `serial_number`, so you can match a drive to a port
 offline.
+
+## A drive the computer can't write
+
+When `boot.py` takes the filesystem for the board
+(`storage.remount("/", False)`), the drive is write-protected on the computer.
+mcuctl asks the computer before it uses the drive, and then does all file
+commands over the serial REPL, reads included, so what you list is what the
+board has. That interrupts the running program. If the computer can't say
+whether the drive takes writes, the command stops with an error.
 
 ## The board can't write its own filesystem
 

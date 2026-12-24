@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import base64
+import ctypes
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -102,6 +104,94 @@ class ReadOnlyDriveTests(unittest.TestCase):
                 for _ in range(5):
                     self.assertEqual(s._circuitpy_msc_root(), Path(drive))
             self.assertEqual(find.call_count, 1)
+
+
+@unittest.skipIf(os.name == "nt", "plants the fault in POSIX statvfs")
+class WriteProtectedDriveTests(unittest.TestCase):
+    """The board took its filesystem, so the computer's drive is write-protected (mcuctl#412)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from mcuctl import sidecar
+
+        cls.mod = sidecar
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.drive = Path(tmp.name)
+        self.board = mock.Mock()
+        s = self.s = self.mod.Session()
+        s.interpreter = "circuitpython"
+        s.device = "COM7"
+        s._circuitpy_roots_for_device = lambda: [str(self.drive)]
+        s.with_raw = lambda fn: fn(self.board)
+        s._pm_enter = s._sync_remote_fs = s._ensure_cp_writable = lambda t: None
+        s._pm_exit = lambda t: None
+
+    def _write_protect(self):
+        self.drive.chmod(0o500)
+        self.addCleanup(self.drive.chmod, 0o700)
+        patch = mock.patch.object(self.mod.os, "statvfs", return_value=mock.Mock(f_flag=os.ST_RDONLY))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_put_and_mkdir_go_by_serial(self):
+        self._write_protect()
+        with mock.patch.object(self.mod, "_put_whole", return_value=None) as put:
+            self.assertNotIn("via", self.s.fs_write("/a.txt", base64.b64encode(b"hi").decode()))
+        self.assertEqual(put.call_args.args[:3], (self.board, "/a.txt", b"hi"))
+        self.assertNotIn("via", self.s.fs_mkdir("/sub"))
+        self.board.fs_mkdir.assert_called_once_with("/sub")
+
+    def test_a_read_comes_from_the_board_not_the_computers_copy(self):
+        (self.drive / "a.txt").write_bytes(b"old")
+        self._write_protect()
+        self.board.fs_stat.return_value = mock.Mock(st_mode=0x8000, st_size=3)
+        self.assertNotIn("via", self.s.fs_stat("/a.txt"))
+        self.board.fs_stat.assert_called_once_with("/a.txt")
+
+    def test_a_writable_drive_still_takes_the_put(self):
+        self.assertEqual(self.s.fs_mkdir("/sub")["via"], "circuitpy_msc")
+        self.board.fs_mkdir.assert_not_called()
+
+    def test_a_drive_that_cannot_be_asked_stops_the_command(self):
+        with (
+            mock.patch.object(self.mod.os, "statvfs", side_effect=OSError(5, "Input/output error")),
+            self.assertRaisesRegex(RuntimeError, "can't tell whether .* takes writes"),
+        ):
+            self.s.fs_mkdir("/sub")
+        self.assertFalse((self.drive / "sub").exists())
+        self.board.fs_mkdir.assert_not_called()
+
+
+class WindowsVolumeFlagTests(unittest.TestCase):
+    """Windows says a write-protected drive with FILE_READ_ONLY_VOLUME."""
+
+    def _takes_writes(self, volume_flags, found=1):
+        from mcuctl import sidecar
+
+        def info(root, name, name_len, serial, max_len, flags, fs, fs_len):
+            flags._obj.value = volume_flags
+            return found
+
+        root = Path("H:/")
+        with (
+            mock.patch.object(sidecar.os, "name", "nt"),
+            mock.patch.object(ctypes, "WinDLL", create=True) as dll,
+            mock.patch.object(ctypes, "get_last_error", create=True, return_value=21),
+            mock.patch.object(ctypes, "WinError", create=True, return_value=OSError(21, "not ready")),
+        ):
+            dll.return_value.GetVolumeInformationW = info
+            return sidecar._drive_takes_writes(root)
+
+    def test_the_flag_decides(self):
+        self.assertFalse(self._takes_writes(0x000A0206))  # a CircuitPython 11 drive, remounted
+        self.assertTrue(self._takes_writes(0x00020206))
+
+    def test_a_failed_query_is_an_error(self):
+        with self.assertRaisesRegex(RuntimeError, "not ready"):
+            self._takes_writes(0, found=0)
 
 
 if __name__ == "__main__":

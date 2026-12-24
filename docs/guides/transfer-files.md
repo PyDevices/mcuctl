@@ -90,8 +90,9 @@ upload.
 
 ## CircuitPython
 
-While the **CIRCUITPY** drive is mounted on the host, file commands write
-through that drive (USB mass storage), the way Mu and circup do. Serial writes
-take over when the drive isn't mounted or the board hides it with
+While the **CIRCUITPY** drive is mounted and writable on the host, file commands
+write through that drive (USB mass storage), the way Mu and circup do. Serial
+writes take over when the drive isn't mounted, is write-protected because
+`boot.py` took the filesystem for the board, or is hidden with
 `storage.disable_usb_drive()`. [Work with CircuitPython](work-with-circuitpython.md)
 says why that matters for a running program.
