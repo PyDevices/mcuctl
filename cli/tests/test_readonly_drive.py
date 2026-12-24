@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -162,6 +163,36 @@ class WriteProtectedDriveTests(unittest.TestCase):
         ):
             self.s.fs_mkdir("/sub")
         self.assertFalse((self.drive / "sub").exists())
+        self.board.fs_mkdir.assert_not_called()
+
+    def _wsl_drive(self, **powershell):
+        """A drvfs mount of X:, which is always rw to statvfs whatever Windows says."""
+        self.s._circuitpy_roots_for_device = lambda: ["/mnt/x"]
+        for patch in (
+            mock.patch.object(Path, "is_dir", return_value=True),
+            mock.patch.object(Path, "mkdir"),
+            mock.patch.object(self.mod.os, "statvfs", return_value=mock.Mock(f_flag=0)),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(self.mod.subprocess, "check_output", **powershell)
+        self.addCleanup(patch.stop)
+        return patch.start()
+
+    def test_wsl_asks_windows_and_goes_by_serial(self):
+        ask = self._wsl_drive(return_value=f"{0x000A0206}\r\n")
+        self.assertNotIn("via", self.s.fs_mkdir("/sub"))
+        self.board.fs_mkdir.assert_called_once_with("/sub")
+        self.assertIn("'X:\\'", ask.call_args.args[0][-1])
+
+    def test_wsl_uses_a_drive_windows_can_write(self):
+        self._wsl_drive(return_value=f"{0x00020206}\r\n")
+        self.assertEqual(self.s.fs_mkdir("/sub")["via"], "circuitpy_msc")
+
+    def test_wsl_stops_when_windows_cannot_be_asked(self):
+        self._wsl_drive(side_effect=subprocess.CalledProcessError(1, "powershell.exe", stderr="not ready"))
+        with self.assertRaisesRegex(RuntimeError, "takes writes: not ready"):
+            self.s.fs_mkdir("/sub")
         self.board.fs_mkdir.assert_not_called()
 
 

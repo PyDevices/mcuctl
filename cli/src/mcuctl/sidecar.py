@@ -633,6 +633,36 @@ def _circuitpy_write_error(exc: OSError) -> Exception:
     return exc
 
 
+_FILE_READ_ONLY_VOLUME = 0x00080000
+
+
+def _wsl_volume_flags(letter: str) -> int:
+    """Ask Windows for a drive's volume flags from WSL.
+
+    A drvfs mount says ``rw`` whatever the Windows volume says, so ``statvfs``
+    can't answer for ``/mnt/<letter>``.
+    """
+    ps = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$k = Add-Type -Name Volume -Namespace Mcuctl -PassThru -MemberDefinition "
+        "'[DllImport(\"kernel32.dll\", CharSet=CharSet.Unicode, SetLastError=true)] "
+        "public static extern bool GetVolumeInformationW(string root, IntPtr name, int nameLen, "
+        "IntPtr serial, IntPtr maxLen, out uint flags, IntPtr fs, int fsLen);'; "
+        "$f = [uint32]0; "
+        f"if (-not $k::GetVolumeInformationW('{letter.upper()}:\\', 0, 0, 0, 0, [ref]$f, 0, 0)) "
+        "{ throw [ComponentModel.Win32Exception][Runtime.InteropServices.Marshal]::GetLastWin32Error() }; "
+        "$f"
+    )
+    out = subprocess.check_output(
+        ["powershell.exe", "-NoProfile", "-Command", ps],
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=30,
+    )
+    return int(out.strip())
+
+
 def _drive_takes_writes(root: Path) -> bool:
     """False when the computer has the CIRCUITPY drive write-protected.
 
@@ -641,6 +671,7 @@ def _drive_takes_writes(root: Path) -> bool:
     rather than the board, so a drive the computer can write is still used
     without a byte on the serial line.
     """
+    wsl = re.fullmatch(r"/mnt/([a-z])", str(root))
     try:
         if os.name == "nt":
             import ctypes
@@ -650,10 +681,13 @@ def _drive_takes_writes(root: Path) -> bool:
             volume = os.path.splitdrive(str(root))[0] + "\\"
             if not kernel32.GetVolumeInformationW(volume, None, 0, None, None, ctypes.byref(flags), None, 0):
                 raise ctypes.WinError(ctypes.get_last_error())
-            return not flags.value & 0x00080000  # FILE_READ_ONLY_VOLUME
+            return not flags.value & _FILE_READ_ONLY_VOLUME
+        if wsl:
+            return not _wsl_volume_flags(wsl[1]) & _FILE_READ_ONLY_VOLUME
         return not os.statvfs(root).f_flag & os.ST_RDONLY
-    except OSError as e:
-        raise RuntimeError(f"can't tell whether the CIRCUITPY drive at {root} takes writes: {e}") from e
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        why = (getattr(e, "stderr", None) or "").strip() or e
+        raise RuntimeError(f"can't tell whether the CIRCUITPY drive at {root} takes writes: {why}") from e
 
 
 def is_read_only_error(exc: BaseException) -> bool:
