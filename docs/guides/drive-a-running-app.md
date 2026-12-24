@@ -52,6 +52,21 @@ With one holder running, the other `hold` commands find it. With several, name
 one with `-d`: pass the `--name` you gave `hold start`, or the device when you
 gave none. A holder started with a name isn't found by its COM port.
 
+## Without a holder
+
+Each serial command connects afresh and soft-resets a MicroPython board
+([how](run-code-and-use-the-repl.md#interrupt-and-reset)), so an SD card
+mounted by one `exec` or `put` is gone at the next. Over WebREPL, connecting
+doesn't soft-reset:
+
+- To stage files on a card, mount it and copy over `-d ws://HOST`; the mount
+  stays. An 8 MB copy took 33 s.
+- `run` commands share one interpreter. To time a fresh start, run
+  `mcuctl soft-reset -d ws://HOST` between them (`boot.py` has to start
+  WebREPL again).
+- For big copies, use WebREPL: `put -r --verify` of 3 to 5 MB over a 115200
+  baud serial line takes 10 to 17 minutes.
+
 ## Commands
 
 See [hold in the CLI reference](../reference/cli.md#mcuctl-hold) for the table.
