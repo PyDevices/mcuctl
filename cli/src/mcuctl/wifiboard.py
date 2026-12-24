@@ -333,12 +333,38 @@ def remove_block(content: str) -> Optional[str]:
     return rest
 
 
-def webrepl_cfg_text(password: str) -> str:
+#: The page a board's WebREPL address serves loads its client from ``BASE``
+#: in webrepl_cfg.py (MicroPython's webrepl.py reads it as a string and sends
+#: it in ``<base href>``, so it ends in a slash). Firmware whose webrepl.py
+#: doesn't read it ignores the line.
+WEBREPL_BASE = "https://workbench.pydevices.com/"
+
+_BASE_LINE = re.compile(r"^BASE\s*=.*$", re.MULTILINE)
+
+
+def existing_base_line(content: Optional[str]) -> Optional[str]:
+    """The ``BASE = ...`` line of a webrepl_cfg.py someone else wrote, or None."""
+    m = _BASE_LINE.search(content or "")
+    return m.group(0).rstrip() if m else None
+
+
+def webrepl_cfg_text(password: str, base_line: Optional[str] = None) -> str:
     """The /webrepl_cfg.py "Enable Wi-Fi access" writes: ``PASS = "..."``, the
-    line upstream's ``webrepl_setup`` writes, under a note saying who wrote it."""
+    line upstream's ``webrepl_setup`` writes, and ``BASE = "..."``, which points
+    the board's WebREPL page at Workbench, under a note saying who wrote it.
+    ``base_line`` carries a ``BASE`` line the replaced file already had."""
     check_new_password(password)
     quoted = password.replace("\\", "\\\\").replace('"', '\\"')
-    return f"{CFG_NOTE}\nPASS = \"{quoted}\"\n"
+    base_line = base_line or f'BASE = "{WEBREPL_BASE}"'
+    return f"{CFG_NOTE}\nPASS = \"{quoted}\"\n{base_line}\n"
+
+
+def cfg_with_base(content: str) -> str:
+    """A webrepl_cfg.py that has no ``BASE``, with the default added and its
+    other lines as they were. A file mcuctl didn't write gets the note on top,
+    so "Disable Wi-Fi access" knows to put the original back."""
+    head = content if cfg_is_ours(content) else f"{CFG_NOTE}\n{content}"
+    return head + ("" if head.endswith("\n") else "\n") + f'BASE = "{WEBREPL_BASE}"\n'
 
 
 #: First line of a webrepl_cfg.py mcuctl wrote, so disable knows it is ours.
