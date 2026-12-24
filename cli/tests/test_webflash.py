@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcuctl import firmware, webflash
+from mcuctl import firmware, uf2, webflash
 
 FAKE_ESPTOOL = Path(__file__).parent / "fixtures" / "fake-esptool"
 USER_ACTIVITY_LOG = Path.home() / ".mcuctl" / "activity.log"  # before any test moves HOME
@@ -517,6 +517,52 @@ class Uf2FlashTests(unittest.TestCase):
             res = h.flasher.flash(h.ws, {})
         self.assertFalse(res["ok"])
         self.assertIn("BOOTSEL", res["error"])
+        run.assert_not_called()
+
+    def _flash_as_the_drive_mounts(self, info_texts):
+        """Flash a connected board whose drive serves one of ``info_texts`` per read.
+
+        An OSError in the list is raised by that read; the last item repeats.
+        """
+        sidecar = FakeSidecar([[{"device": "/dev/ttyACM0", "vid": 0x2E8A, "pid": 0x0005}]], platform="'rp2'")
+        h = Harness(sidecar, connected="/dev/ttyACM0")
+        h.upload(uf2_image(), name="RPI_PICO.uf2")
+        texts = list(info_texts)
+
+        read_text = Path.read_text
+
+        def read(path, *args, **kwargs):
+            if path.name != "INFO_UF2.TXT":
+                return read_text(path, *args, **kwargs)
+            text = texts.pop(0) if len(texts) > 1 else texts[0]
+            if isinstance(text, OSError):
+                raise text
+            return text
+
+        def roots(host):
+            # No drive until the board has been asked for its bootloader.
+            return [Path("/media/u/RPI-RP2")] if "bootloader" in sidecar.calls else []
+
+        with mock.patch.object(uf2, "_candidate_roots", roots), \
+                mock.patch.object(uf2, "volume_present", return_value=True), \
+                mock.patch.object(uf2.Path, "read_text", read), \
+                mock.patch.object(webflash, "run_engine", side_effect=engine_ok()) as run:
+            res = h.flasher.flash(h.ws, {})
+        return res, run
+
+    def test_the_wait_polls_through_a_drive_that_is_still_mounting(self):
+        res, run = self._flash_as_the_drive_mounts(
+            [OSError(5, "Input/output error"), "", "UF2 Bootloader v3.0\n", "UF2 Bootloader v3.0\nBoard-ID: RPI-RP2\n"]
+        )
+        self.assertTrue(res["ok"], res)
+        argv = run.call_args[0][0]
+        self.assertEqual(argv[argv.index("--device") + 1], str(Path("/media/u/RPI-RP2")))
+
+    def test_a_drive_that_never_becomes_readable_fails_with_the_last_error(self):
+        res, run = self._flash_as_the_drive_mounts([OSError(5, "Input/output error"), ""])
+        self.assertFalse(res["ok"])
+        self.assertIn("INFO_UF2.TXT gives no Board-ID", res["error"])
+        self.assertNotIn("no UF2 drive found", res["error"])
         run.assert_not_called()
 
     def test_two_drives_are_never_guessed_between(self):

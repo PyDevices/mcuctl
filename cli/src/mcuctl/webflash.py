@@ -765,12 +765,24 @@ class WebFlasher:
         return {"ok": False, "error": str(result.get("error") or "the DFU write failed"), **out}
 
     def _wait_for_volumes(self) -> list[dict[str, Any]]:
+        """The bootloader drives, once one shows up; [] if none does.
+
+        A drive that is still mounting can fail to read, so an OSError only
+        ends the wait at the deadline, as the reason it failed.
+        """
         deadline = time.monotonic() + self.PORT_WAIT_S
+        failed: Optional[OSError] = None
         while time.monotonic() < deadline:
             self.sleep(0.7)
-            found = self.find_volumes()
+            try:
+                found = self.find_volumes()
+            except OSError as e:
+                failed = e
+                continue
             if found:
                 return found
+        if failed:
+            raise Refused(f"could not read the UF2 drive: {failed}") from failed
         return []
 
     def _check_platform(self, device: str) -> None:
