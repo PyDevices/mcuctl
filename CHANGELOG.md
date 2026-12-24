@@ -1,3 +1,9 @@
+## v0.3.1rc24 (2026-12-24)
+
+- put: a CIRCUITPY drive read-only to the computer goes by serial (#414)
+- firmware flash: the BOOTSEL wait polls through a drive still mounting (#413)
+- firmware flash: a failed UF2 copy fails the command (#411)
+
 ## v0.3.1rc23 (2026-12-24)
 
 - wifi enable: webrepl_cfg.py gets BASE, so a board's WebREPL page opens Workbench (#408)
