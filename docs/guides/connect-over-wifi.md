@@ -38,7 +38,11 @@ on an STM32 board such as the Arduino Giga R1; mcuctl asks the board, and the
 change it shows you names the full paths.
 
 - `/webrepl_cfg.py` holds `PASS = "..."`, the line upstream's `webrepl_setup`
-  writes. WebREPL reads its password from there, so it isn't in `boot.py`.
+  writes, and `BASE = "https://workbench.pydevices.com/"`. WebREPL reads its
+  password from there, so it isn't in `boot.py`. `BASE` makes the page the board
+  serves at `http://<board>:8266/` open Workbench, which connects back to the
+  board. Firmware whose `webrepl.py` doesn't read `BASE` ignores the line, and
+  a `BASE` already in the file is kept.
 - `/boot.py` gets a block between `# >>> mcuctl wifi-access >>>` and
   `# <<< mcuctl wifi-access <<<` at the top. It joins your network with the
   built-in `network.WLAN` and the Wi-Fi keys in the `settings.toml` beside it
@@ -47,8 +51,9 @@ change it shows you names the full paths.
   prints a line and boot carries on. The block reads those two keys itself, so it
   needs nothing else on the board.
 
-A `webrepl_cfg.py` that is already there is kept as it is, and `mcuctl wifi enable`
-asks for no password unless the board has none. Give `--password` to replace it:
+A `webrepl_cfg.py` that is already there keeps its password, and `mcuctl wifi enable`
+asks for no password unless the board has none. If it has no `BASE` line, enable adds
+one under a note, and keeps the original as `/webrepl_cfg.py.mcuctl-orig`. Give `--password` to replace it:
 the old file is shown in the change and kept as `/webrepl_cfg.py.mcuctl-orig`. **Disable Wi-Fi access** (`mcuctl wifi disable`)
 removes the block, gives back `boot.py` byte for byte (or deletes it if mcuctl
 created it), and puts the old `webrepl_cfg.py` back or deletes the one mcuctl

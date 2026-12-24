@@ -3183,13 +3183,21 @@ class Session:
                 and wifiboard.find_block(boot) is not None
                 and not wifiboard.block_is_current(boot, settings_path)
             )
+            # Without a new password the file is kept, with BASE added when it has none
+            # (a copy of a file mcuctl didn't write goes to the backup path).
+            add_base = (
+                not password
+                and cfg is not None
+                and wifiboard.existing_base_line(cfg) is None
+                and (wifiboard.cfg_is_ours(cfg) or backup is None)
+            )
             if boot is not None and wifiboard.find_block(boot) and not replace:
                 if password:
                     problems.append(
                         f"{boot_path} already has mcuctl's Wi-Fi block. Disable Wi-Fi access first "
                         "to change the password."
                     )
-                elif not problems:
+                elif not problems and not add_base:
                     problems.append(f"{boot_path} already has mcuctl's Wi-Fi block, so there is nothing to enable.")
             if password and cfg is not None and not wifiboard.cfg_is_ours(cfg) and backup is not None:
                 problems.append(
@@ -3198,14 +3206,21 @@ class Session:
                     "Move one of them away first."
                 )
             if not problems:
-                new[boot_path] = (
-                    wifiboard.replace_block(boot, settings_path)
-                    if replace
-                    else wifiboard.add_block(boot, settings_path)
-                )
+                has_block = boot is not None and wifiboard.find_block(boot) is not None
+                if replace or not has_block:
+                    new[boot_path] = (
+                        wifiboard.replace_block(boot, settings_path)
+                        if replace
+                        else wifiboard.add_block(boot, settings_path)
+                    )
                 if password:
-                    new[cfg_path] = wifiboard.webrepl_cfg_text(password)
+                    new[cfg_path] = wifiboard.webrepl_cfg_text(password, wifiboard.existing_base_line(cfg))
                     if cfg is not None and not wifiboard.cfg_is_ours(cfg):
+                        new[backup_path] = cfg
+                    order = [backup_path, cfg_path, boot_path]
+                elif add_base:
+                    new[cfg_path] = wifiboard.cfg_with_base(cfg)
+                    if not wifiboard.cfg_is_ours(cfg):
                         new[backup_path] = cfg
                     order = [backup_path, cfg_path, boot_path]
                 else:

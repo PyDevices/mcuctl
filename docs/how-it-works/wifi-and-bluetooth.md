@@ -78,7 +78,8 @@ password and a short `boot.py` block that uses only `network` and `webrepl`.
 CircuitPython already reads, so the block carries a small reader for those two
 keys instead of needing a library on a stock board.
 The password lives in `webrepl_cfg.py` because that is where `webrepl.start()`
-looks for it, which keeps it out of a file people paste into issues. The block
+looks for it, which keeps it out of a file people paste into issues. A `BASE` line beside it points the board's own
+WebREPL page at Workbench. The block
 runs inside a function so its names don't linger in `boot.py`'s namespace, and
 gives up after 20 seconds (30 with `wifi_manager`) so a missing network never holds a boot forever.
 
