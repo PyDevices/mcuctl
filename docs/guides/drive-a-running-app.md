@@ -54,7 +54,8 @@ gave none. A holder started with a name isn't found by its COM port.
 
 ## Without a holder
 
-Each serial command connects afresh and soft-resets a MicroPython board
+With no editor session either, each serial command connects afresh and
+soft-resets a MicroPython board
 ([how](run-code-and-use-the-repl.md#interrupt-and-reset)), so an SD card
 mounted by one `exec` or `put` is gone at the next. Over WebREPL, connecting
 doesn't soft-reset:
