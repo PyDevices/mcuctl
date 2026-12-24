@@ -1,3 +1,8 @@
+## v0.3.1rc22 (2026-12-24)
+
+- errors: a board error shows the mcuctl call that raised it (#405)
+- docs: what a board keeps between mcuctl commands (#406)
+
 ## v0.3.1rc21 (2026-12-23)
 
 - omip: second install on CircuitPython no longer fails with Errno 22 (#402)
