@@ -1,4 +1,5 @@
-# Build the desktop app on every push, and attach it to every release.
+# Build the desktop app on every push but a release branch's, and attach it to
+# every release.
 #
 # On a push, the Windows installer and the Linux .deb and AppImage are built
 # and kept as workflow artifacts, so a change that breaks them shows up on the
@@ -21,7 +22,7 @@ name: Desktop
 
 on:
   push:
-    branches: ['**']
+    branches: ['**', '!release/**']
   release:
     types:
       - published
