@@ -1,6 +1,8 @@
 # CI for both halves of the repo: the Python engine and the TypeScript extension.
 #
 # Runs on every pull request so a change is verified before it reaches main.
+# A Release pull request changes only version numbers and the changelog, so it
+# gets the release check, which reads those, in place of the jobs.
 # Path filters are deliberately absent: a release-version or workflow change
 # has to be checked too, and the whole run takes under a minute.
 
@@ -16,7 +18,20 @@ permissions:
   contents: read
 
 jobs:
+  # A Release pull request gets this check in place of the tests below.
+  release:
+    uses: PyDevices/.github/.github/workflows/reusable-release-pr-check.yml@publishing-v37
+    with:
+      release-files: |
+        .claude-plugin/marketplace.json
+        **/plugin.json
+        desktop/package*.json
+        extension/package*.json
+        ui/package*.json
+
   ui:
+    needs: release
+    if: needs.release.outputs.release-only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -55,6 +70,8 @@ jobs:
     # Both ends of pyproject's mpremote range: mcuctl subclasses mpremote's
     # SerialTransport, so a release can break it without an API change.
     name: python (mpremote ${{ matrix.mpremote }})
+    needs: release
+    if: needs.release.outputs.release-only != 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -90,6 +107,8 @@ jobs:
         run: python scripts/check_versions.py
 
   extension:
+    needs: release
+    if: needs.release.outputs.release-only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

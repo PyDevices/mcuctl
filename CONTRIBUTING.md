@@ -114,8 +114,9 @@ tag-release.yml  (push to main touching VERSION)
 
 `VERSION` is the single source of truth, not the tag. Every other version site
 is committed equal to it, and [`scripts/check_versions.py`](scripts/check_versions.py) enforces that in CI on
-every pull request. Both publish workflows only confirm the tag they were
-triggered from agrees with the `VERSION` on the commit they checked out.
+every pull request but the release PR, where the release check reads the same
+files instead. Both publish workflows only confirm the tag they were triggered
+from agrees with the `VERSION` on the commit they checked out.
 
 Nobody creates the tag or the release by hand. Merging the release PR does it.
 A release made with the default `GITHUB_TOKEN` would not fire `release` events,
@@ -156,6 +157,11 @@ from `VERSION` in the form each takes: [`extension/package.json`](extension/pack
 [`integrations/claude-code-plugin/.claude-plugin/plugin.json`](integrations/claude-code-plugin/.claude-plugin/plugin.json). If the second
 commit is missing (the workflow's `sync-versions` job failed), run that command
 on the `release/vX.Y.Z` branch and push.
+
+The release PR runs a short check in place of the Tests jobs: the version is
+well formed and newer than every tag, `CHANGELOG.md` opens with its section, and
+no version site is left behind. It fails until the second commit is there. A PR
+that changes anything besides the version and the changelog runs every job as well.
 
 Before merging, on the `release/vX.Y.Z` branch, turn the curated `## Unreleased`
 notes in `CHANGELOG.md` into the `## vX.Y.Z (date)` section and drop the bot's
