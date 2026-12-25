@@ -1,3 +1,7 @@
+## v0.3.1rc25 (2026-12-25)
+
+- proof of the release check
+
 ## v0.3.1rc24 (2026-12-24)
 
 - put: a CIRCUITPY drive read-only to the computer goes by serial (#414)
