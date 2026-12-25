@@ -468,6 +468,8 @@ sys.modules["network"] = net
 web = Mod()
 web.start = lambda: print("WEBREPL")
 sys.modules["webrepl"] = web
+if len(sys.argv) <= 3 or sys.argv[3] != "no-cfg":
+    sys.modules["webrepl_cfg"] = Mod()
 if sys.argv[2] == "none":
     sys.modules["wifi_manager"] = None
 elif sys.argv[2] == "manager":
@@ -485,12 +487,12 @@ elif sys.argv[2] == "old-manager":
 exec(open(sys.argv[1]).read())
 """
 
-    def run_block(self, settings_text, manager="none"):
+    def run_block(self, settings_text, manager="none", cfg="cfg"):
         settings = self.write(settings_text, "settings.toml")
         block = self.write(wifiboard.render_block(settings_path=str(settings)), "block.py")
         driver = self.write(self.DRIVER, "driver.py")
         proc = subprocess.run(
-            [interpreter("OMNIPYTHON_MICROPYTHON"), str(driver), str(block), manager],
+            [interpreter("OMNIPYTHON_MICROPYTHON"), str(driver), str(block), manager, cfg],
             capture_output=True,
             text=True,
             timeout=60,
@@ -558,6 +560,11 @@ exec(open(sys.argv[1]).read())
     def test_a_bad_escape_prints_no_part_of_the_value(self):
         stdout, stderr = self.run_block('CIRCUITPY_WIFI_SSID = "n"\nCIRCUITPY_WIFI_PASSWORD = "pw-marker-\\uZZZZ"\n')
         self.assertNotIn("marker", stdout + stderr)
+
+    def test_missing_webrepl_cfg_skips_webrepl_and_prints_setup_help(self):
+        stdout, stderr = self.run_block('CIRCUITPY_WIFI_SSID = "n"\nCIRCUITPY_WIFI_PASSWORD = "p"\n', "manager", "no-cfg")
+        self.assertNotIn("WEBREPL", stdout, stderr)
+        self.assertIn("mcuctl wifi-access: missing webrepl_cfg.py. Run 'import webrepl_setup'.", stdout.splitlines(), stderr)
 
 
 class BlockNeedsNoSecretsFile(unittest.TestCase):

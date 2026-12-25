@@ -257,13 +257,18 @@ def _mcuctl_wifi():
             while not w.isconnected() and time.ticks_diff(time.ticks_ms(), t) < 20000:
                 time.sleep_ms(100)
     if w.isconnected():
-        webrepl.start()
+        try:
+            import webrepl_cfg
+        except ImportError:
+            print("mcuctl wifi-access: missing webrepl_cfg.py. Run 'import webrepl_setup'.")
+        else:
+            webrepl.start()
     else:
         print("mcuctl wifi-access: no Wi-Fi yet; reset to try again")
 try:
     _mcuctl_wifi()
 except Exception as e:
-    print("mcuctl wifi-access:", type(e).__name__)
+    print("mcuctl wifi-access:", e)
 del _mcuctl_wifi
 """
 
