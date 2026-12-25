@@ -558,8 +558,9 @@ exec(open(sys.argv[1]).read())
         self.assertIn(want, stdout.splitlines(), stderr)
 
     def test_a_bad_escape_prints_no_part_of_the_value(self):
-        stdout, stderr = self.run_block('CIRCUITPY_WIFI_SSID = "n"\nCIRCUITPY_WIFI_PASSWORD = "pw-marker-\\uZZZZ"\n')
+        stdout, stderr = self.run_block('CIRCUITPY_WIFI_SSID = "n"\nCIRCUITPY_WIFI_PASSWORD = "pw-marker-\\uMARK-tail"\n')
         self.assertNotIn("marker", stdout + stderr)
+        self.assertNotIn("MARK", stdout + stderr)
 
     def test_missing_webrepl_cfg_skips_webrepl_and_prints_setup_help(self):
         stdout, stderr = self.run_block('CIRCUITPY_WIFI_SSID = "n"\nCIRCUITPY_WIFI_PASSWORD = "p"\n', "manager", "no-cfg")

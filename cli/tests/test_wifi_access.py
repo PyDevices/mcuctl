@@ -66,7 +66,7 @@ class BootBlockTests(unittest.TestCase):
         block = compile(wifiboard.render_block(), "boot.py", "exec")
         for cfg, message in (
             (None, "mcuctl wifi-access: missing webrepl_cfg.py. Run 'import webrepl_setup'."),
-            (types.ModuleType("webrepl_cfg"), "mcuctl wifi-access: WebREPL password rejected"),
+            (types.ModuleType("webrepl_cfg"), "mcuctl wifi-access: TypeError"),
         ):
             with self.subTest(configured=cfg is not None):
                 mods = {"network": net, "webrepl": web, "webrepl_cfg": cfg}

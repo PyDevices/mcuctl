@@ -268,7 +268,8 @@ def _mcuctl_wifi():
 try:
     _mcuctl_wifi()
 except Exception as e:
-    print("mcuctl wifi-access:", e)
+    # Only the type: a parse error's message can quote part of the password.
+    print("mcuctl wifi-access:", type(e).__name__)
 del _mcuctl_wifi
 """
 
