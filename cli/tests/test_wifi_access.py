@@ -55,6 +55,31 @@ class BootBlockTests(unittest.TestCase):
         self.assertEqual(block.count("import wifi_manager"), 1)
         compile(block, "boot.py", "exec")
 
+    def test_missing_webrepl_cfg_skips_start_and_prints_setup_help(self):
+        import types
+
+        net = types.ModuleType("network")
+        net.STA_IF = 0
+        net.WLAN = lambda _i: mock.Mock(isconnected=lambda: True)
+        web = types.ModuleType("webrepl")
+        web.start = mock.Mock(side_effect=TypeError("WebREPL password rejected"))
+        block = compile(wifiboard.render_block(), "boot.py", "exec")
+        for cfg, message in (
+            (None, "mcuctl wifi-access: missing webrepl_cfg.py. Run 'import webrepl_setup'."),
+            (types.ModuleType("webrepl_cfg"), "mcuctl wifi-access: TypeError"),
+        ):
+            with self.subTest(configured=cfg is not None):
+                mods = {"network": net, "webrepl": web, "webrepl_cfg": cfg}
+                out = io.StringIO()
+                web.start.reset_mock()
+                with mock.patch.dict(sys.modules, mods), contextlib.redirect_stdout(out):
+                    exec(block, {})
+                if cfg is None:
+                    web.start.assert_not_called()
+                else:
+                    web.start.assert_called_once_with()
+                self.assertEqual(out.getvalue().splitlines(), [message])
+
     def test_a_block_that_cannot_join_says_so_and_finishes(self):
         """Run the block on this interpreter with stand-ins for the board's modules."""
         import types
@@ -92,7 +117,10 @@ class BootBlockTests(unittest.TestCase):
                 wlan.up = True
 
         tm.sleep_ms = sleep_ms
-        mods = {"network": net, "webrepl": web, "time": tm, "wifi_manager": None}  # None: not importable
+        mods = {
+            "network": net, "webrepl": web, "webrepl_cfg": types.ModuleType("webrepl_cfg"),
+            "time": tm, "wifi_manager": None,
+        }
         block = wifiboard.render_block(settings_path=path)
         for up_at, joined in ((500, True), (10**9, False)):
             limit["up_at"] = up_at
@@ -144,7 +172,10 @@ class BootBlockTests(unittest.TestCase):
         wm.connect = manager_connect
         if remember:
             wm.remember = lambda ssid, password: calls.append(("remember", ssid, password))
-        mods = {"network": net, "webrepl": web, "time": tm, "wifi_manager": wm}
+        mods = {
+            "network": net, "webrepl": web, "webrepl_cfg": types.ModuleType("webrepl_cfg"),
+            "time": tm, "wifi_manager": wm,
+        }
         out = io.StringIO()
         block = wifiboard.render_block(settings_path=_settings_file(self, settings))
         with mock.patch.dict(sys.modules, mods), contextlib.redirect_stdout(out):
