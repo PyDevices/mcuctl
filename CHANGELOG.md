@@ -1,3 +1,8 @@
+## v0.3.1rc25 (2026-12-25)
+
+- Wi-Fi access: tell users when webrepl_cfg.py is missing at boot (#419)
+- CI: a Release pull request runs the release check, not the full suite (#417)
+
 ## v0.3.1rc24 (2026-12-24)
 
 - put: a CIRCUITPY drive read-only to the computer goes by serial (#414)
