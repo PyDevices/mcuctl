@@ -26,10 +26,10 @@ When a `run --follow` times out, the error carries `partialOutput`, everything
 printed up to that point.
 
 `exec` and `run --follow` give up after 10 s of silence, so a script that
-prints only at the end fails with a timeout unless you pass `--follow --timeout N`
-with `N` longer than its longest silence (or `--timeout 0` to wait until it
-ends). This applies to quiet `exec` work too, such as removing hundreds of
-files.
+prints only at the end fails with a timeout. Pass `run --follow --timeout N`,
+or `exec --timeout N` for quiet `exec` work such as removing hundreds of files,
+with `N` longer than the longest silence, or `--timeout 0` to wait until it
+ends.
 Run serial commands to the same board one after another: commands started in
 parallel compete for the port and can fail.
 

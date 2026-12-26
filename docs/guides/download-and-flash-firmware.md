@@ -165,11 +165,12 @@ after a build.
 ## Flash a UF2 board
 
 A `.uf2` (rp2, samd, and the nrf and mimxrt boards that have one) is copied to
-the board's UF2 bootloader drive. `mcuctl firmware flash --uf2` does not put a
-running board into its bootloader: run `mcuctl bootloader -d PORT` first (which
-calls `machine.bootloader()` on MicroPython or resets into the bootloader on
-CircuitPython), hold BOOTSEL (or BOOT) while plugging the board in, or
-double-tap reset.
+the board's UF2 bootloader drive. In Flash Firmware and the Firmware panel,
+pick the drive, or leave it to mcuctl: with none mounted, they restart the
+connected board into its bootloader. On the command line, `mcuctl firmware
+flash --uf2` doesn't (on rp2 it tries picotool if that's installed): run
+`mcuctl bootloader -d PORT` first. Otherwise hold BOOTSEL (or BOOT) while you
+plug the board in, or double-tap reset.
 
 `--uf2` forces this path for any port, which reaches a board whose UF2
 bootloader its MicroPython port doesn't imply, such as an ESP32-S3 carrying
