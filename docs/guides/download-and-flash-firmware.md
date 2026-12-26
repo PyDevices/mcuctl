@@ -136,7 +136,11 @@ mcuctl firmware flash --port esp32 --artifact PATH.bin -d PORT
 
 An ESP `.bin` (the combined image, such as `ESP32_GENERIC_S3-...bin`) is
 written over serial with esptool at the offset the chip needs: 0x1000 on the
-ESP32 and S2, 0x2000 on the P4 and C5, 0x0 on the rest. mcuctl lets go of the
+ESP32 and S2, 0x2000 on the P4 and C5, 0x0 on the rest. `--port` can only be
+omitted when `--artifact` points to a file in mcuctl's download cache or has an
+`ESP32_GENERIC…` release filename; for any other local `.bin`, pass
+`--port esp32` (plus `-d PORT`, and `--offset` if it differs from the chip
+default). mcuctl lets go of the
 board first, shows progress, and reconnects when the board restarts. Tick
 **Erase all of flash first** (`--erase`) for a clean board; it deletes the
 files on it. A board whose REPL is its own USB (an S2 or S3 on native USB) is
@@ -161,10 +165,11 @@ after a build.
 ## Flash a UF2 board
 
 A `.uf2` (rp2, samd, and the nrf and mimxrt boards that have one) is copied to
-the board's UF2 bootloader drive. Pick the drive, or leave it to mcuctl: with
-none mounted, it restarts the connected board into its bootloader with
-`machine.bootloader()`. Otherwise hold BOOTSEL (or BOOT) while you plug the
-board in, or double-tap reset.
+the board's UF2 bootloader drive. `mcuctl firmware flash --uf2` does not put a
+running board into its bootloader: run `mcuctl bootloader -d PORT` first (which
+calls `machine.bootloader()` on MicroPython or resets into the bootloader on
+CircuitPython), hold BOOTSEL (or BOOT) while plugging the board in, or
+double-tap reset.
 
 `--uf2` forces this path for any port, which reaches a board whose UF2
 bootloader its MicroPython port doesn't imply, such as an ESP32-S3 carrying

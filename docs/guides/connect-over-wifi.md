@@ -209,9 +209,13 @@ serial.
   sleeps can't be interrupted over WebREPL and blocks new Wi-Fi connections.
   mcuctl says "The board is busy in a loop that never yields; use serial, or
   reset it." Serial Ctrl-C or a reset still works.
-- **One client at a time.** A second connection is hung up on before the
-  password prompt. mcuctl retries twice in about a second and then says another
-  client may be connected.
+- **One client at a time.** WebREPL serves one session at a time: while
+  something holds it (such as a running `watch-repl`, another client, or an app
+  loop that keeps WebREPL busy), `exec`, `get` and `hard-reset` over Wi-Fi are
+  refused as busy. A second connection is hung up on before the password
+  prompt; mcuctl retries twice in about a second and then says another client
+  may be connected. Stop the other session, or reset the board over serial
+  instead.
 - **No `mount`.** Mounting over Wi-Fi is refused: every file the board opens
   goes through the REPL a byte at a time.
 - **Connect doesn't soft-reset.** Over Wi-Fi it interrupts only, so the

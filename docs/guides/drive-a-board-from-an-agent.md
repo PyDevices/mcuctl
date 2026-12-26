@@ -38,6 +38,9 @@ same port. They look, in order, at:
 | `~/.mcuctl/workspace-rpc.json` | A map from workspace folder to session; the folder you run in, or its parents, is matched. mcuctl creates nothing inside your folders |
 | (neither) | The command starts a private session of its own, and needs `-d DEVICE` |
 
+`-d DEVICE` (`--device`) belongs to each subcommand, so put it after the
+subcommand name: `mcuctl exec -d PORT ...`, not `mcuctl -d PORT exec ...`.
+
 Other files: `~/.mcuctl/sessions/<id>.pid` is each window's claim
 (`MCUCTL_SESSION_ID`), so windows don't kill each other's session;
 `~/.mcuctl/activity.log` is NDJSON of connects, transfers, RPC calls and errors
