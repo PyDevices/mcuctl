@@ -67,17 +67,17 @@ build exactly. If they don't, mcuctl stops and lists the five closest ids, and
 never picks another board.
 
 You can also copy a release image's filename into `--board`, with or without
-the extension. For example, `omnipython-0.10.0rc1-waveshare_esp32_s3_touch_lcd_7.bin`
+the extension. For example, `omnipython-2026.12.27-waveshare_esp32_s3_touch_lcd_7.bin`
 and `mp-waveshare_esp32s3_touch_lcd_7` both select `mp-s3-lcd7`. The filename
 identifies the board. Use `--version` to select that particular set.
 
 `download` fetches the whole-flash image for ESP builds and
 the `.uf2` for RP2, checks it against the sha256 the release lists, and prints
-the offset to flash it at. Use `--version 0.10.0rc1` to select the
-`firmware-0.10.0rc1` set, even though it is a pre-release. You can also pass
-the full tag, including older `staged-…` tags. Use `--preview` for the newest
-preview. A board the source doesn't have is an error that lists the boards
-it does, and mcuctl never tries micropython.org in its place, in any of the
+the offset to flash it at. Use `--version 2026.12.27` to select the
+`firmware-2026.12.27` set, even though it is a pre-release. You can also pass
+the full tag, including older ones such as `firmware-0.10.0rc13`. Use
+`--preview` for the newest preview. A board the source doesn't have is an
+error that lists the boards it does, and mcuctl never tries micropython.org in its place, in any of the
 interfaces. Without `--source`, the command line reads micropython.org, as
 before.
 
