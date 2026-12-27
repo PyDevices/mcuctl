@@ -23,11 +23,13 @@ from unittest import mock
 from mcuctl import firmware_download as fd
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-API = "https://api.github.com/repos/PyDevices/omnipython-builds/releases?per_page=30"
+API = "https://api.github.com/repos/PyDevices/omnipython-builds/releases?per_page=100&page=1"
 MANIFEST = json.loads((FIXTURES / "omnipython-firmware.json").read_text("utf-8"))
 
 
-def release(tag: str, *, draft: bool = False, manifest: bool = True, drop: str = "") -> dict:
+def release(
+    tag: str, *, draft: bool = False, manifest: bool = True, drop: str = "", created: str = ""
+) -> dict:
     """A release as the API lists it, with the files MANIFEST names."""
     names = ["firmware.json"] if manifest else []
     for b in MANIFEST["builds"]:
@@ -41,7 +43,13 @@ def release(tag: str, *, draft: bool = False, manifest: bool = True, drop: str =
         }
         for i, n in enumerate(names, 100)
     ]
-    return {"tag_name": tag, "draft": draft, "prerelease": False, "assets": assets}
+    return {
+        "tag_name": tag,
+        "draft": draft,
+        "prerelease": False,
+        "created_at": created,
+        "assets": assets,
+    }
 
 
 class Network:
@@ -184,6 +192,40 @@ class PickTests(Isolated):
         entry = fd.find_variant("mp-s3-octal", catalog=cat)
         with self.assertRaisesRegex(RuntimeError, "but has no such file"):
             fd.pick_download(entry, fetch=net, preview=True)
+
+    def drafts_ahead_of_a_published_set(self):
+        """The list as GitHub gives it to a token holder: every draft, then the published sets."""
+        drafts = [
+            release(f"firmware-2026.12.26.{n}", draft=True, created=f"2026-12-26T{n:02d}:00:00Z")
+            for n in range(11, 0, -1)
+        ]
+        return Network(drafts + [release("firmware-2026.12.27", created="2026-12-27T01:57:00Z")])
+
+    def test_a_published_set_newer_than_many_drafts_is_still_found(self):
+        net = self.drafts_ahead_of_a_published_set()
+        with mock.patch.dict("os.environ", {"GH_TOKEN": "t"}):
+            newest = self.pick("mp-s3-octal", net, version="2026.12.27")
+            named = self.pick("mp-s3-octal", net, version="2026.12.26.9", preview=True)
+        self.assertIn("firmware-2026.12.27", newest["url"])
+        self.assertEqual(named["version"], "firmware-2026.12.26.9")
+
+    def test_the_release_list_is_read_page_by_page_until_a_short_page(self):
+        pages = {
+            1: [release("firmware-a", created="2026-01-02T00:00:00Z"), release("v1", manifest=False)],
+            2: [release("firmware-b", created="2026-01-03T00:00:00Z")],
+        }
+        seen = []
+
+        def net(url, timeout=30.0):
+            if "/releases?" in url:
+                seen.append(url)
+                return json.dumps(pages[int(url.rsplit("page=", 1)[1])])
+            return Network(pages[1] + pages[2])(url, timeout)
+
+        with mock.patch.object(fd, "RELEASE_PAGE_SIZE", 2):
+            tags = [r["tag_name"] for r in fd.OmnipythonBuilds()._releases(net, False)]
+        self.assertEqual(tags, ["firmware-b", "firmware-a"])
+        self.assertEqual(len(seen), 2)
 
     def test_a_draft_is_reached_through_the_api(self):
         net = Network([release("staged-x", draft=True)])
