@@ -60,6 +60,9 @@ OMNIPYTHON_LIBRARY_REPO = "PyDevices/omnipython"
 GITHUB_API = "https://api.github.com"
 #: How many of a repo's newest releases a board's file list looks through.
 RELEASES_SCANNED = 10
+#: The release list is read in pages of this size, at most this many pages.
+RELEASE_PAGE_SIZE = 100
+RELEASE_PAGES_MAX = 5
 
 DOWNLOAD_BOARD_HELP = (
     "Board name or build id. For OmniPython you can also use the release image's "
@@ -375,14 +378,27 @@ class OmnipythonBuilds(FirmwareSource):
         # keeps its own copy of the list.
         who = "token" if _github_token() else "anon"
         cache = cache_root() / "index" / f"omnipython-releases-{who}.json"
-        text = _fetch_cached(
-            f"{self.api}/repos/{self.repo}/releases?per_page=30", cache, PAGE_TTL_SEC, fetch, force
-        )
-        data = json.loads(text)
+        url = f"{self.api}/repos/{self.repo}/releases?per_page={RELEASE_PAGE_SIZE}"
+
+        def all_pages(_url: str, timeout: float = 30.0) -> str:
+            # GitHub lists a token holder's drafts ahead of every published release,
+            # so a page can hold nothing but drafts: read on until a short page.
+            rows: list[Any] = []
+            for page in range(1, RELEASE_PAGES_MAX + 1):
+                chunk = json.loads((fetch or default_fetch)(f"{url}&page={page}", timeout))
+                if not isinstance(chunk, list):
+                    raise ValueError(f"the release list for {self.repo} isn't a list")
+                rows += chunk
+                if len(chunk) < RELEASE_PAGE_SIZE:
+                    break
+            return json.dumps(rows)
+
+        data = json.loads(_fetch_cached(url, cache, PAGE_TTL_SEC, all_pages, force))
         if not isinstance(data, list):
             raise ValueError(f"the release list for {self.repo} isn't a list")
-        # Newest first, as the API returns them.
+        # Newest first by creation date: drafts and published sets sort together.
         releases = [r for r in data if isinstance(r, dict) and self._manifest_asset(r)]
+        releases.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
         if not releases:
             cache.unlink(missing_ok=True)  # an empty list is not worth keeping
             hint = "" if _github_token() else " Draft releases show only with GH_TOKEN or GITHUB_TOKEN set."

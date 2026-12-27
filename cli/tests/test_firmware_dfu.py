@@ -28,7 +28,7 @@ FILES = {
     "wifi": (f"{STEM}.firmware1-at-0x90F00000.bin", b"W" * 100),
     "romfs": (f"{STEM}.romfs-at-0x90B00000.img", b"R" * 200),
 }
-API = "https://api.github.com/repos/PyDevices/omnipython-builds/releases?per_page=30"
+API = "https://api.github.com/repos/PyDevices/omnipython-builds/releases?per_page=100&page=1"
 
 
 def manifest() -> dict:
