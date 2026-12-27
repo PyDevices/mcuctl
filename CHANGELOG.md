@@ -1,3 +1,9 @@
+## v0.3.1rc26 (2026-12-27)
+
+- firmware download: find the newest set when drafts are listed first (#425)
+- Download guide: examples use the date-named firmware-2026.12.27 set (#424)
+- Guides: -d after the subcommand, WebREPL's one session, run --follow --timeout, flash --port and bootloader (#421)
+
 ## v0.3.1rc25 (2026-12-25)
 
 - Wi-Fi access: tell users when webrepl_cfg.py is missing at boot (#419)
