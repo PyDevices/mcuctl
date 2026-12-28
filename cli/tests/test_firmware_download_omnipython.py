@@ -392,6 +392,45 @@ class BoardNameTests(Isolated):
         name = "omnipython-mp-esp32_generic_s3-spiram_oct-staged-plan-close-20261115.bin"
         self.assertEqual(fd.resolve_board(name, self.cat)["board"], "mp-s3-octal")
 
+    def test_catalog_alias_resolves_to_the_renamed_image(self):
+        legacy = "waveshare_esp32_p4_wifi6_touch_lcd_4b_pre_rev3"
+        version = "2026.12.29"
+        filename = f"omnipython-{version}-esp32_generic_p4-pre_rev3_c6_wifi.bin"
+        panel = {
+            "id": "mp-p4-panel",
+            "label": "ESP32-P4-WIFI6-Touch-LCD-4B (P4 before revision 3, P4 Panel)",
+            "chip": "esp32p4",
+            "board": "ESP32_GENERIC_P4",
+            "variant": "PRE_REV3_C6_WIFI",
+            "asset_aliases": [legacy],
+            "board_configs": ["esp32-p4-panel-rgb720-ft6336"],
+            "files": [{"role": "flash", "name": filename}],
+        }
+        rel = release(f"firmware-{version}")
+        rel["assets"].append({
+            "name": filename,
+            "browser_download_url": f"https://example.org/{filename}",
+        })
+        net = Network([rel])
+        historical = "omnipython-2026.12.28-waveshare_esp32_p4_wifi6_touch_lcd_4b_pre_rev3.bin"
+        with (
+            mock.patch.object(fd.OmnipythonBuilds, "_releases", return_value=[rel]),
+            mock.patch.object(
+                fd.OmnipythonBuilds, "_manifest", return_value={"version": version, "builds": [panel]}
+            ),
+        ):
+            cat = self.catalog(net)
+            for name in (legacy, filename, panel["board_configs"][0], "P4 Panel"):
+                with self.subTest(name=name):
+                    entry = fd.resolve_board(name, cat)
+                    self.assertIsNotNone(entry)
+                    self.assertEqual(fd.pick_download(entry, fetch=net)["name"], filename)
+            entry = fd.resolve_board(historical, cat)
+            self.assertIsNotNone(entry)
+            self.assertEqual(fd.pick_download(entry, fetch=net)["name"], filename)
+            with self.assertRaisesRegex(RuntimeError, r"version 2026[.]12[.]28 not found"):
+                fd.pick_download(entry, version="2026.12.28", fetch=net)
+
     def test_a_name_that_fits_several_builds_is_an_error_listing_them(self):
         cat = self.cat + [{**self.cat[0], "board": "cp-s3-octal", "interpreter": "circuitpython",
                            "title": next(b for b in self.cat if b["board"] == "mp-s3-octal")["title"],
