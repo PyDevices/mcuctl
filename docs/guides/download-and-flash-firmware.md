@@ -17,10 +17,13 @@ and can then add what a live MicroPython session reports.
 
 ## Download
 
+These commands read micropython.org's stock builds, so they name that source. Without
+`--source`, mcuctl reads [OmniPython's own firmware](#omnipythons-own-firmware).
+
 ```bash
-mcuctl firmware download-tree                        # boards, by port
-mcuctl firmware download-list --board RPI_PICO       # versions, newest release first
-mcuctl firmware download --board ESP32_GENERIC_S3 [--variant SPIRAM_OCT] [--version 1.29.0 | --preview] [--uf2]
+mcuctl firmware download-tree --source micropython                        # boards, by port
+mcuctl firmware download-list --board RPI_PICO --source micropython       # versions, newest release first
+mcuctl firmware download --board ESP32_GENERIC_S3 --source micropython [--variant SPIRAM_OCT] [--version 1.29.0 | --preview] [--uf2]
 ```
 
 `download` prints the cached file's path: a `.bin` for ESP boards and a `.uf2`
@@ -48,12 +51,12 @@ one you have. In VS Code, the Firmware panel's **OmniPython** tab does the
 same, and **Detect** picks the build the board runs. Each version says whether
 it is a release or a pre-release.
 
-On the command line, add `--source omnipython`:
+On the command line, OmniPython's releases are the default source:
 
 ```bash
-mcuctl firmware download-tree --source omnipython
-mcuctl firmware download-list --board LCD-7 --source omnipython --interpreter micropython
-mcuctl firmware download --board mp-p4-devkit --source omnipython [--version VERSION | --preview]
+mcuctl firmware download-tree
+mcuctl firmware download-list --board LCD-7 --interpreter micropython
+mcuctl firmware download --board mp-p4-devkit [--version VERSION | --preview]
 ```
 
 `--board` takes a build's id (`mp-s3-lcd7`, `cp-p4-panel`) or the board's name,
@@ -77,9 +80,16 @@ the offset to flash it at. Use `--version 2026.12.27` to select the
 `firmware-2026.12.27` set, even though it is a pre-release. You can also pass
 the full tag, including older ones such as `firmware-0.10.0rc13`. Use
 `--preview` for the newest preview. A board the source doesn't have is an
-error that lists the boards it does, and mcuctl never tries micropython.org in its place, in any of the
-interfaces. Without `--source`, the command line reads micropython.org, as
-before.
+error that lists the boards it does, and mcuctl never tries the other catalog in its place, in any of the
+interfaces. When the other catalog has the name, the error says so. For micropython.org's stock
+builds, add `--source micropython`:
+
+```bash
+mcuctl firmware download --board ESP32_GENERIC_S3 --source micropython
+```
+
+Before this changed, `--source` defaulted to micropython.org. A script that relied on that now adds
+`--source micropython`.
 
 A draft release is visible only with a GitHub token: set `GH_TOKEN` or
 `GITHUB_TOKEN` and mcuctl sends it to api.github.com and nowhere else.
@@ -92,7 +102,7 @@ command line, `download` fetches all three and checks each against the
 release's hash:
 
 ```bash
-mcuctl firmware download --board mp-giga-shield --source omnipython --version VERSION
+mcuctl firmware download --board mp-giga-shield --version VERSION
 mcuctl bootloader -d PORT          # puts the board in DFU
 mcuctl firmware flash --port stm32 --artifact PATH_PRINTED_BY_DOWNLOAD
 ```

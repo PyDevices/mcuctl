@@ -3212,15 +3212,15 @@ def build_parser() -> argparse.ArgumentParser:
     f.set_defaults(func=do_flash)
 
     dlt = sub.add_parser(
-        "download-tree", help="Official firmware catalog (micropython.org's board index)"
+        "download-tree", help="Firmware catalog (OmniPython's releases; --source micropython for micropython.org)"
     )
     dlt.add_argument("--force", action="store_true", help="refresh catalog cache")
     dlt.add_argument(
         "--source",
         choices=("micropython", "omnipython"),
-        default="micropython",
-        help="where the firmware comes from: micropython.org, or OmniPython's own "
-        "releases on GitHub (omnipython-builds). A board that isn't in the chosen source is an error",
+        default="omnipython",
+        help="where the firmware comes from: OmniPython's own releases on GitHub "
+        "(omnipython-builds, the default), or micropython.org. A board that isn't in the chosen source is an error",
     )
     dlt.add_argument(
         "--interpreter",
@@ -3243,9 +3243,9 @@ def build_parser() -> argparse.ArgumentParser:
     dll.add_argument(
         "--source",
         choices=("micropython", "omnipython"),
-        default="micropython",
-        help="where the firmware comes from: micropython.org, or OmniPython's own "
-        "releases on GitHub (omnipython-builds). A board that isn't in the chosen source is an error",
+        default="omnipython",
+        help="where the firmware comes from: OmniPython's own releases on GitHub "
+        "(omnipython-builds, the default), or micropython.org. A board that isn't in the chosen source is an error",
     )
     dll.add_argument(
         "--interpreter",
@@ -3278,9 +3278,9 @@ def build_parser() -> argparse.ArgumentParser:
     dld.add_argument(
         "--source",
         choices=("micropython", "omnipython"),
-        default="micropython",
-        help="where the firmware comes from: micropython.org, or OmniPython's own "
-        "releases on GitHub (omnipython-builds). A board that isn't in the chosen source is an error",
+        default="omnipython",
+        help="where the firmware comes from: OmniPython's own releases on GitHub "
+        "(omnipython-builds, the default), or micropython.org. A board that isn't in the chosen source is an error",
     )
     dld.add_argument(
         "--interpreter",

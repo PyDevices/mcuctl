@@ -70,7 +70,8 @@ DOWNLOAD_BOARD_HELP = (
     "If several builds match, mcuctl lists them."
 )
 DOWNLOAD_VERSION_HELP = (
-    "MicroPython version (e.g. 1.28.0), or OmniPython firmware set version or tag. "
+    "OmniPython firmware set version or tag (e.g. 2026.12.28), or with --source micropython "
+    "a MicroPython version (e.g. 1.28.0). "
     "If it isn't found, mcuctl lists available versions, newest first."
 )
 
@@ -587,14 +588,14 @@ def parse_board_page(board: str, html: str, base: str = MICROPYTHON_ORG) -> list
     return out
 
 
-#: The sources the catalog reads, in order. A board found in two keeps the
-#: first one's entry.
-SOURCES: list[FirmwareSource] = [MicroPythonOrg()]
+#: The sources the catalog reads when no ``--source`` is given, in order. A
+#: board found in two keeps the first one's entry.
+SOURCES: list[FirmwareSource] = [OmnipythonBuilds()]
 
 #: Every source ``--source`` can name. A board missing from the named source is
 #: an error, never a quiet switch to the other one.
 SELECTABLE_SOURCES: list[FirmwareSource] = [MicroPythonOrg(), OmnipythonBuilds()]
-DEFAULT_SOURCE = "micropython"
+DEFAULT_SOURCE = "omnipython"
 
 
 def configured_sources() -> list[FirmwareSource]:
@@ -843,16 +844,51 @@ def nearest_ids(want: str, catalog: Optional[list[dict[str, Any]]], count: int =
     return [ident for _, ident in sorted(scored)[:count]]
 
 
+def _cached_only(url: str, timeout: float = 30.0) -> str:
+    raise RuntimeError("not cached")
+
+
+def _other_source_has(
+    board: str, source: str, mp_variant: str, interpreter: str
+) -> Optional[FirmwareSource]:
+    """The other source, when its catalog is already cached and has ``board``.
+
+    Never fetches: a miss that would cost a download just names the flag.
+    """
+    other = next((s for s in SELECTABLE_SOURCES if s.key != source), None)
+    if other is None:
+        return None
+    try:
+        catalog = load_catalog(fetch=_cached_only, sources=[other])
+        entry, _ = resolve_build(board, mp_variant, catalog, interpreter=interpreter)
+    except Exception:  # noqa: BLE001 - a hint must never hide the real error
+        return None
+    return other if entry else None
+
+
 def _not_in_catalog(
-    board: str, source: str, catalog: Optional[list[dict[str, Any]]], mp_variant: str = ""
+    board: str,
+    source: str,
+    catalog: Optional[list[dict[str, Any]]],
+    mp_variant: str = "",
+    interpreter: str = "",
 ) -> RuntimeError:
+    source = source or DEFAULT_SOURCE
     asked = f"{board} --variant {mp_variant}" if mp_variant else board
-    msg = f"board not in the download catalog: {asked}"
-    if source:
-        near = nearest_ids(f"{board}-{mp_variant}" if mp_variant else board, catalog)
-        msg += f" (source {source}). Closest catalog names: {', '.join(near) or 'none, the source has no flashable boards'}"
+    near = nearest_ids(f"{board}-{mp_variant}" if mp_variant else board, catalog)
+    msg = (
+        f"board not in the download catalog: {asked} (source {source}). "
+        f"Closest catalog names: {', '.join(near) or 'none, the source has no flashable boards'}"
+    )
     if source == OmnipythonBuilds.key:
         msg += ". You can also give --board a release asset name"
+    other = _other_source_has(board, source, mp_variant, interpreter)
+    if other is not None:
+        msg += f". {other.name} lists it: add --source {other.key} to use that catalog"
+    elif source == DEFAULT_SOURCE:
+        msg += ". For micropython.org's builds, add --source micropython"
+    else:
+        msg += f". For OmniPython's builds, add --source {DEFAULT_SOURCE}"
     return RuntimeError(msg)
 
 
@@ -1025,7 +1061,7 @@ def list_board(
         catalog = load_catalog(fetch=fetch, force=force, source=source)
     entry, mp_variant = resolve_build(board, mp_variant, catalog, interpreter=interpreter)
     if not entry:
-        raise _not_in_catalog(board, source, catalog, mp_variant)
+        raise _not_in_catalog(board, source, catalog, mp_variant, interpreter)
     by_var = downloads_by_variant(entry, fetch=fetch, force=force)
     mp_variant = mp_variant or ""
     downloads = list(by_var.get(mp_variant, [])) if mp_variant else list(by_var.get("", []))
@@ -1343,7 +1379,7 @@ def download_board(
         catalog = load_catalog(fetch=fetch, force=force, source=source)
     entry, mp_variant = resolve_build(board, mp_variant, catalog, interpreter=interpreter)
     if not entry:
-        raise _not_in_catalog(board, source, catalog, mp_variant)
+        raise _not_in_catalog(board, source, catalog, mp_variant, interpreter)
     by_variant = downloads_by_variant(entry, fetch=fetch, force=force)
     chosen = pick_download(
         entry, version=version, preview=preview, mp_variant=mp_variant, fetch=fetch, uf2=uf2,

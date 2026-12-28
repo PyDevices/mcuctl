@@ -2975,7 +2975,7 @@ def cmd_firmware(ns: argparse.Namespace) -> None:
         extra = []
         if getattr(ns, "force", False):
             extra.append("--force")
-        extra += ["--source", getattr(ns, "source", "micropython")]
+        extra += ["--source", getattr(ns, "source", "omnipython")]
         if getattr(ns, "interpreter", ""):
             extra += ["--interpreter", ns.interpreter]
         out(_engine_json("download-tree", extra))
@@ -2988,7 +2988,7 @@ def cmd_firmware(ns: argparse.Namespace) -> None:
             extra.append("--preview")
         if getattr(ns, "force", False):
             extra.append("--force")
-        extra += ["--source", getattr(ns, "source", "micropython")]
+        extra += ["--source", getattr(ns, "source", "omnipython")]
         if getattr(ns, "interpreter", ""):
             extra += ["--interpreter", ns.interpreter]
         out(_engine_json("download-list", extra))
@@ -3005,7 +3005,7 @@ def cmd_firmware(ns: argparse.Namespace) -> None:
             extra.append("--uf2")
         if getattr(ns, "force", False):
             extra.append("--force")
-        extra += ["--source", getattr(ns, "source", "micropython")]
+        extra += ["--source", getattr(ns, "source", "omnipython")]
         if getattr(ns, "interpreter", ""):
             extra += ["--interpreter", ns.interpreter]
         res = _engine_stream("download", extra)
@@ -3769,15 +3769,15 @@ def build_parser() -> argparse.ArgumentParser:
     fwf.set_defaults(func=cmd_firmware)
 
     fwdt = fwsub.add_parser(
-        "download-tree", help="Official firmware catalog (Thonny JSON → micropython.org)"
+        "download-tree", help="Firmware catalog (OmniPython's releases; --source micropython for micropython.org)"
     )
     fwdt.add_argument("--force", action="store_true", help="Refresh catalog cache")
     fwdt.add_argument(
         "--source",
         choices=("micropython", "omnipython"),
-        default="micropython",
-        help="micropython: micropython.org's catalog. omnipython: OmniPython's own releases on "
-             "GitHub (omnipython-builds).",
+        default="omnipython",
+        help="omnipython (default): OmniPython's own releases on GitHub (omnipython-builds). "
+             "micropython: micropython.org's catalog.",
     )
     fwdt.add_argument(
         "--interpreter",
@@ -3800,9 +3800,9 @@ def build_parser() -> argparse.ArgumentParser:
     fwdlist.add_argument(
         "--source",
         choices=("micropython", "omnipython"),
-        default="micropython",
-        help="micropython: micropython.org's catalog. omnipython: OmniPython's own releases on "
-             "GitHub (omnipython-builds).",
+        default="omnipython",
+        help="omnipython (default): OmniPython's own releases on GitHub (omnipython-builds). "
+             "micropython: micropython.org's catalog.",
     )
     fwdlist.add_argument(
         "--interpreter",
@@ -3835,9 +3835,9 @@ def build_parser() -> argparse.ArgumentParser:
     fwdd.add_argument(
         "--source",
         choices=("micropython", "omnipython"),
-        default="micropython",
-        help="micropython: micropython.org's catalog. omnipython: OmniPython's own releases on "
-             "GitHub (omnipython-builds).",
+        default="omnipython",
+        help="omnipython (default): OmniPython's own releases on GitHub (omnipython-builds). "
+             "micropython: micropython.org's catalog.",
     )
     fwdd.add_argument(
         "--interpreter",
