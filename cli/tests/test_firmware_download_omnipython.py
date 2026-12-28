@@ -392,6 +392,27 @@ class BoardNameTests(Isolated):
         name = "omnipython-mp-esp32_generic_s3-spiram_oct-staged-plan-close-20261115.bin"
         self.assertEqual(fd.resolve_board(name, self.cat)["board"], "mp-s3-octal")
 
+    def test_catalog_alias_resolves_to_the_renamed_image(self):
+        legacy = "waveshare_esp32_p4_wifi6_touch_lcd_4b_pre_rev3"
+        version = "2026.12.29"
+        filename = f"omnipython-{version}-esp32_generic_p4-pre_rev3_c6_wifi.bin"
+        panel = {
+            "id": "mp-p4-panel",
+            "label": "ESP32-P4-WIFI6-Touch-LCD-4B (P4 before revision 3, P4 Panel)",
+            "chip": "esp32p4",
+            "board": "ESP32_GENERIC_P4",
+            "variant": "PRE_REV3_C6_WIFI",
+            "asset_aliases": [legacy],
+            "board_configs": ["esp32-p4-wifi6-touch-lcd-4b"],
+            "files": [{"role": "flash", "name": filename}],
+        }
+        with mock.patch.object(fd.OmnipythonBuilds, "_manifest",
+                               return_value={"version": version, "builds": [panel]}):
+            cat = self.catalog(Network([release(f"firmware-{version}")]))
+        for name in (legacy, f"omnipython-{version}-{legacy}.bin", filename, panel["board_configs"][0], "P4 Panel"):
+            with self.subTest(name=name):
+                self.assertEqual(fd.resolve_board(name, cat)["board"], "mp-p4-panel")
+
     def test_a_name_that_fits_several_builds_is_an_error_listing_them(self):
         cat = self.cat + [{**self.cat[0], "board": "cp-s3-octal", "interpreter": "circuitpython",
                            "title": next(b for b in self.cat if b["board"] == "mp-s3-octal")["title"],

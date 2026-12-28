@@ -448,12 +448,15 @@ class OmnipythonBuilds(FirmwareSource):
         version = manifest.get("version") or tag.removeprefix("firmware-")
         prefix = f"omnipython-{version}-"
         names = []
+        legacy = build.get("asset_aliases") or []
         for file in build.get("files") or []:
             if file.get("role") not in ("flash", "uf2") or not file.get("name"):
                 continue
             path = Path(file["name"])
             stem = path.stem
             aliases = [stem]
+            for alias in legacy:
+                aliases.extend((alias, f"{prefix}{alias}"))
             if stem.startswith(prefix):
                 short = stem[len(prefix):]
                 aliases.append(short)
@@ -492,6 +495,7 @@ class OmnipythonBuilds(FirmwareSource):
             # ``board.board_id`` is the board.
             "build_board": str(build.get("board") or ""),
             "build_variant": str(build.get("variant") or ""),
+            "board_configs": list(build.get("board_configs") or []),
         }
 
     def firmware(
@@ -775,7 +779,10 @@ def resolve_board(
     want = _norm(board)
     if not want:
         return None
-    named = [b for b in pool if any(_norm(n) == want for n in b.get("asset_names", []))]
+    named = [
+        b for b in pool
+        if any(_norm(n) == want for n in (*b.get("asset_names", ()), *b.get("board_configs", ())))
+    ]
     if not named:
         named = [b for b in pool if any(_norm(n) == want for n in board_names(b))]
     if not named:
