@@ -1,3 +1,7 @@
+## v0.4.1.dev2 (2026-12-28)
+
+- Resolve generic P4 firmware from board names (#434)
+
 ## v0.4.1.dev1 (2026-12-28)
 
 - firmware download: OmniPython's catalog is the default source (#432)
