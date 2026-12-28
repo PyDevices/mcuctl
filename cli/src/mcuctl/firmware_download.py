@@ -439,6 +439,12 @@ class OmnipythonBuilds(FirmwareSource):
                     # Keep the newest board details, but accept older filenames too.
                     board = out.setdefault(entry["board"], entry)
                     board.setdefault("asset_names", []).extend(self._asset_names(b, manifest))
+                    aliases = board.setdefault("asset_aliases", [])
+                    for file in b.get("files") or []:
+                        if file.get("role") in ("flash", "uf2") and file.get("name"):
+                            suffix = Path(file["name"]).suffix
+                            for alias in b.get("asset_aliases") or []:
+                                aliases.extend((alias, alias + suffix))
         return list(out.values())
 
     @staticmethod
@@ -448,15 +454,12 @@ class OmnipythonBuilds(FirmwareSource):
         version = manifest.get("version") or tag.removeprefix("firmware-")
         prefix = f"omnipython-{version}-"
         names = []
-        legacy = build.get("asset_aliases") or []
         for file in build.get("files") or []:
             if file.get("role") not in ("flash", "uf2") or not file.get("name"):
                 continue
             path = Path(file["name"])
             stem = path.stem
             aliases = [stem]
-            for alias in legacy:
-                aliases.extend((alias, f"{prefix}{alias}"))
             if stem.startswith(prefix):
                 short = stem[len(prefix):]
                 aliases.append(short)
@@ -783,6 +786,11 @@ def resolve_board(
         b for b in pool
         if any(_norm(n) == want for n in (*b.get("asset_names", ()), *b.get("board_configs", ())))
     ]
+    if not named:
+        # A historical filename selects the board. The download picker handles the version.
+        historical = re.fullmatch(r"omnipython-[0-9]{4}[.][0-9]{2}[.][0-9]{2}(?:[.][0-9]+)?-(.+)", board, re.I)
+        alias = _norm(historical[1]) if historical else want
+        named = [b for b in pool if any(_norm(n) == alias for n in b.get("asset_aliases", ()))]
     if not named:
         named = [b for b in pool if any(_norm(n) == want for n in board_names(b))]
     if not named:
