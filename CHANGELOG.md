@@ -1,3 +1,7 @@
+## v0.4.1.dev1 (2026-12-28)
+
+- firmware download: OmniPython's catalog is the default source (#432)
+
 ## v0.4.0 (2026-12-28)
 
 - WSL: retry interop across every /run/WSL socket for a minute (#428)
