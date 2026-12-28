@@ -70,7 +70,7 @@ class CacheIsolated(unittest.TestCase):
         patcher = mock.patch.object(fd, "CACHE_ROOT", Path(td.name))
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.catalog = fd.load_catalog(fetch=fake_fetch, force=True)
+        self.catalog = fd.load_catalog(fetch=fake_fetch, force=True, source="micropython")
 
     def entry(self, board):
         e = fd.find_variant(board, catalog=self.catalog)
@@ -96,7 +96,7 @@ class CatalogTests(CacheIsolated):
         self.assertIn("SEEED_XIAO_NRF52", boards)
 
     def test_the_tree_groups_by_port_with_each_ports_flasher(self):
-        tree = fd.catalog_tree(self.catalog)
+        tree = fd.catalog_tree(self.catalog, source="micropython")
         flashers = {p["port"]: p["flasher"] for p in tree["ports"]}
         self.assertEqual(flashers, {"esp32": "esptool", "rp2": "uf2", "nrf": "uf2"})
         self.assertEqual([p["port"] for p in tree["ports"]], ["esp32", "rp2", "nrf"])
@@ -111,7 +111,7 @@ class CatalogTests(CacheIsolated):
             calls.append(url)
             return fake_fetch(url, timeout)
 
-        fd.load_catalog(fetch=counting)
+        fd.load_catalog(fetch=counting, source="micropython")
         self.assertEqual(calls, [])
 
 

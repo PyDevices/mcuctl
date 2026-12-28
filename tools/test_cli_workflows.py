@@ -291,9 +291,9 @@ def host_workflows(r: Runner, tmpdir: Path, *, install_latest: bool = False) -> 
         if s.returncode == 0 or isinstance(s.parsed, dict)
         else "artifact produced no JSON",
     )
-    r.step(["firmware", "download-tree"], timeout=120)
+    r.step(["firmware", "download-tree", "--source", "micropython"], timeout=120)
     r.step(
-        ["firmware", "download-list", "--board", "ESP32_GENERIC"],
+        ["firmware", "download-list", "--board", "ESP32_GENERIC", "--source", "micropython"],
         timeout=90,
         check=lambda s: None
         if s.returncode == 0 or isinstance(s.parsed, dict)
@@ -364,7 +364,7 @@ def install_latest_firmware(r: Runner, device: str, detect: StepResult) -> None:
         return
 
     def download_argv(*, with_variant: bool) -> list[str]:
-        args = ["firmware", "download", "--board", board]
+        args = ["firmware", "download", "--board", board, "--source", "micropython"]
         if with_variant and variant:
             args += ["--variant", variant]
         return args

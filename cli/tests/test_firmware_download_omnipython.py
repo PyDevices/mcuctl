@@ -423,3 +423,72 @@ class RunningBoardTests(Isolated):
     def test_nothing_running_matches_nothing(self):
         cat = self.catalog(Network([release("v0.8.0")]))
         self.assertEqual(fd.match_running(cat), [])
+
+
+class DefaultSourceTests(Isolated):
+    """With no ``--source``, OmniPython's releases are the catalog."""
+
+    def both(self):
+        """A fetcher serving the release list and micropython.org's board index."""
+        net = Network([release("v0.8.0")])
+        index = (FIXTURES / "micropython-boards-index.json").read_text("utf-8")
+        calls: list[str] = []
+
+        def fetch(url: str, timeout: float = 30.0) -> str:
+            calls.append(url)
+            if url == fd.MICROPYTHON_BOARD_INDEX:
+                return index
+            return net(url, timeout)
+
+        return fetch, calls
+
+    def test_no_source_reads_the_omnipython_releases(self):
+        fetch, calls = self.both()
+        cat = fd.load_catalog(fetch=fetch)
+        self.assertEqual({b["source"] for b in cat}, {fd.OmnipythonBuilds.name})
+        self.assertIn(API, calls)
+        self.assertNotIn(fd.MICROPYTHON_BOARD_INDEX, calls)
+
+    def test_no_source_lists_an_omnipython_board(self):
+        fetch, _ = self.both()
+        out = fd.list_board("mp-s3-octal", fetch=fetch)
+        self.assertEqual(out["board"], "mp-s3-octal")
+        self.assertEqual(out["catalogSource"], fd.OmnipythonBuilds.name)
+
+    def test_every_command_line_parser_defaults_to_omnipython(self):
+        from mcuctl import cli, firmware
+
+        for parser, prefix in ((firmware.build_parser(), []), (cli.build_parser(), ["firmware"])):
+            for sub in ("download-tree", "download-list", "download"):
+                argv = prefix + [sub] + ([] if sub == "download-tree" else ["--board", "x"])
+                self.assertEqual(parser.parse_args(argv).source, "omnipython", sub)
+
+    def test_the_web_flasher_defaults_to_omnipython(self):
+        from mcuctl import webflash
+
+        self.assertEqual(webflash.WebFlasher._source({}), "omnipython")
+
+    def test_a_miss_in_the_default_says_micropython_org_has_it(self):
+        fetch, _ = self.both()
+        fd.load_catalog(fetch=fetch, source="micropython")  # warms micropython.org's cache
+        with self.assertRaisesRegex(RuntimeError, r"source omnipython.*micropython\.org lists it: add --source micropython"):
+            fd.list_board("ESP32_GENERIC_S3", fetch=fetch)
+
+    def test_a_miss_in_micropython_org_says_omnipython_has_it(self):
+        fetch, _ = self.both()
+        fd.load_catalog(fetch=fetch, source="omnipython")  # warms the releases' cache
+        with self.assertRaisesRegex(RuntimeError, r"source micropython.*add --source omnipython"):
+            fd.list_board("mp-s3-octal", fetch=fetch, source="micropython")
+
+    def test_a_miss_with_the_other_catalog_not_cached_names_the_flag_and_fetches_nothing(self):
+        fetch, calls = self.both()
+        with self.assertRaisesRegex(RuntimeError, r"source omnipython.*add --source micropython"):
+            fd.list_board("ESP32_GENERIC_S3", fetch=fetch)
+        self.assertNotIn(fd.MICROPYTHON_BOARD_INDEX, calls)
+
+    def test_a_name_neither_catalog_has_is_still_an_error(self):
+        fetch, _ = self.both()
+        fd.load_catalog(fetch=fetch, source="micropython")
+        with self.assertRaises(RuntimeError) as cm:
+            fd.list_board("NO_SUCH_BOARD", fetch=fetch)
+        self.assertNotIn("lists it", str(cm.exception))

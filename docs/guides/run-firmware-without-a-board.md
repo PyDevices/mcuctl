@@ -6,7 +6,7 @@ would flash, and every mcuctl command reaches it as `emu://` where a board
 would have a port.
 
 ```bash
-mcuctl firmware download --board ESP32_GENERIC_C3      # prints the file's path
+mcuctl firmware download --board ESP32_GENERIC_C3 --source micropython  # prints the file's path
 mcuctl emu start PATH/TO/FIRMWARE.bin
 mcuctl exec -d emu:// "import os; print(os.uname())"
 mcuctl emu stop

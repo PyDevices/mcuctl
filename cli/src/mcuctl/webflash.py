@@ -29,7 +29,7 @@ The methods, all answered by the server (never the sidecar):
 ``firmware_catalog``
     ``{source?, force?}``: the boards a source can flash, grouped by port.
     ``source`` is ``omnipython`` (OmniPython's own releases) or
-    ``micropython`` (micropython.org, the default).
+    ``micropython`` (micropython.org). The default is ``omnipython``.
 ``firmware_board``
     ``{board, source?, force?}``: one board's flashable files, every variant.
     A micropython.org board OmniPython also builds names those builds
@@ -390,7 +390,7 @@ class WebFlasher:
 
     @staticmethod
     def _source(params: dict[str, Any]) -> str:
-        source = str(params.get("source") or "micropython")
+        source = str(params.get("source") or "omnipython")
         if source not in ("micropython", "omnipython"):
             raise Refused(f"unknown firmware source {source!r}")
         return source

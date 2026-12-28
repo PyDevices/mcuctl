@@ -1,6 +1,7 @@
 # Official firmware downloads
 
-`firmware_download.py` builds the download catalog the way micropython.org
+`firmware_download.py` builds the download catalog from OmniPython's releases by
+default, and from micropython.org with `--source micropython`, the way that site
 builds its own download pages, so nothing in between has to be kept up to date.
 The browser interface's Firmware dialog and the `firmware download-*` commands
 share this code.
@@ -44,7 +45,7 @@ list and limit it to the selected board, variant and image format.
 
 ## OmniPython's releases
 
-The second source, `--source omnipython`, reads `PyDevices/omnipython-builds` the
+The default source, `--source omnipython`, reads `PyDevices/omnipython-builds` the
 way its releases are made. `GET /repos/PyDevices/omnipython-builds/releases`
 lists them; each firmware release has a `firmware.json` asset with a `builds`
 list. A build has an `id` (`mp-s3-octal`, which is the board name here), a
@@ -75,7 +76,7 @@ sha256, the command stops and says which.
 ```bash
 curl -s https://micropython.org/resources/boards/index.json | python -m json.tool | head
 curl -s https://micropython.org/download/RPI_PICO/ | grep -o '/resources/firmware/[^"]*' | head
-mcuctl firmware download-list --board ESP32_GENERIC_S3 --force
+mcuctl firmware download-list --board ESP32_GENERIC_S3 --source micropython --force
 gh release list -R PyDevices/omnipython-builds
-mcuctl firmware download-list --board mp-s3-octal --source omnipython --force
+mcuctl firmware download-list --board mp-s3-octal --force
 ```

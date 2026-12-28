@@ -425,14 +425,14 @@ class CatalogMethodTests(unittest.TestCase):
         self.h.flasher.catalog_module = self.cat
 
     def test_a_board_lists_only_files_it_can_flash(self):
-        info = self.h.flasher.board({"board": "rpi_pico"})
+        info = self.h.flasher.board({"board": "rpi_pico", "source": "micropython"})
         self.assertEqual([f["kind"] for f in info["files"]], ["uf2"])
         self.assertEqual(info["flasher"], "uf2")
         self.assertEqual(info["preferred"], "uf2")
 
     def test_an_unknown_board_is_refused(self):
         with self.assertRaisesRegex(webflash.Refused, "isn't in micropython.org's catalog"):
-            self.h.flasher.board({"board": "NOPE"})
+            self.h.flasher.board({"board": "NOPE", "source": "micropython"})
 
     def test_a_board_missing_from_the_named_source_is_never_found_in_the_other(self):
         with self.assertRaisesRegex(webflash.Refused, "isn't in OmniPython's releases"):
@@ -448,12 +448,12 @@ class CatalogMethodTests(unittest.TestCase):
 
     def test_fetch_downloads_only_a_url_the_catalog_lists(self):
         with self.assertRaisesRegex(webflash.Refused, "isn't one of RPI_PICO's firmware files"):
-            self.h.flasher.fetch(self.h.ws, {"board": "RPI_PICO", "url": "https://example.com/evil.uf2"})
+            self.h.flasher.fetch(self.h.ws, {"board": "RPI_PICO", "url": "https://example.com/evil.uf2", "source": "micropython"})
         self.assertEqual(self.cat.downloaded, [])
 
     def test_a_fetched_file_becomes_the_tabs_image_and_is_never_deleted(self):
         url = self.cat.files[0]["url"]
-        res = self.h.flasher.fetch(self.h.ws, {"board": "RPI_PICO", "url": url})
+        res = self.h.flasher.fetch(self.h.ws, {"board": "RPI_PICO", "url": url, "source": "micropython"})
         self.assertEqual(res["kind"], "uf2")
         self.assertEqual(self.cat.downloaded, [url])
         self.assertTrue(self.h.notes("firmware_progress"))
@@ -745,5 +745,5 @@ class OmnipythonSourceTests(unittest.TestCase):
     def test_a_micropython_org_board_names_the_omnipython_builds_of_it(self):
         self.add(omni_entry("mp-pico", "Raspberry Pi Pico", "micropython", "rp2", "RPI_PICO"), {})
         h = self.harness()
-        info = h.flasher.board({"board": "RPI_PICO"})
+        info = h.flasher.board({"board": "RPI_PICO", "source": "micropython"})
         self.assertEqual([b["board"] for b in info["omnipython"]], ["mp-pico"])
