@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import glob
 import json
 import os
 import queue
@@ -544,9 +545,25 @@ _WSLENV_FORWARD = (
 )
 
 
-#: init's interop socket. Always live, where a shell's own $WSL_INTEROP dies
-#: with the shell that opened it (mcuctl#28).
-_WSL_INTEROP_FALLBACK = "/run/WSL/2_interop"
+#: Where WSL keeps its interop sockets: one ``<pid>_interop`` per session
+#: that opened one. Which of them is live varies, and none is always live
+#: (mcuctl#28, mcuctl#427).
+_WSL_INTEROP_DIR = "/run/WSL"
+#: How long a sidecar gets to say ``ready``.
+_SIDECAR_READY_SECONDS = 20.0
+#: How long a launch that fails on interop keeps trying, and how long it waits
+#: after a round through every socket. A drop lasts 30 to 90 seconds.
+_INTEROP_RETRY_SECONDS = 60.0
+_INTEROP_PAUSE_SECONDS = 2.0
+
+
+def _interop_sockets(current: Optional[str] = None) -> list[str]:
+    """Every interop socket in ``_WSL_INTEROP_DIR``, the shell's own first."""
+    found = sorted(glob.glob(os.path.join(_WSL_INTEROP_DIR, "*_interop")))
+    if current and current in found:
+        found.remove(current)
+        found.insert(0, current)
+    return found
 
 
 def _live_wsl_interop() -> Optional[str]:
@@ -555,15 +572,14 @@ def _live_wsl_interop() -> Optional[str]:
     A long-lived shell can hold a ``WSL_INTEROP`` path whose owner is gone. The
     socket file is still named in the environment and every ``.exe`` launch
     then times out on ``accept4`` with errno 110, which surfaces as a sidecar
-    that dies before ``ready``. init's socket is always there, so when the
-    inherited one has vanished, point at that instead.
+    that dies before ``ready``. When the inherited one has vanished, point at
+    one that is still there.
     """
     current = os.environ.get("WSL_INTEROP")
     if not current or os.path.exists(current):
         return None
-    if os.path.exists(_WSL_INTEROP_FALLBACK):
-        return _WSL_INTEROP_FALLBACK
-    return None
+    sockets = _interop_sockets()
+    return sockets[0] if sockets else None
 
 
 def _interop_failure(stderr: str) -> bool:
@@ -571,16 +587,51 @@ def _interop_failure(stderr: str) -> bool:
             or ("UtilConnectUnix" in stderr and "connect failed" in stderr))
 
 
-def _interop_retry_env(python: str, env: Optional[dict], stderr: str) -> Optional[dict]:
-    current = env if env is not None else os.environ
-    socket = current.get("WSL_INTEROP")
-    if (not _is_windows_python(python) or not socket or socket == _WSL_INTEROP_FALLBACK
-            or not _interop_failure(stderr) or not os.path.exists(_WSL_INTEROP_FALLBACK)):
-        return None
-    return dict(current, WSL_INTEROP=_WSL_INTEROP_FALLBACK)
+class _InteropRetry:
+    """Re-launches a Windows program from WSL while interop is down.
+
+    After a launch fails on interop, ``next_env`` hands out the environment for
+    the next try: each socket in ``/run/WSL`` in turn, a pause after every
+    round, until ``_INTEROP_RETRY_SECONDS`` have passed. It returns None, so the
+    caller gives up, for a failure that isn't interop, for a Linux interpreter
+    and off WSL.
+    """
+
+    def __init__(self, python: str, env: Optional[dict]) -> None:
+        self.python = python
+        self.base = dict(env if env is not None else os.environ)
+        own = self.base.get("WSL_INTEROP")
+        self.sockets = _interop_sockets(own)
+        # The launch that just failed used the shell's own socket, if it is there.
+        self.position = 0 if own and self.sockets and self.sockets[0] == own else -1
+        self.started: Optional[float] = None
+
+    def next_env(self, stderr: str, sleep: Optional[Callable[[float], Any]] = None) -> Optional[dict]:
+        if (not _is_windows_python(self.python)
+                or not (self.base.get("WSL_DISTRO_NAME") or self.base.get("WSL_INTEROP"))
+                or not _interop_failure(stderr)):
+            return None
+        now = time.monotonic()
+        if self.started is None:
+            self.started = now
+        if now - self.started >= _INTEROP_RETRY_SECONDS:
+            return None
+        self.position += 1
+        if self.position >= len(self.sockets):
+            (sleep or time.sleep)(_INTEROP_PAUSE_SECONDS)
+            self.position = 0
+        env = dict(self.base)
+        if self.sockets:
+            env["WSL_INTEROP"] = self.sockets[self.position]
+        return env
+
+    def gave_up_message(self, stderr: str) -> str:
+        """The error for a launch ``next_env`` has stopped retrying."""
+        retried = 0.0 if self.started is None else time.monotonic() - self.started
+        return _sidecar_died_message(stderr, retried)
 
 
-def _sidecar_died_message(stderr: str) -> str:
+def _sidecar_died_message(stderr: str, retried: float = 0.0) -> str:
     """What to tell the user when the sidecar dies before ``ready``.
 
     The generic message, plus the port hint further down, sent a bench session
@@ -590,13 +641,14 @@ def _sidecar_died_message(stderr: str) -> str:
     """
     text = stderr or ""
     if _interop_failure(text):
+        tried = (f"mcuctl retried for {retried:.0f} s across the sockets in {_WSL_INTEROP_DIR}. "
+                 if retried else "")
         return (
             "the Windows-python sidecar could not be launched over WSL interop "
-            "(stale WSL_INTEROP socket) -- this is not the serial port, and not "
+            "-- WSL interop is down. This is not the serial port, and not "
             "the board.\n"
-            f"  Try: export WSL_INTEROP={_WSL_INTEROP_FALLBACK}   "
-            "(init's socket, always live), then re-run.\n"
-            "  Heavier alternative: wsl --shutdown.\n"
+            f"  {tried}Wait until `cmd.exe /c ver` answers, then re-run. "
+            "If it never does: wsl --shutdown.\n"
             f"  sidecar stderr: {text.strip()}"
         )
     return f"sidecar exited early: {text}"
@@ -713,8 +765,9 @@ class SidecarClient(RpcClient):
         self._id = 0
         self._reader_active = False
         env = _wslenv_forwarded_env(python)
+        retry = _InteropRetry(python, env)
         initial_error = ""
-        for attempt in range(2):
+        while True:
             self.proc = subprocess.Popen(
                 own_module_argv(python, "mcuctl.sidecar"),
                 stdin=subprocess.PIPE,
@@ -728,26 +781,45 @@ class SidecarClient(RpcClient):
             self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
             self._stderr_thread.start()
             assert self.proc.stdout
-            deadline = time.time() + 20
-            while time.time() < deadline:
-                line = self.proc.stdout.readline()
-                if not line:
-                    stderr = self._stderr_text()
-                    retry_env = _interop_retry_env(python, env, stderr) if attempt == 0 else None
-                    if retry_env is None:
-                        _die(_sidecar_died_message(initial_error + "\n" + stderr if initial_error else stderr))
-                    initial_error = stderr
-                    for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
-                        if stream:
-                            stream.close()
-                    self.proc.wait()
-                    env = retry_env
-                    break
-                msg = _sidecar_message(line)
-                if msg is not None and msg.get("type") == "notify" and msg.get("method") == "ready":
+            # readline() blocks, so a launch that hangs silent would outlast
+            # the deadline below: on WSL the timer kills it, which ends the read.
+            hung = threading.Event()
+            watchdog = None
+            if _is_windows_python(python) and (os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP")):
+                watchdog = threading.Timer(_SIDECAR_READY_SECONDS, lambda p=self.proc, h=hung: (h.set(), p.kill()))
+                watchdog.daemon = True
+                watchdog.start()
+            try:
+                if self._wait_ready(hung):
                     return
-            else:
-                _die("sidecar ready timeout")
+            finally:
+                if watchdog is not None:
+                    watchdog.cancel()
+            stderr = self._stderr_text()
+            retry_env = retry.next_env(stderr)
+            if retry_env is None:
+                _die(retry.gave_up_message(initial_error + "\n" + stderr if initial_error else stderr))
+            initial_error = stderr
+            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                if stream:
+                    stream.close()
+            self.proc.wait()
+            env = retry_env
+
+    def _wait_ready(self, hung: threading.Event) -> bool:
+        """True once the sidecar says ``ready``; False if it exited first."""
+        assert self.proc.stdout
+        deadline = time.time() + _SIDECAR_READY_SECONDS
+        while time.time() < deadline:
+            line = self.proc.stdout.readline()
+            if not line:
+                if hung.is_set():
+                    _die("sidecar ready timeout")
+                return False
+            msg = _sidecar_message(line)
+            if msg is not None and msg.get("type") == "notify" and msg.get("method") == "ready":
+                return True
+        _die("sidecar ready timeout")
 
     def _drain_stderr(self) -> None:
         stream = self.proc.stderr
@@ -951,33 +1023,30 @@ _PROBE = "import mpremote, serial; print('ok')"
 
 def _probe_python(cand: str, timeout: float) -> Optional[str]:
     """None when ``cand`` can run the sidecar, else why it can't."""
-    deadline = time.monotonic() + timeout
+    retry = _InteropRetry(cand, None)
+    env: Optional[dict] = None
     try:
-        r = subprocess.run(
-            [cand, "-c", _PROBE],
-            capture_output=True,
-            # WSL interop hands python.exe our stdin, and it would eat a
-            # confirmation meant for us (mcuctl wifi enable).
-            stdin=subprocess.DEVNULL,
-            timeout=timeout,
-        )
-        if r.returncode != 0:
-            stderr = (r.stderr or b"").decode("utf-8", "replace")
-            retry_env = _interop_retry_env(cand, None, stderr)
-            remaining = deadline - time.monotonic()
-            if retry_env is not None and remaining > 0:
-                r = subprocess.run(
-                    [cand, "-c", _PROBE], capture_output=True,
-                    stdin=subprocess.DEVNULL, timeout=remaining, env=retry_env,
-                )
+        while True:
+            r = subprocess.run(
+                [cand, "-c", _PROBE],
+                capture_output=True,
+                # WSL interop hands python.exe our stdin, and it would eat a
+                # confirmation meant for us (mcuctl wifi enable).
+                stdin=subprocess.DEVNULL,
+                timeout=timeout,
+                env=env,
+            )
+            if r.returncode == 0:
+                return None
+            env = retry.next_env((r.stderr or b"").decode("utf-8", "replace"))
+            if env is None:
+                break
     except FileNotFoundError:
         return "not found"
     except subprocess.TimeoutExpired:
         return f"no answer in {timeout:g} s"
     except Exception as e:
         return str(e) or type(e).__name__
-    if r.returncode == 0:
-        return None
     lines = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
     return lines[-1] if lines else f"exit status {r.returncode}"
 

@@ -33,6 +33,11 @@ ends.
 Run serial commands to the same board one after another: commands started in
 parallel compete for the port and can fail.
 
+A program started with `--no-follow` keeps running on the board, and the next
+serial command interrupts it to take the raw REPL. For many start and stop
+cycles in a row, a Wi-Fi (WebREPL) connection or [`mcuctl hold`](drive-a-running-app.md)
+is steadier than reopening the serial port each time.
+
 ## Interrupt and reset
 
 | Command | MicroPython | CircuitPython |
