@@ -5,6 +5,7 @@
 | Listing ports shows nothing, or connect fails | Another tool may hold the port: close Thonny and serial monitors. After a bad flash the filesystem may be corrupt: erase and reflash |
 | Port busy or exclusive lock | Another mcuctl window owns that port. Disconnect there, or pick the other board. Two windows can't share one port |
 | WSL can't see `COM` ports | Install a Windows Python with `mpremote`. mcuctl needs no `usbipd` |
+| "could not be launched over WSL interop" on WSL, with a good board and port | WSL's link to Windows dropped for a while; the board and the port are fine. mcuctl retries across every socket in `/run/WSL` for about a minute before it gives up. If it still fails, wait until `cmd.exe /c ver` answers in the same shell, then run the command again. If it never answers, run `wsl --shutdown` from Windows |
 | Two windows, two boards | Use distinct ports and run the command from each workspace folder. `mcuctl status` should show distinct `rpc` and `session_id` |
 | The terminal reaches an unexpected session | Two windows on one folder: the last connect wins. `mcuctl status` shows `editor`, `pid` and `updatedAt` on the resolved entry, and `activity.log` has an `rpc_registry_collision` line |
 | `Access is denied` or `transport_dead` after a hung `exec` or `run` | The session releases the port handle on its own. `disconnect`, then `resume` or `connect`. If it is still busy, reload the editor window, and replug USB last |

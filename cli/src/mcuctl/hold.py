@@ -775,7 +775,8 @@ def daemon_main(key: str) -> int:
     signal.signal(signal.SIGINT, on_term)
     threading.Thread(target=serve, daemon=True).start()
     initial_error = ""
-    for attempt in range(2):
+    interop = cli._InteropRetry(spec["pump_python"], env)
+    while True:
         stderr_lines = []
         readers = [threading.Thread(target=read_out, args=(pump,), daemon=True),
                    threading.Thread(target=read_err, args=(pump, stderr_lines), daemon=True)]
@@ -789,13 +790,13 @@ def daemon_main(key: str) -> int:
         for thread in readers:
             thread.join(timeout=0.5)
         stderr = "\n".join(stderr_lines)
-        retry_env = (cli._interop_retry_env(spec["pump_python"], env, stderr)
-                     if attempt == 0 and not done.is_set() and state.get("state") == "starting" else None)
+        retry_env = (interop.next_env(stderr, sleep=done.wait)
+                     if state.get("state") == "starting" else None)
         if retry_env is None:
             if (initial_error and state.get("state") != "ready") or (
                 state.get("state") == "starting" and cli._interop_failure(stderr)
             ):
-                set_state(state="failed", error=cli._sidecar_died_message(initial_error + "\n" + stderr))
+                set_state(state="failed", error=interop.gave_up_message(initial_error + "\n" + stderr))
             break
         initial_error = stderr
         try:
@@ -808,7 +809,7 @@ def daemon_main(key: str) -> int:
         try:
             pump = start_pump(env)
         except OSError as exc:
-            set_state(state="failed", error=cli._sidecar_died_message(initial_error + "\n" + str(exc)))
+            set_state(state="failed", error=interop.gave_up_message(initial_error + "\n" + str(exc)))
             break
     # Closing the pump's stdin is its signal to let go of the device.
     try:

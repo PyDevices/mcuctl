@@ -15,12 +15,13 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import pathlib
+import tempfile
 import unittest
 from unittest import mock
 
 from mcuctl import cli
 from mcuctl.cli import (
-    _WSL_INTEROP_FALLBACK,
     _is_windows_python,
     _live_wsl_interop,
     _sidecar_died_message,
@@ -129,6 +130,39 @@ class WslPathForWindowsSidecarTests(unittest.TestCase):
         self.assertEqual(got, "/tmp/tee.log")
 
 
+class FakeClock:
+    """Time that only moves when the code under test sleeps."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def patched(self):
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(cli.time, "monotonic", self.monotonic))
+        stack.enter_context(mock.patch.object(cli.time, "sleep", self.sleep))
+        return stack
+
+
+@contextlib.contextmanager
+def wsl_sockets(*names):
+    """A stand-in /run/WSL holding one empty file per name; yields their paths."""
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in names:
+            (pathlib.Path(tmp) / name).touch()
+        with mock.patch.object(cli, "_WSL_INTEROP_DIR", tmp):
+            yield {name: str(pathlib.Path(tmp) / name) for name in names}
+
+
+WSL = {"WSL_DISTRO_NAME": "Ubuntu"}
+INTEROP_ERROR = "<3>WSL (387453 - ) ERROR: UtilAcceptVsock:280: accept4 failed 110\n"
+
+
 class StaleWslInteropTests(unittest.TestCase):
     """A shell's WSL_INTEROP socket dies with its owner (mcuctl#28).
 
@@ -138,56 +172,49 @@ class StaleWslInteropTests(unittest.TestCase):
     """
 
     def test_a_live_socket_is_left_alone(self):
-        with (
-            mock.patch.dict(os.environ, {"WSL_INTEROP": "/run/WSL/99_interop"}, clear=True),
-            mock.patch("os.path.exists", return_value=True),
-        ):
+        with wsl_sockets("1_interop", "2_interop") as socks, \
+                mock.patch.dict(os.environ, {"WSL_INTEROP": socks["2_interop"]}, clear=True):
             self.assertIsNone(_live_wsl_interop())
 
-    def test_a_dead_socket_falls_back_to_inits(self):
-        with (
-            mock.patch.dict(os.environ, {"WSL_INTEROP": "/run/WSL/99_interop"}, clear=True),
-            mock.patch("os.path.exists", lambda p: p == _WSL_INTEROP_FALLBACK),
-        ):
-            self.assertEqual(_live_wsl_interop(), _WSL_INTEROP_FALLBACK)
+    def test_a_dead_socket_falls_back_to_one_that_exists(self):
+        with wsl_sockets("1_interop") as socks, \
+                mock.patch.dict(os.environ, {"WSL_INTEROP": "/run/WSL/99_interop"}, clear=True):
+            self.assertEqual(_live_wsl_interop(), socks["1_interop"])
 
-    def test_no_fallback_when_init_socket_is_absent_too(self):
-        with (
-            mock.patch.dict(os.environ, {"WSL_INTEROP": "/run/WSL/99_interop"}, clear=True),
-            mock.patch("os.path.exists", return_value=False),
-        ):
+    def test_no_fallback_when_no_socket_exists(self):
+        with wsl_sockets(), mock.patch.dict(os.environ, {"WSL_INTEROP": "/run/WSL/99_interop"}, clear=True):
             self.assertIsNone(_live_wsl_interop())
 
     def test_nothing_to_do_off_wsl(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(_live_wsl_interop())
 
-    def test_spawn_env_substitutes_the_live_socket(self):
-        env = {"WSL_DISTRO_NAME": "Ubuntu", "WSL_INTEROP": "/run/WSL/99_interop"}
-        with (
-            mock.patch.dict(os.environ, env, clear=True),
-            mock.patch("os.path.exists", lambda p: p == _WSL_INTEROP_FALLBACK),
-        ):
+    def test_spawn_env_substitutes_a_socket_that_exists(self):
+        env = dict(WSL, WSL_INTEROP="/run/WSL/99_interop")
+        with wsl_sockets("1_interop") as socks, mock.patch.dict(os.environ, env, clear=True):
             spawned = _wslenv_forwarded_env("python.exe")
-        self.assertIsNotNone(spawned)
-        self.assertEqual(spawned["WSL_INTEROP"], _WSL_INTEROP_FALLBACK)
+        self.assertEqual(spawned["WSL_INTEROP"], socks["1_interop"])
 
     def test_spawn_env_still_returns_none_when_everything_is_healthy(self):
-        env = {"WSL_DISTRO_NAME": "Ubuntu", "WSL_INTEROP": "/run/WSL/99_interop"}
-        with (
-            mock.patch.dict(os.environ, env, clear=True),
-            mock.patch("os.path.exists", return_value=True),
-        ):
+        with wsl_sockets("2_interop") as socks, \
+                mock.patch.dict(os.environ, dict(WSL, WSL_INTEROP=socks["2_interop"]), clear=True):
             self.assertIsNone(_wslenv_forwarded_env("python.exe"))
+
+    def test_the_shells_own_socket_is_tried_first_then_the_rest_in_order(self):
+        with wsl_sockets("1_interop", "2_interop", "7_interop") as socks:
+            order = cli._interop_sockets(socks["2_interop"])
+        self.assertEqual([os.path.basename(p) for p in order], ["2_interop", "1_interop", "7_interop"])
 
 
 class SidecarDiedMessageTests(unittest.TestCase):
     def test_vsock_failure_is_named_and_not_blamed_on_the_port(self):
-        stderr = "<3>WSL (387453 - ) ERROR: UtilAcceptVsock:280: accept4 failed 110"
-        message = _sidecar_died_message(stderr)
-        self.assertIn("WSL interop", message)
-        self.assertIn(_WSL_INTEROP_FALLBACK, message)
+        message = _sidecar_died_message(INTEROP_ERROR, retried=60)
+        self.assertIn("WSL interop is down", message)
         self.assertIn("not the serial port", message)
+        self.assertIn("retried for 60 s across the sockets in /run/WSL", message)
+        self.assertIn("cmd.exe /c ver", message)
+        self.assertIn("wsl --shutdown", message)
+        self.assertNotIn("2_interop", message)
 
     def test_accept4_alone_is_enough_to_recognise_it(self):
         self.assertIn("WSL interop", _sidecar_died_message("accept4 failed 110"))
@@ -205,98 +232,168 @@ class SidecarRetryTests(unittest.TestCase):
         proc.stderr = io.StringIO(stderr)
         return proc
 
-    def test_stale_socket_retries_and_keeps_environment_local(self):
-        failed = self.process('', 'UtilAcceptVsock: accept4 failed 110\n')
-        ready = self.process('{"type":"notify","method":"ready"}\n', '')
-        env = {'WSL_DISTRO_NAME': 'Ubuntu', 'WSL_INTEROP': '/stale'}
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch('os.path.exists', return_value=True), \
-                mock.patch.object(cli, 'own_module_argv', return_value=['python.exe']), \
-                mock.patch.object(cli.subprocess, 'Popen', side_effect=[failed, ready]) as popen, \
+    def launcher(self, working, fail_first=0, stderr=INTEROP_ERROR):
+        """A Popen stand-in that only starts on a socket in ``working``, and
+        not before its ``fail_first``-th launch. ``calls`` lists the sockets."""
+        calls = []
+
+        def popen(argv, **kwargs):
+            calls.append((kwargs.get("env") or {}).get("WSL_INTEROP"))
+            if calls[-1] in working and len(calls) > fail_first:
+                return self.process('{"type":"notify","method":"ready"}\n', "")
+            return self.process("", stderr)
+
+        popen.calls = calls
+        return popen
+
+    def start(self, popen, env, python="python.exe"):
+        with mock.patch.dict(os.environ, env, clear=True), FakeClock().patched(), \
+                mock.patch.object(cli, "own_module_argv", return_value=[python]), \
+                mock.patch.object(cli.subprocess, "Popen", popen), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
-            client = cli.SidecarClient('python.exe')
-            self.assertEqual(os.environ['WSL_INTEROP'], '/stale')
-        self.assertIs(client.proc, ready)
-        self.assertEqual(popen.call_args_list[1].kwargs['env']['WSL_INTEROP'], cli._WSL_INTEROP_FALLBACK)
-        self.assertNotIn('Try: export', err.getvalue())
+            try:
+                return cli.SidecarClient(python), err.getvalue(), None
+            except SystemExit as exit_:
+                return None, err.getvalue(), exit_
 
-    def test_retry_failure_shows_hint(self):
-        def failed():
-            return self.process('', 'accept4 failed 110\n')
-        with mock.patch.dict(os.environ, {'WSL_INTEROP': '/stale'}, clear=True), \
-                mock.patch('os.path.exists', return_value=True), \
-                mock.patch.object(cli, 'own_module_argv', return_value=['python.exe']), \
-                mock.patch.object(cli.subprocess, 'Popen', side_effect=[failed(), failed()]) as popen, \
-                contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
-            cli.SidecarClient('python.exe')
-        self.assertEqual(popen.call_count, 2)
-        self.assertIn('Try: export', err.getvalue())
+    def test_a_working_socket_is_found_when_the_shells_own_is_dead(self):
+        with wsl_sockets("1_interop", "2_interop") as socks:
+            popen = self.launcher(working={socks["1_interop"]})
+            client, err, _ = self.start(popen, dict(WSL, WSL_INTEROP=socks["2_interop"]))
+        self.assertIsNotNone(client)
+        self.assertEqual(popen.calls[1:], [socks["1_interop"]])
+        self.assertNotIn("WSL interop", err)
 
-    def test_unrelated_failure_is_not_retried(self):
-        failed = self.process('', 'ImportError: missing module\n')
-        with mock.patch.dict(os.environ, {'WSL_INTEROP': '/stale'}, clear=True), \
-                mock.patch('os.path.exists', return_value=True), \
-                mock.patch.object(cli, 'own_module_argv', return_value=['python.exe']), \
-                mock.patch.object(cli.subprocess, 'Popen', return_value=failed) as popen, \
-                contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
-            cli.SidecarClient('python.exe')
-        self.assertEqual(popen.call_count, 1)
-        self.assertNotIn('Try: export', err.getvalue())
+    def test_it_recovers_when_interop_comes_back_within_the_window(self):
+        with wsl_sockets("1_interop", "2_interop") as socks:
+            popen = self.launcher(working=set(socks.values()), fail_first=5)
+            client, _, _ = self.start(popen, dict(WSL, WSL_INTEROP=socks["2_interop"]))
+        self.assertIsNotNone(client)
+        self.assertEqual(len(popen.calls), 6)
 
-    def test_retry_with_different_error_keeps_hint(self):
-        first = self.process('', 'accept4 failed 110\n')
-        second = self.process('', 'ImportError: missing module\n')
-        with mock.patch.dict(os.environ, {'WSL_INTEROP': '/stale'}, clear=True), \
-                mock.patch('os.path.exists', return_value=True), \
-                mock.patch.object(cli, 'own_module_argv', return_value=['python.exe']), \
-                mock.patch.object(cli.subprocess, 'Popen', side_effect=[first, second]), \
+    def test_it_gives_up_after_the_window_and_says_interop_is_down(self):
+        with wsl_sockets("1_interop", "2_interop") as socks:
+            popen = self.launcher(working=set())
+            client, err, exit_ = self.start(popen, dict(WSL, WSL_INTEROP=socks["2_interop"]))
+        self.assertIsNone(client)
+        self.assertIsNotNone(exit_)
+        self.assertGreater(len(popen.calls), 10)
+        self.assertEqual(set(popen.calls[1:]), set(socks.values()))
+        self.assertIn("WSL interop is down", err)
+        self.assertIn("retried for 6", err)
+        self.assertIn("cmd.exe /c ver", err)
+        self.assertNotIn("Try: export", err)
+
+    def test_an_unrelated_failure_is_not_retried(self):
+        with wsl_sockets("1_interop"):
+            popen = self.launcher(working=set(), stderr="ImportError: missing module\n")
+            client, err, exit_ = self.start(popen, dict(WSL, WSL_INTEROP="/stale"))
+        self.assertIsNotNone(exit_)
+        self.assertEqual(len(popen.calls), 1)
+        self.assertNotIn("WSL interop", err)
+
+    def test_a_different_error_after_retrying_keeps_the_interop_note(self):
+        first = self.process("", "accept4 failed 110\n")
+        second = self.process("", "ImportError: missing module\n")
+        with wsl_sockets("1_interop"), mock.patch.dict(os.environ, dict(WSL, WSL_INTEROP="/stale"), clear=True), \
+                mock.patch.object(cli, "own_module_argv", return_value=["python.exe"]), \
+                mock.patch.object(cli.subprocess, "Popen", side_effect=[first, second]), \
                 contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
-            cli.SidecarClient('python.exe')
-        self.assertIn('Try: export', err.getvalue())
-        self.assertIn('ImportError', err.getvalue())
+            cli.SidecarClient("python.exe")
+        self.assertIn("accept4", err.getvalue())
+        self.assertIn("ImportError", err.getvalue())
+
+    def test_off_wsl_a_failing_launch_is_not_retried(self):
+        with wsl_sockets("1_interop"):
+            popen = self.launcher(working={"unused"})
+            client, _, exit_ = self.start(popen, {})
+        self.assertIsNotNone(exit_)
+        self.assertEqual(len(popen.calls), 1)
+
+    def test_a_linux_interpreter_is_not_retried(self):
+        with wsl_sockets("1_interop"):
+            popen = self.launcher(working={"unused"})
+            client, _, exit_ = self.start(popen, dict(WSL, WSL_INTEROP="/stale"), python="/usr/bin/python3")
+        self.assertIsNotNone(exit_)
+        self.assertEqual(len(popen.calls), 1)
+
+    def test_a_silent_hang_on_wsl_is_killed_at_the_deadline(self):
+        hang = mock.Mock()
+        hang.stderr = io.StringIO("")
+        release = __import__("threading").Event()
+        hang.stdout = mock.Mock()
+        hang.stdout.readline.side_effect = lambda: (release.wait(10), "")[1]
+        hang.kill.side_effect = release.set
+        with mock.patch.dict(os.environ, dict(WSL), clear=True), mock.patch.object(cli, "_SIDECAR_READY_SECONDS", 0.2), \
+                mock.patch.object(cli, "own_module_argv", return_value=["python.exe"]), \
+                mock.patch.object(cli.subprocess, "Popen", return_value=hang), \
+                contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            cli.SidecarClient("python.exe")
+        hang.kill.assert_called_once()
+        self.assertIn("sidecar ready timeout", err.getvalue())
 
 
 class DiscoveryRetryTests(unittest.TestCase):
-    def test_resolve_retries_interop_failures_within_probe_timeout(self):
-        for message in ('UtilAcceptVsock: accept4 failed 110',
-                        'UtilConnectUnix: connect failed 111'):
-            with self.subTest(message=message):
-                def run(argv, *, failure=message, **kwargs):
-                    recovered = (kwargs.get('env') or {}).get('WSL_INTEROP') == _WSL_INTEROP_FALLBACK
-                    success = recovered or not argv[0].endswith('.exe')
-                    return mock.Mock(returncode=0 if success else 1,
-                                     stderr=b'' if success else failure.encode())
+    def probe(self, popen_run, env, cand="python.exe"):
+        clock = FakeClock()
+        with mock.patch.dict(os.environ, env, clear=True), clock.patched(), \
+                mock.patch.object(cli.subprocess, "run", side_effect=popen_run) as run:
+            return cli._probe_python(cand, 15), run
 
-                env = {'WSL_DISTRO_NAME': 'Ubuntu', 'WSL_INTEROP': '/stale'}
-                with mock.patch.dict(os.environ, env, clear=True), \
-                        mock.patch.object(cli.config, 'resolve', return_value=None), \
-                        mock.patch('os.path.exists', return_value=True), \
-                        mock.patch.object(cli.subprocess, 'run', side_effect=run) as probe:
-                    result = cli.resolve_python()
-                    self.assertEqual(os.environ['WSL_INTEROP'], '/stale')
-                self.assertTrue(result.endswith('python.exe'))
-                self.assertEqual(probe.call_count, 2)
-                retry = probe.call_args.kwargs
-                self.assertGreater(retry['timeout'], 0)
-                self.assertLessEqual(retry['timeout'], 15)
-                self.assertEqual(retry['env']['WSL_INTEROP'], _WSL_INTEROP_FALLBACK)
+    def runner(self, working, fail_first=0):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append((kwargs.get("env") or {}).get("WSL_INTEROP"))
+            ok = calls[-1] in working and len(calls) > fail_first
+            return mock.Mock(returncode=0 if ok else 1, stderr=b"" if ok else INTEROP_ERROR.encode())
+
+        run.calls = calls
+        return run
+
+    def test_probe_finds_the_socket_that_works(self):
+        for message in ("UtilAcceptVsock: accept4 failed 110", "UtilConnectUnix: connect failed 111"):
+            with self.subTest(message=message), wsl_sockets("1_interop", "2_interop") as socks:
+                calls = []
+
+                def run(argv, *, calls=calls, message=message, good=socks["1_interop"], **kwargs):
+                    sock = (kwargs.get("env") or {}).get("WSL_INTEROP")
+                    calls.append(sock)
+                    ok = sock == good
+                    return mock.Mock(returncode=0 if ok else 1, stderr=b"" if ok else message.encode())
+
+                why, _ = self.probe(run, dict(WSL, WSL_INTEROP=socks["2_interop"]))
+                self.assertIsNone(why)
+                self.assertEqual(calls[-1], socks["1_interop"])
+
+    def test_probe_waits_out_a_drop(self):
+        with wsl_sockets("1_interop", "2_interop") as socks:
+            run = self.runner(set(socks.values()), fail_first=6)
+            why, _ = self.probe(run, dict(WSL, WSL_INTEROP=socks["2_interop"]))
+        self.assertIsNone(why)
+        self.assertEqual(len(run.calls), 7)
+
+    def test_probe_gives_up_after_the_window(self):
+        with wsl_sockets("1_interop") as socks:
+            run = self.runner(set())
+            why, _ = self.probe(run, dict(WSL, WSL_INTEROP=socks["1_interop"]))
+        self.assertIn("accept4 failed", why)
+        self.assertGreater(len(run.calls), 10)
+        self.assertLess(len(run.calls), 40)
 
     def test_unrelated_probe_failure_is_not_retried(self):
-        failed = mock.Mock(returncode=1, stderr=b'ImportError: missing serial')
-        with mock.patch.dict(os.environ, {'WSL_INTEROP': '/stale'}, clear=True), \
-                mock.patch('os.path.exists', return_value=True), \
-                mock.patch.object(cli.subprocess, 'run', return_value=failed) as run:
-            self.assertEqual(cli._probe_python('python.exe', 15), 'ImportError: missing serial')
+        failed = mock.Mock(returncode=1, stderr=b"ImportError: missing serial")
+        with mock.patch.dict(os.environ, dict(WSL, WSL_INTEROP="/stale"), clear=True), \
+                mock.patch.object(cli.subprocess, "run", return_value=failed) as run:
+            self.assertEqual(cli._probe_python("python.exe", 15), "ImportError: missing serial")
         self.assertEqual(run.call_count, 1)
 
-    def test_retry_uses_only_remaining_probe_time(self):
-        failed = mock.Mock(returncode=1, stderr=b'accept4 failed 110')
-        ready = mock.Mock(returncode=0, stderr=b'')
-        with mock.patch.dict(os.environ, {'WSL_INTEROP': '/stale'}, clear=True), \
-                mock.patch('os.path.exists', return_value=True), \
-                mock.patch.object(cli.time, 'monotonic', side_effect=[100, 104]), \
-                mock.patch.object(cli.subprocess, 'run', side_effect=[failed, ready]) as run:
-            self.assertIsNone(cli._probe_python('python.exe', 15))
-        self.assertEqual(run.call_args_list[1].kwargs['timeout'], 11)
+    def test_probe_off_wsl_is_not_retried(self):
+        with wsl_sockets("1_interop"):
+            run = self.runner({"unused"})
+            why, _ = self.probe(run, {})
+        self.assertIn("accept4 failed", why)
+        self.assertEqual(len(run.calls), 1)
 
 
 class HolderRetryTests(unittest.TestCase):
@@ -321,7 +418,9 @@ class HolderRetryTests(unittest.TestCase):
         import time
 
         with tempfile.TemporaryDirectory() as tmp:
-            fallback = pathlib.Path(tmp) / 'interop'
+            sockets = pathlib.Path(tmp) / 'run-wsl'
+            sockets.mkdir()
+            fallback = sockets / '1_interop'
             fallback.touch()
             fake = pathlib.Path(tmp) / 'python.exe'
             fake.write_text(f'#!{sys.executable}\n' + '''import os, sys, time
@@ -349,7 +448,8 @@ time.sleep(10)
                        'pump_env': env}
             (pathlib.Path(tmp) / '.mcuctl' / 'holds' / 'fake').mkdir(parents=True)
             launcher = ('import os, sys; from mcuctl import cli, hold; '
-                        'cli._WSL_INTEROP_FALLBACK = os.environ["TEST_INTEROP"]; '
+                        'cli._WSL_INTEROP_DIR = os.path.dirname(os.environ["TEST_INTEROP"]); '
+                        'cli._INTEROP_RETRY_SECONDS = 2; cli._INTEROP_PAUSE_SECONDS = 0.1; '
                         'sys.exit(hold.daemon_main("fake"))')
             proc = subprocess.Popen([sys.executable, '-c', launcher],
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -384,7 +484,7 @@ time.sleep(10)
                 expected = {'ready': 'ready', 'launch_failure': 'failed', 'second_broken_pipe': 'failed', 'stop': 'stopped'}[scenario]
                 self.assertEqual(state.get('state'), expected, state)
                 if scenario in ('launch_failure', 'second_broken_pipe'):
-                    self.assertIn('Try: export', state.get('error', ''))
+                    self.assertIn('WSL interop is down', state.get('error', ''))
             finally:
                 if proc.poll() is None:
                     proc.terminate()
