@@ -1,3 +1,7 @@
+## v0.4.0 (2026-12-28)
+
+- WSL: retry interop across every /run/WSL socket for a minute (#428)
+
 ## v0.3.1rc26 (2026-12-27)
 
 - firmware download: find the newest set when drafts are listed first (#425)
