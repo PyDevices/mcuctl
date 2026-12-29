@@ -16,6 +16,7 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -23,7 +24,9 @@ from unittest import mock
 from mcuctl import firmware_download as fd
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-API = "https://api.github.com/repos/PyDevices/omnipython-builds/releases?per_page=100&page=1"
+REPO_API = "https://api.github.com/repos/PyDevices/omnipython-builds"
+API = REPO_API + "/releases?per_page=100&page=1"
+TAG_API = REPO_API + "/releases/tags/"
 MANIFEST = json.loads((FIXTURES / "omnipython-firmware.json").read_text("utf-8"))
 
 
@@ -63,6 +66,11 @@ class Network:
         self.urls.append(url)
         if url == API:
             return json.dumps(self.releases)
+        if url.startswith(TAG_API):
+            for rel in self.releases:
+                if not rel["draft"] and url == TAG_API + rel["tag_name"]:
+                    return json.dumps(rel)
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
         for rel in self.releases:
             for a in rel["assets"]:
                 if a["name"] == "firmware.json" and url in (a["url"], a["browser_download_url"]):
@@ -271,9 +279,11 @@ class DownloadTests(Isolated):
             self.assertEqual(listed["downloads"][0]["name"], Path(out["artifact"]).name)
 
             op.reset_mock()
-            with self.assertRaisesRegex(RuntimeError, r"ESP32_GENERIC_S31 --variant ZER0.*Closest catalog names: mp-s31-zero,") as error:
+            with self.assertRaisesRegex(RuntimeError, r"ESP32_GENERIC_S31.*ZER0.*not in release firmware-0.10.0rc3"):
                 fd.download_board("ESP32_GENERIC_S31", mp_variant="ZER0", version=version,
                                   source="omnipython", fetch=net)
+            with self.assertRaisesRegex(RuntimeError, r"ESP32_GENERIC_S31 --variant ZER0.*Closest catalog names: mp-s31-zero,") as error:
+                fd.download_board("ESP32_GENERIC_S31", mp_variant="ZER0", source="omnipython", fetch=net)
             suggestions = str(error.exception).split("Closest catalog names: ")[1].split(".")[0]
             self.assertEqual(len(suggestions.split(", ")), 5)
             op.assert_not_called()
@@ -310,6 +320,23 @@ class DownloadTests(Isolated):
             cat = self.catalog(net)
             self.assertEqual(fd.resolve_board(prefix + cp, cat)["board"], "cp-s3-lcd7")
             self.assertIsNone(fd.resolve_board(mp, cat, interpreter="circuitpython"))
+
+    def test_a_named_old_release_selects_its_own_board_and_offset(self):
+        version = "firmware-0.10.0rc1"
+        old = release(version)
+        recent = [release(f"firmware-0.10.0rc{i}") for i in range(13, 1, -1)]
+        net = Network([*recent, old])
+        builds = [{**b, "flash_offset": "0x2000"} for b in MANIFEST["builds"]]
+        for build in builds:
+            build["files"] = [{**f, "sha256": hashlib.sha256(b"image").hexdigest()} for f in build["files"]]
+        with mock.patch.dict(MANIFEST, builds=builds), mock.patch.object(
+            fd, "_open", return_value=FakeResponse(b"image")
+        ):
+            out = fd.download_board("mp-s3-octal", version="0.10.0rc1", fetch=net)
+        self.assertEqual(out["version"], version)
+        self.assertEqual(out["flashOffset"], "0x2000")
+        self.assertIn(f"/{version}/", out["url"])
+        self.assertNotIn(API, net.urls)
 
     def run_download(self, body: bytes, sha: str, **kw):
         manifest = json.loads(json.dumps(MANIFEST))
@@ -370,6 +397,128 @@ class DownloadTests(Isolated):
 if __name__ == "__main__":
     unittest.main()
 
+
+class NightlyTests(Isolated):
+    NAME = "omnipython-2026.12.27.3-esp32_generic_s31-lcd_4_3c.bin"
+    BUILT = "2026-12-27T15:55:05Z"
+
+    def setUp(self):
+        super().setUp()
+        self.assets = {}
+        self.first = self.publish(1, b"old nightly")
+        patcher = mock.patch.object(fd, "_open", side_effect=self.open_asset)
+        self.open = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def publish(self, generation, data, *, expected=None, missing=False):
+        def asset(asset_id, name):
+            return {
+                "id": asset_id, "name": name,
+                "url": f"{REPO_API}/releases/assets/{asset_id}",
+            }
+
+        digest = hashlib.sha256(data).hexdigest() if expected is None else expected
+        build = {"id": "mp-s31-box", "board": "ESP32_GENERIC_S31", "variant": "LCD_4_3C", "chip": "esp32s31"}
+        other = {**build, "id": "mp-s31-zero", "variant": "ZERO", "files": []}
+        build["files"] = [{"name": self.NAME, "sha256": digest, "role": "flash"}]
+        manifest = asset(generation * 10, "nightly-firmware.json")
+        image = asset(generation * 10 + 1, self.NAME)
+        self.assets[manifest["url"]] = json.dumps({"built": self.BUILT, "builds": [build, other]})
+        self.assets[image["url"]] = data
+        self.release = {
+            "id": generation, "tag_name": "nightly", "target_commitish": str(generation) * 40,
+            "prerelease": True, "assets": [manifest] if missing else [manifest, image],
+        }
+        return image["url"]
+
+    def fetch(self, url, timeout=30.0):
+        if url == TAG_API + "nightly":
+            return json.dumps(self.release)
+        if url == REPO_API + "/git/ref/tags/nightly":
+            return json.dumps({"object": {"sha": self.release["target_commitish"]}})
+        return self.assets[url]
+
+    def open_asset(self, req, timeout):
+        return FakeResponse(self.assets[req.full_url])
+
+    def download(self, **kw):
+        return fd.download_board("ESP32_GENERIC_S31", mp_variant="LCD_4_3C", nightly=True, fetch=self.fetch, **kw)
+
+    def test_exact_variant_and_same_filename_on_a_new_nightly(self):
+        old = self.download()
+        self.assertEqual((old["board"], old["variant"]), ("mp-s31-box", "LCD_4_3C"))
+        self.assertEqual((old["channel"], old["built"], old["commit"]), ("nightly", self.BUILT, "1" * 40))
+        self.assertEqual(fd.infer_flash_port(old["artifact"]), "esp32")
+        self.assertTrue(self.download()["cached"])
+        self.publish(2, b"new nightly")
+        new = self.download()
+        self.assertFalse(new["cached"])
+        self.assertNotEqual(old["artifact"], new["artifact"])
+        self.assertEqual(Path(new["artifact"]).read_bytes(), b"new nightly")
+
+    def test_a_release_replaced_during_download_is_retried(self):
+        def replace(req, timeout):
+            if req.full_url == self.first:
+                self.publish(2, b"new nightly")
+            return self.open_asset(req, timeout)
+
+        self.open.side_effect = replace
+        out = self.download()
+        self.assertEqual(out["commit"], "2" * 40)
+        self.assertEqual(Path(out["artifact"]).read_bytes(), b"new nightly")
+
+    def test_a_replaced_asset_returning_404_is_retried(self):
+        def disappear(req, timeout):
+            if req.full_url == self.first:
+                self.publish(2, b"new nightly")
+                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+            return self.open_asset(req, timeout)
+
+        self.open.side_effect = disappear
+        self.assertEqual(self.download()["commit"], "2" * 40)
+
+    def test_a_tag_moved_before_the_release_is_replaced_cannot_return_old_bytes(self):
+        def fetch(url, timeout=30.0):
+            if url.endswith("/git/ref/tags/nightly"):
+                return json.dumps({"object": {"sha": "2" * 40}})
+            return self.fetch(url, timeout)
+
+        with self.assertRaisesRegex(RuntimeError, "nightly changed"):
+            fd.download_board("mp-s31-box", nightly=True, fetch=fetch)
+
+    def test_nightly_needs_the_exact_board_and_variant_or_filename(self):
+        for board, variant in (("ESP32_GENERIC_S31", ""), ("ESP32_GENERIC_S31", "LCD_4_3"), ("mp-s31-box", "ZERO")):
+            with self.subTest(board=board, variant=variant), self.assertRaisesRegex(RuntimeError, "no exact build"):
+                fd.download_board(board, mp_variant=variant, nightly=True, fetch=self.fetch)
+        self.open.assert_not_called()
+        self.assertEqual(fd.download_board(self.NAME, nightly=True, fetch=self.fetch)["board"], "mp-s31-box")
+
+    def test_missing_asset_or_checksum_stops_before_downloading(self):
+        self.publish(1, b"payload", missing=True)
+        with self.assertRaisesRegex(RuntimeError, "has no such file"):
+            self.download()
+        self.publish(1, b"payload", expected="")
+        with self.assertRaisesRegex(RuntimeError, "no valid sha256"):
+            self.download()
+        self.open.assert_not_called()
+
+    def test_bad_checksum_leaves_no_artifact(self):
+        self.publish(1, b"payload", expected="0" * 64)
+        with self.assertRaisesRegex(RuntimeError, "has sha256"):
+            self.download()
+        self.assertEqual(list(fd.CACHE_ROOT.rglob("*.bin")), [])
+
+    def test_conflicting_options_fail_before_network_io(self):
+        fetch = mock.Mock()
+        for flags, error in (
+            ({"preview": True, "nightly": True}, "cannot be combined"),
+            ({"version": "firmware-2026.12.28", "nightly": True}, "cannot be combined"),
+            ({"source": "micropython", "nightly": True}, "requires --source omnipython"),
+            ({"version": "nightly"}, "use --nightly"),
+        ):
+            with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, error):
+                fd.download_board("mp-s31-box", fetch=fetch, **flags)
+        fetch.assert_not_called()
 
 class BoardNameTests(Isolated):
     """--board takes a board's name as well as a build id."""

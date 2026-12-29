@@ -64,6 +64,7 @@ from .firmware_download import (
     FLASH_ERASE_HELP,
     FLASH_PORT_ERROR,
     FLASH_PORT_HELP,
+    NIGHTLY_HELP,
     infer_flash_port,
 )
 
@@ -3001,6 +3002,8 @@ def cmd_firmware(ns: argparse.Namespace) -> None:
             extra += ["--version", ns.version]
         if getattr(ns, "preview", False):
             extra.append("--preview")
+        if getattr(ns, "nightly", False):
+            extra.append("--nightly")
         if getattr(ns, "uf2", False):
             extra.append("--uf2")
         if getattr(ns, "force", False):
@@ -3825,6 +3828,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=DOWNLOAD_VERSION_HELP,
     )
     fwdd.add_argument("--preview", action="store_true", help="Latest preview build")
+    fwdd.add_argument("--nightly", action="store_true", help=NIGHTLY_HELP)
     fwdd.add_argument(
         "--uf2",
         action="store_true",

@@ -58,6 +58,7 @@ from .firmware_download import (
     FLASH_ERASE_HELP,
     FLASH_PORT_ERROR,
     FLASH_PORT_HELP,
+    NIGHTLY_HELP,
     infer_flash_port,
 )
 
@@ -3087,6 +3088,7 @@ def do_download(ns: argparse.Namespace) -> None:
             board,
             version=getattr(ns, "version", None) or None,
             preview=bool(getattr(ns, "preview", False)),
+            nightly=bool(getattr(ns, "nightly", False)),
             mp_variant=getattr(ns, "variant", None) or "",
             uf2=bool(getattr(ns, "uf2", False)),
             force=bool(getattr(ns, "force", False)),
@@ -3095,6 +3097,8 @@ def do_download(ns: argparse.Namespace) -> None:
             progress=progress,
             on_url=lambda url: emit_log(f"[mcuctl] downloading {url}"),
         )
+        if out.get("channel") == "nightly":
+            emit_log(f"[mcuctl] OmniPython nightly built {out['built']} from {out['commit']}")
         if out.get("cached"):
             emit_log(f"[mcuctl] already downloaded: {out['artifact']} (--force fetches it again)")
         out.pop("ready", None)
@@ -3268,6 +3272,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=DOWNLOAD_VERSION_HELP,
     )
     dld.add_argument("--preview", action="store_true", help="latest preview build")
+    dld.add_argument("--nightly", action="store_true", help=NIGHTLY_HELP)
     dld.add_argument(
         "--uf2",
         action="store_true",

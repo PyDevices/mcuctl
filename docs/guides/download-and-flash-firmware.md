@@ -78,7 +78,8 @@ identifies the board. Use `--version` to select that particular set.
 the `.uf2` for RP2, checks it against the sha256 the release lists, and prints
 the offset to flash it at. Use `--version 2026.12.27` to select the
 `firmware-2026.12.27` set, even though it is a pre-release. You can also pass
-the full tag, including older ones such as `firmware-0.10.0rc13`. Use
+the full tag, including published sets older than those shown by
+`download-list`, such as `firmware-0.10.0rc6`. Use
 `--preview` for the newest preview. A board the source doesn't have is an
 error that lists the boards it does, and mcuctl never tries the other catalog in its place, in any of the
 interfaces. When the other catalog has the name, the error says so. For micropython.org's stock
@@ -93,6 +94,22 @@ Before this changed, `--source` defaulted to micropython.org. A script that reli
 
 A draft release is visible only with a GitHub token: set `GH_TOKEN` or
 `GITHUB_TOKEN` and mcuctl sends it to api.github.com and nowhere else.
+
+### Download the rolling OmniPython nightly
+
+```bash
+mcuctl firmware download --nightly --board ESP32_GENERIC_S31 --variant LCD_4_3C
+```
+
+Use the exact board and variant, the build ID (such as `mp-s31-box`), or the
+full firmware filename. The command reads the current nightly, verifies the
+image's SHA-256 checksum and prints the build date, commit and local path.
+If the release changes during the download, mcuctl checks the new release and
+tries again. If GitHub is still replacing it, retry once the nightly is available.
+
+Use `--nightly` with the OmniPython source. It conflicts with `--preview`,
+`--version` and `--source micropython`. Use `--force` to fetch the image
+again even if you already downloaded this nightly.
 
 ### Flash an Arduino GIGA
 

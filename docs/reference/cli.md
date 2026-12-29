@@ -93,6 +93,10 @@ Every answer is JSON with a `next` offset; `--text` prints only the answer.
 
 ## `mcuctl firmware`
 
+Use `download --board BOARD [--nightly]` to save a firmware image locally.
+See [Download the rolling OmniPython nightly](../guides/download-and-flash-firmware.md#download-the-rolling-omnipython-nightly)
+for board selection and flag compatibility.
+
 See [Firmware build options](firmware-build-options.md).
 
 ## `mcuctl emu`
