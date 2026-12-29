@@ -42,10 +42,12 @@ import re
 import time
 import urllib.error
 import urllib.request
+from contextlib import nullcontext
 from itertools import count
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 MICROPYTHON_ORG = "https://micropython.org"
 MICROPYTHON_BOARD_INDEX = MICROPYTHON_ORG + "/resources/boards/index.json"
@@ -74,6 +76,9 @@ DOWNLOAD_VERSION_HELP = (
     "a MicroPython version (e.g. 1.28.0). "
     "If it isn't found, mcuctl lists available versions, newest first."
 )
+
+NIGHTLY_HELP = "Download the rolling OmniPython nightly (requires --source omnipython)"
+NIGHTLY_MANIFEST = "nightly-firmware.json"
 
 CACHE_ROOT = Path.home() / ".mcuctl" / "firmware-cache"
 INDEX_TTL_SEC = 24 * 3600
@@ -160,6 +165,15 @@ def _open(req: urllib.request.Request, timeout: float):
 def default_fetch(url: str, timeout: float = 30.0) -> str:
     with _open(_request(url), timeout) as resp:
         return resp.read().decode("utf-8", errors="replace")
+
+
+def _fresh_github_json(url: str, fetch: Optional[Fetcher]) -> Any:
+    if fetch:
+        return json.loads(fetch(url, 30.0))
+    req = _request(url)
+    req.add_header("Cache-Control", "no-cache")
+    with _open(req, 30.0) as resp:
+        return json.load(resp)
 
 
 def _safe(name: str) -> str:
@@ -406,46 +420,83 @@ class OmnipythonBuilds(FirmwareSource):
             raise RuntimeError(f"{self.repo} has no release with a firmware.json that this caller can see.{hint}")
         return releases
 
-    @staticmethod
-    def _manifest_asset(release: dict[str, Any]) -> Optional[dict[str, Any]]:
-        for a in release.get("assets") or []:
-            if a.get("name") == "firmware.json":
-                return a
+    def _release_by_tag(self, tag: str, fetch: Optional[Fetcher]) -> dict[str, Any]:
+        url = f"{self.api}/repos/{self.repo}/releases/tags/{quote(tag, safe='')}"
+        release = _fresh_github_json(url, fetch)
+        if not isinstance(release, dict) or release.get("tag_name") != tag:
+            raise ValueError(f"{self.repo} did not return the release for {tag}")
+        return release
+
+    def _tagged_release(
+        self, version: str, fetch: Optional[Fetcher], force: bool
+    ) -> Optional[dict[str, Any]]:
+        tags = [version]
+        want = version.lstrip("v")
+        if want and want[0].isdigit():
+            tags += [f"firmware-{want}", f"v{want}"]
+        for tag in dict.fromkeys(tags):
+            try:
+                release = self._release_by_tag(tag, fetch)
+            except urllib.error.HTTPError as error:
+                if error.code != 404:
+                    raise
+                continue
+            if self._manifest_asset(release):
+                return release
+        # The published-tag endpoint does not expose drafts. A token holder
+        # can still name one through the release list.
+        if _github_token():
+            for release in self._releases(fetch, force):
+                if release.get("draft") and release["tag_name"] in tags:
+                    return release
         return None
+
+    @staticmethod
+    def _manifest_asset(
+        release: dict[str, Any], name: str = "firmware.json"
+    ) -> Optional[dict[str, Any]]:
+        return next((a for a in release.get("assets") or [] if a.get("name") == name), None)
+
+    @staticmethod
+    def _parse_manifest(text: str, name: str, tag: str) -> dict[str, Any]:
+        data = json.loads(text)
+        if not isinstance(data, dict) or not isinstance(data.get("builds"), list):
+            raise ValueError(f"{name} of release {tag} has no builds list")
+        return data
 
     def _manifest(
         self, release: dict[str, Any], fetch: Optional[Fetcher], force: bool
     ) -> dict[str, Any]:
         asset = self._manifest_asset(release)
+        tag = str(release.get("tag_name"))
         text = _fetch_cached(
             _github_asset_url(release, asset),
-            cache_root() / "pages" / f"omnipython-{_safe(str(release.get('tag_name')))}.json",
+            cache_root() / "pages" / f"omnipython-{_safe(tag)}.json",
             PAGE_TTL_SEC,
             fetch,
             force,
         )
-        data = json.loads(text)
-        if not isinstance(data, dict) or not isinstance(data.get("builds"), list):
-            raise ValueError(f"firmware.json of release {release.get('tag_name')} has no builds list")
-        return data
+        return self._parse_manifest(text, "firmware.json", tag)
 
     def boards(self, *, fetch: Optional[Fetcher] = None, force: bool = False) -> list[dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
         for rel in self._releases(fetch, force)[:RELEASES_SCANNED]:
-            manifest = self._manifest(rel, fetch, force)
-            for b in manifest["builds"]:
-                entry = self._board(b)
-                if entry:
-                    # Keep the newest board details, but accept older filenames too.
-                    board = out.setdefault(entry["board"], entry)
-                    board.setdefault("asset_names", []).extend(self._asset_names(b, manifest))
-                    aliases = board.setdefault("asset_aliases", [])
-                    for file in b.get("files") or []:
-                        if file.get("role") in ("flash", "uf2") and file.get("name"):
-                            suffix = Path(file["name"]).suffix
-                            for alias in b.get("asset_aliases") or []:
-                                aliases.extend((alias, alias + suffix))
+            self._add_boards(out, self._manifest(rel, fetch, force))
         return list(out.values())
+
+    def _add_boards(self, out: dict[str, dict[str, Any]], manifest: dict[str, Any]) -> None:
+        for b in manifest["builds"]:
+            entry = self._board(b)
+            if entry:
+                # Keep the newest board details, but accept older filenames too.
+                board = out.setdefault(entry["board"], entry)
+                board.setdefault("asset_names", []).extend(self._asset_names(b, manifest))
+                aliases = board.setdefault("asset_aliases", [])
+                for file in b.get("files") or []:
+                    if file.get("role") in ("flash", "uf2") and file.get("name"):
+                        suffix = Path(file["name"]).suffix
+                        for alias in b.get("asset_aliases") or []:
+                            aliases.extend((alias, alias + suffix))
 
     @staticmethod
     def _asset_names(build: dict[str, Any], manifest: dict[str, Any]) -> list[str]:
@@ -507,49 +558,63 @@ class OmnipythonBuilds(FirmwareSource):
         out: list[dict[str, Any]] = []
         for rel in self._releases(fetch, force)[:RELEASES_SCANNED]:
             manifest = self._manifest(rel, fetch, force)
-            build = next((b for b in manifest["builds"] if b.get("id") == board["board"]), None)
-            if build is None:
+            out.extend(self._release_files(board, rel, manifest))
+        return out
+
+    def _release_files(
+        self, board: dict[str, Any], rel: dict[str, Any], manifest: dict[str, Any], *, nightly: bool = False
+    ) -> list[dict[str, Any]]:
+        out = []
+        build = next((b for b in manifest["builds"] if b.get("id") == board["board"]), None)
+        if build is None:
+            return []
+        tag = str(rel.get("tag_name") or manifest.get("tag") or "")
+        by_name = {a.get("name"): a for a in rel.get("assets") or []}
+        channel = "preview" if manifest.get("preview") or rel.get("prerelease") else "release"
+        release_name = str(rel.get("name") or tag)
+        date = re.sub(r"\D", "", str(manifest.get("built") or ""))[:12]
+        for f in build.get("files") or []:
+            role, name = f.get("role"), str(f.get("name") or "")
+            dfu = board["port"] == "stm32"
+            if role not in (("flash", "wifi", "romfs") if dfu else ("flash", "app", "uf2")):
                 continue
-            tag = str(rel.get("tag_name") or manifest.get("tag") or "")
-            by_name = {a.get("name"): a for a in rel.get("assets") or []}
-            channel = "preview" if manifest.get("preview") or rel.get("prerelease") else "release"
-            release_name = str(rel.get("name") or tag)
-            date = re.sub(r"\D", "", str(manifest.get("built") or ""))[:12]
-            for f in build.get("files") or []:
-                role, name = f.get("role"), str(f.get("name") or "")
-                dfu = board["port"] == "stm32"
-                if role not in (("flash", "wifi", "romfs") if dfu else ("flash", "app", "uf2")):
-                    continue
-                asset = by_name.get(name)
-                if asset is None:
-                    raise RuntimeError(
-                        f"release {tag} lists {name} for {board['board']} but has no such file"
-                    )
-                offset = ""
-                if dfu:
-                    # The file's name carries where it goes: ``...firmware0-at-0x08040000.bin``.
-                    at = re.search(r"-at-(0x[0-9a-fA-F]+)\.\w+$", name)
-                    offset = normalize_flash_offset(at.group(1)) if at else ""
-                if board["port"] == "esp32":
-                    if role == "flash":
-                        offset = board["flash_offset"]
-                    elif role == "app":
-                        offset = normalize_flash_offset(build.get("app_offset") or "0x10000")
-                out.append(
-                    {
-                        "name": name,
-                        "version": tag,
-                        "date": date,
-                        "url": _github_asset_url(rel, asset),
-                        "kind": "dfu" if dfu else ("app-bin" if role == "app" else artifact_kind(name)),
-                        "role": role,
-                        "variant": "",
-                        "channel": channel,
-                        "offset": offset,
-                        "sha256": str(f.get("sha256") or ""),
-                        "release": release_name,
-                    }
+            if nightly and role == "app":
+                continue
+            asset = by_name.get(name)
+            if asset is None:
+                raise RuntimeError(
+                    f"release {tag} lists {name} for {board['board']} but has no such file"
                 )
+            offset = ""
+            if dfu:
+                # The file's name carries where it goes: ``...firmware0-at-0x08040000.bin``.
+                at = re.search(r"-at-(0x[0-9a-fA-F]+)\.\w+$", name)
+                offset = normalize_flash_offset(at.group(1)) if at else ""
+            if board["port"] == "esp32":
+                if role == "flash":
+                    offset = board["flash_offset"]
+                elif role == "app":
+                    offset = normalize_flash_offset(build.get("app_offset") or "0x10000")
+            if nightly and (
+                not re.fullmatch(r"[A-Za-z0-9_.-]+", name)
+                or name in (".", "..")
+            ):
+                raise RuntimeError(f"nightly lists an invalid filename: {name!r}")
+            out.append(
+                {
+                    "name": name,
+                    "version": tag,
+                    "date": date,
+                    "url": asset["url"] if nightly else _github_asset_url(rel, asset),
+                    "kind": "dfu" if dfu else ("app-bin" if role == "app" else artifact_kind(name)),
+                    "role": role,
+                    "variant": "",
+                    "channel": channel,
+                    "offset": offset,
+                    "sha256": str(f.get("sha256") or ""),
+                    "release": release_name,
+                }
+            )
         return out
 
 
@@ -973,8 +1038,14 @@ def downloads_by_variant(
     entry: dict[str, Any], *, fetch: Optional[Fetcher] = None, force: bool = False
 ) -> dict[str, list[dict[str, Any]]]:
     """Flashable files grouped by variant (``""`` is the default build)."""
+    return _group_downloads(entry, board_files(entry, fetch=fetch, force=force))
+
+
+def _group_downloads(
+    entry: dict[str, Any], files: list[dict[str, Any]]
+) -> dict[str, list[dict[str, Any]]]:
     out: dict[str, list[dict[str, Any]]] = {}
-    for f in flashable_files(entry, board_files(entry, fetch=fetch, force=force)):
+    for f in flashable_files(entry, files):
         out.setdefault(f["variant"], []).append(
             {
                 "version": f["version"],
@@ -1213,6 +1284,12 @@ def infer_flash_port(artifact: str) -> Optional[str]:
         if not path.is_file():
             return None
         in_cache = path.parent == (CACHE_ROOT / "files").resolve()
+        if (
+            path.parent.parent.parent == (CACHE_ROOT / "nightly").resolve()
+            and path.parent.parent.name.isdecimal()
+            and path.parent.name in FLASHERS
+        ):
+            return path.parent.name
     except (OSError, RuntimeError):
         return None
     if in_cache:
@@ -1295,20 +1372,34 @@ def _download_checked(
     progress: Optional[Callable[[int, int], None]] = None,
     on_url: Optional[Callable[[str], None]] = None,
     force: bool = False,
+    dest_dir: Optional[Path] = None,
 ) -> tuple[Path, bool]:
-    cached = not force and cached_file(url, name=name).is_file()
+    dest = cached_file(url, dest_dir, name)
+    cached = not force and dest.is_file() and bool(dest.stat().st_size)
     if on_url and not cached:
         on_url(url)
-    path = download_file(url, progress=progress, force=force, name=name)
-    if expected:
-        actual = _sha256(path)
-        if actual != expected:
-            if not cached:
-                path.unlink()
-            raise RuntimeError(
-                f"{path.name} has sha256 {actual}, but the release lists {expected}"
-                + (f"; the copy in {path.parent} is not the published file, run again with --force" if cached else "")
-            )
+    staging = nullcontext(dest_dir)
+    if dest_dir is not None and not cached:
+        # Publish only verified bytes in a nightly's own cache directory.
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        staging = TemporaryDirectory(dir=dest_dir)
+    with staging as directory:
+        path = download_file(
+            url, dest_dir=Path(directory) if directory is not None else None,
+            progress=progress, force=force, name=name,
+        )
+        if expected:
+            actual = _sha256(path)
+            if actual != expected:
+                if not cached:
+                    path.unlink()
+                raise RuntimeError(
+                    f"{path.name} has sha256 {actual}, but the release lists {expected}"
+                    + (f"; the copy in {path.parent} is not the published file, run again with --force" if cached else "")
+                )
+        if dest_dir is not None and path != dest:
+            path.replace(dest)
+            path = dest
     return path, cached
 
 
@@ -1369,11 +1460,112 @@ def download_stock_romfs(
     raise RuntimeError("No stable OmniPython release carries a stock ROMFS image. Use --preview to look for a pre-release.")
 
 
+def _nightly_release(
+    source: OmnipythonBuilds, fetch: Optional[Fetcher]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    release = source._release_by_tag("nightly", fetch)
+    asset = source._manifest_asset(release, NIGHTLY_MANIFEST)
+    if release.get("draft") or not release.get("prerelease") or not asset:
+        raise RuntimeError(f"the OmniPython nightly has no published {NIGHTLY_MANIFEST}")
+    return release, asset
+
+
+def _nightly_build(
+    source: OmnipythonBuilds, manifest: dict[str, Any], board: str, variant: str, interpreter: str
+) -> tuple[dict[str, Any], str]:
+    matches = []
+    for build in manifest["builds"]:
+        entry = source._board(build)
+        if not entry or entry["port"] not in FLASHERS or (interpreter and entry["interpreter"] != interpreter):
+            continue
+        build_variant = entry["build_variant"].casefold()
+        if variant and build_variant != variant.casefold():
+            continue
+        file = next((
+            f["name"] for f in build.get("files") or []
+            if f.get("role") in ("flash", "uf2") and f.get("name") == board
+        ), "")
+        if file or board.casefold() == entry["board"].casefold() or (
+            board.casefold() == entry["build_board"].casefold() and build_variant == variant.casefold()
+        ):
+            matches.append((entry, file))
+    if len(matches) == 1:
+        return matches[0]
+    asked = f"{board} --variant {variant}" if variant else board
+    if not matches:
+        raise RuntimeError(f"no exact build for {asked} in the OmniPython nightly; give the build id or board and variant")
+    raise RuntimeError(f"{asked} names several nightly builds: {', '.join(e['board'] for e, _ in matches)}")
+
+
+def _download_nightly(
+    source: OmnipythonBuilds,
+    board: str,
+    variant: str,
+    interpreter: str,
+    uf2: bool,
+    fetch: Optional[Fetcher],
+    **download_kw: Any,
+) -> dict[str, Any]:
+    # The publishing job replaces the release behind a moving tag. Use asset
+    # IDs for both requests and check the release and tag again before returning.
+    for attempt in range(2):
+        try:
+            release, asset = _nightly_release(source, fetch)
+            asset_id = asset.get("id")
+            commit = str(release.get("target_commitish") or "")
+            if not (type(asset_id) is int and re.fullmatch(r"[0-9a-f]{40}", commit)):
+                raise RuntimeError("the OmniPython nightly has no manifest asset ID or build commit")
+            text = (fetch or default_fetch)(asset["url"], 30.0)
+            digest = asset.get("digest")
+            if digest and digest != "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest():
+                raise RuntimeError(f"the OmniPython {NIGHTLY_MANIFEST} failed its release checksum")
+            manifest = source._parse_manifest(text, NIGHTLY_MANIFEST, "nightly")
+            built = manifest.get("built")
+            if not isinstance(built, str) or not re.match(r"^\d{4}-\d{2}-\d{2}T", built):
+                raise RuntimeError(f"the OmniPython {NIGHTLY_MANIFEST} does not name its build date")
+            entry, file = _nightly_build(source, manifest, board, variant, interpreter)
+            files = flashable_files(entry, source._release_files(entry, release, manifest, nightly=True))
+            if file:
+                chosen = next((f for f in files if f["name"] == file and (not uf2 or f["kind"] == "uf2")), None)
+                if chosen is None:
+                    raise RuntimeError(f"nightly asset {file} does not match the requested format")
+            else:
+                chosen = pick_download(
+                    entry, version="nightly", uf2=uf2, by_variant=_group_downloads(entry, files),
+                )
+            if entry["port"] == "stm32":
+                if {f["role"] for f in files} != set(_DFU_ROLE_ORDER):
+                    raise RuntimeError(f"the OmniPython nightly is missing DFU parts for {entry['board']}")
+                checked = files
+            else:
+                checked = [chosen]
+            for f in checked:
+                if not re.fullmatch(r"[0-9a-f]{64}", f["sha256"]):
+                    raise RuntimeError(f"nightly lists no valid sha256 for {f['name']}")
+            dest = cache_root() / "nightly" / str(asset_id) / entry["port"]
+            result = _save_download(entry, chosen, files, entry["build_variant"], dest_dir=dest, **download_kw)
+            current, current_asset = _nightly_release(source, fetch)
+            ref = _fresh_github_json(f"{source.api}/repos/{source.repo}/git/ref/tags/nightly", fetch)["object"]
+            if (
+                current.get("id") == release.get("id")
+                and current_asset.get("id") == asset_id
+                and current.get("target_commitish") == ref.get("sha") == commit
+            ):
+                return dict(result, built=built, commit=commit, channel="nightly")
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+            if attempt == 1:
+                raise RuntimeError("the OmniPython nightly or one of its assets is unavailable; try again later") from error
+    raise RuntimeError("the OmniPython nightly changed during the download; try again")
+
+
 def download_board(
     board: str,
     *,
     version: Optional[str] = None,
     preview: bool = False,
+    nightly: bool = False,
     mp_variant: str = "",
     uf2: bool = False,
     fetch: Optional[Fetcher] = None,
@@ -1390,26 +1582,75 @@ def download_board(
     whose source publishes a sha256 is checked against it, and a mismatch is
     an error.
     """
-    if catalog is None:
+    if nightly:
+        if version or preview:
+            raise ValueError("--nightly cannot be combined with --version or --preview")
+        if source and source != OmnipythonBuilds.key:
+            raise ValueError("--nightly requires --source omnipython")
+        return _download_nightly(
+            _source_named(OmnipythonBuilds.name), board, mp_variant, interpreter, uf2, fetch,
+            progress=progress, on_url=on_url, force=force,
+        )
+
+    sources = sources_for(source) or configured_sources()
+    omni = next((s for s in sources if isinstance(s, OmnipythonBuilds)), None)
+    release = None
+    if version and omni:
+        if version.lower() == "nightly":
+            raise ValueError("use --nightly to download the rolling OmniPython nightly")
+        if catalog is None:
+            release = omni._tagged_release(version, fetch, force)
+    if release is not None:
+        manifest = omni._manifest(release, fetch, force)
+        boards: dict[str, dict[str, Any]] = {}
+        omni._add_boards(boards, manifest)
+        catalog = [b for b in boards.values() if b["port"] in FLASHERS]
+    elif catalog is None:
         catalog = load_catalog(fetch=fetch, force=force, source=source)
+
     entry, mp_variant = resolve_build(board, mp_variant, catalog, interpreter=interpreter)
     if not entry:
+        if release is not None:
+            raise RuntimeError(f"{board} {mp_variant} is not in release {release['tag_name']}")
         raise _not_in_catalog(board, source, catalog, mp_variant, interpreter)
-    by_variant = downloads_by_variant(entry, fetch=fetch, force=force)
+    if release is not None:
+        if mp_variant.casefold() == entry["build_variant"].casefold():
+            mp_variant = ""
+        by_variant = _group_downloads(entry, omni._release_files(entry, release, manifest))
+    else:
+        by_variant = downloads_by_variant(entry, fetch=fetch, force=force)
     chosen = pick_download(
-        entry, version=version, preview=preview, mp_variant=mp_variant, fetch=fetch, uf2=uf2,
+        entry, version=version, preview=preview, mp_variant=mp_variant, uf2=uf2,
         by_variant=by_variant,
     )
+    return _save_download(
+        entry, chosen, by_variant[mp_variant], mp_variant, progress=progress, on_url=on_url, force=force,
+    )
+
+
+def _save_download(
+    entry: dict[str, Any],
+    chosen: dict[str, Any],
+    files: list[dict[str, Any]],
+    mp_variant: str,
+    *,
+    progress: Optional[Callable[[int, int], None]] = None,
+    on_url: Optional[Callable[[str], None]] = None,
+    force: bool = False,
+    dest_dir: Optional[Path] = None,
+) -> dict[str, Any]:
     if entry["port"] == "stm32":
         parts = [
-            d for d in by_variant[mp_variant or ""]
+            d for d in files
             if d["kind"] == "dfu" and d["version"] == chosen["version"]
         ]
-        return download_parts(entry, chosen, parts, mp_variant, progress=progress, on_url=on_url, force=force)
+        return download_parts(
+            entry, chosen, parts, mp_variant, progress=progress, on_url=on_url, force=force, dest_dir=dest_dir,
+        )
     expected = chosen.get("sha256") or ""
     path, cached = _download_checked(
         chosen["url"], chosen["name"], expected,
-        progress=progress, on_url=on_url, force=force,
+        progress=progress, on_url=on_url, force=force, dest_dir=dest_dir,
     )
     st = path.stat()
     out: dict[str, Any] = {
@@ -1457,6 +1698,7 @@ def download_parts(
     progress: Optional[Callable[[int, int], None]] = None,
     on_url: Optional[Callable[[str], None]] = None,
     force: bool = False,
+    dest_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Download every file of a board that is flashed as several (a Giga's two firmwares and its ROMFS).
 
@@ -1469,19 +1711,12 @@ def download_parts(
     done: list[dict[str, Any]] = []
     cached_all = True
     for part in sorted(parts, key=lambda d: _DFU_ROLE_ORDER.index(d["role"]) if d["role"] in _DFU_ROLE_ORDER else 9):
-        cached = not force and cached_file(part["url"], name=part["name"]).is_file()
+        path, cached = _download_checked(
+            part["url"], part["name"], part.get("sha256") or "",
+            progress=progress, on_url=on_url, force=force, dest_dir=dest_dir,
+        )
+        actual = part.get("sha256") or _sha256(path)
         cached_all = cached_all and cached
-        if on_url and not cached:
-            on_url(part["url"])
-        path = download_file(part["url"], progress=progress, force=force, name=part["name"])
-        actual = _sha256(path)
-        if part.get("sha256") and actual != part["sha256"]:
-            if not cached:
-                path.unlink()
-            raise RuntimeError(
-                f"{path.name} has sha256 {actual}, but the release lists {part['sha256']}"
-                + (f"; the copy in {path.parent} is not the published file, run again with --force" if cached else "")
-            )
         done.append(
             {
                 "role": part["role"],

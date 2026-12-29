@@ -54,7 +54,9 @@ whole-flash image, `app` the app-only image, `uf2` for RP2), a name, a size and
 a sha256. The manifest's `preview` flag or GitHub's pre-release flag marks a
 preview. The catalog identifies each set by its release tag. For a
 `firmware-<version>` tag, `--version` also accepts the version without
-the prefix.
+the prefix. An explicit published tag is looked up directly, so both board
+selection and the download use that release's manifest. The recent catalog can
+still offer versions when a tag is unavailable.
 
 For `download` and `download-list`, mcuctl matches `--board` against the build
 id first, then the image names in the manifests, then the board labels. It
@@ -70,6 +72,13 @@ storage. The release list and each manifest are cached for an hour, the same as 
 micropython.org page. A release with no manifest is skipped; if none has one, or a
 file the manifest lists isn't on the release, or a download doesn't match its
 sha256, the command stops and says which.
+
+The rolling OmniPython nightly has its own manifest, `nightly-firmware.json`,
+at the `nightly` release. Only `download --nightly` reads it. mcuctl fetches
+release metadata afresh and uses GitHub's asset IDs to read the manifest and
+images from that build. It verifies SHA-256 before placing images in a cache
+directory keyed to the manifest asset ID. It checks the release and the tag
+again before returning the image path.
 
 ## Check it still holds
 
