@@ -18,10 +18,12 @@ import sys
 import tarfile
 import tempfile
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
 import zlib
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Optional
 from unittest import mock
@@ -274,6 +276,16 @@ class EmuFat32Tests(unittest.TestCase):
 
 
 class EmuDetectTests(unittest.TestCase):
+    def test_detects_browser_display_in_source_and_bytecode(self):
+        for name in ("HttpDisplay", "RemoteDisplay"):
+            with self.subTest(name=name):
+                source = emu_detect.DetectedConfig("fw.bin", "esp32p4", 0x2000, False, 8 << 20)
+                bytecode = emu_detect.DetectedConfig("fw.bin", "esp32p4", 0x2000, False, 8 << 20)
+                emu_detect.scan_python_sources({"/board_config.py": f"display_drv = {name}(480, 320)"}, source)
+                emu_detect._scan_mpy_bytes("/board_config.mpy", name.encode(), bytecode)
+                self.assertEqual(source.display_kind, "remote")
+                self.assertEqual(bytecode.display_kind, "remote")
+
     def test_detects_all_supported_chips_raw_and_padded(self):
         chip_ids = {v: k for k, v in firmware._MCU_BY_IMAGE_CHIP_ID.items()}
         with tempfile.TemporaryDirectory() as td:
@@ -417,6 +429,31 @@ class EmuDetectTests(unittest.TestCase):
 
 
 class EmuDisplayTests(unittest.TestCase):
+    def test_mirror_uses_the_display_module_available_in_firmware(self):
+        for name in ("httpdisplay", "remotedisplay"):
+            with self.subTest(name=name):
+                package = types.ModuleType("displaydev")
+                package.__path__ = []
+                config = types.ModuleType("board_config")
+                config.display_drv = object()
+                display = types.ModuleType(f"displaydev.{name}")
+                display.mirror = mock.Mock()
+                transport = mock.Mock()
+
+                def execute(source):
+                    with redirect_stdout(io.StringIO()) as output:
+                        exec(source, {})
+                    return output.getvalue().encode()
+
+                transport.exec.side_effect = execute
+                with (
+                    mock.patch("mcuctl.rawpaste.open_serial_transport", return_value=transport),
+                    mock.patch.dict(sys.modules, {"board_config": config, "displaydev": package, display.__name__: display}),
+                ):
+                    result = emu_display.trigger_remote_mirror(1234)
+                self.assertEqual(result, {"ok": True, "output": "MIRROR_OK"})
+                display.mirror.assert_called_once_with(config.display_drv, port=80, password=None, advertise=False)
+
     def test_png_encoder_and_color_conversions(self):
         # 2x2 RGB image
         rgb = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])

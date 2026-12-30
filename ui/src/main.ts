@@ -63,15 +63,20 @@ repl.onOutput((bytes) => plotter.feed(bytes));
 plotToggle.addEventListener("click", () => plotter.toggle());
 plotter.restore();
 
+// The REPL can be connected to firmware from before OmniPython 0.11.
 const MIRROR_SNIPPET = [
-  "import board_config, displaydev.remotedisplay as _rd",
+  "import board_config",
+  "try:",
+  "    from displaydev.httpdisplay import mirror",
+  "except ImportError:",
+  "    from displaydev.remotedisplay import mirror",
   "_d = getattr(board_config, 'display_drv', None)",
   "if _d is None:",
   "    raise RuntimeError('board_config has no display_drv')",
   "try:",
-  "    _rd.mirror(_d, port=80, password=None, advertise=False)",
+  "    mirror(_d, port=80, password=None, advertise=False)",
   "except TypeError:",
-  "    _rd.mirror(_d)",
+  "    mirror(_d)",
   "print('MIRROR_OK')",
 ].join("\n");
 
@@ -83,10 +88,10 @@ async function mirrorConnectedBoard(force = false): Promise<void> {
   try {
     const res: { output?: string } = await rpc.call("exec", { code: MIRROR_SNIPPET, follow: true });
     if (String(res.output || "").includes("MIRROR_OK")) {
-      toast("RemoteDisplay mirror started on /display/");
+      toast("HttpDisplay mirror started on /display/");
     }
   } catch (e: any) {
-    toast(`RemoteDisplay mirror failed: ${e?.message || e}`, "warning");
+    toast(`HttpDisplay mirror failed: ${e?.message || e}`, "warning");
   }
 }
 

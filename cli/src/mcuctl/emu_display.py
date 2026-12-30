@@ -12,10 +12,10 @@ and the ``mcuctl`` browser UI:
    hand-framed protobuf co-simulation socket to receive live MIPI-DSI frames
    (ESP32-P4) and SPI/QSPI LCD writes (ST7789/ILI9341/QSPI panels) and encodes
    them to PNG using only the Python standard library.
-2. **RemoteDisplay proxy (``/remote/``)**: detects and proxies the firmware's
+2. **HttpDisplay proxy (``/remote/``)**: detects and proxies the firmware's
    own HTTP/WebSocket ``/display/`` server (including touch/mouse/keyboard).
-3. **Optional ``remotedisplay.mirror()`` trigger**: activates OmniPython's
-   ``displaydev.remotedisplay.mirror()`` over the UART socket for framebuffer
+3. **Optional ``httpdisplay.mirror()`` trigger**: activates OmniPython's
+   ``displaydev.httpdisplay.mirror()`` over the UART socket for framebuffer
    panels (such as parallel RGB displays) that have no hardware cosim sink.
 4. **WASM engine host (Windows / ``--engine wasm``)**: serves the downloaded
    ``esp-emu`` WebAssembly bundle, connects it to ``esp-emu-relay``, and
@@ -680,7 +680,7 @@ class StdioConsole:
 
 
 # ---------------------------------------------------------------------------
-# Control channel helper + RemoteDisplay probe / mirror helper
+# Control channel helper + HttpDisplay probe / mirror helper
 # ---------------------------------------------------------------------------
 
 def send_control(control_port: int, command: str, timeout: float = 5.0) -> str:
@@ -725,7 +725,7 @@ def probe_remote_display(http_port: int, timeout: float = 0.5) -> bool:
 
 
 def trigger_remote_mirror(uart_port: int) -> dict[str, Any]:
-    """Start ``displaydev.remotedisplay.mirror()`` on a running MicroPython board over UART."""
+    """Start ``displaydev.httpdisplay.mirror()`` on a running MicroPython board over UART."""
     if not uart_port:
         return {"ok": False, "error": "no UART TCP port available"}
     from . import rawpaste
@@ -737,15 +737,20 @@ def trigger_remote_mirror(uart_port: int) -> dict[str, Any]:
         )
         tr.use_raw_paste = False
         tr.enter_raw_repl(soft_reset=False, timeout_overall=10)
+        # The guest may be running a firmware release from before OmniPython 0.11.
         out = tr.exec(
-            "import board_config, displaydev.remotedisplay as _rd\n"
+            "import board_config\n"
+            "try:\n"
+            "    from displaydev.httpdisplay import mirror\n"
+            "except ImportError:\n"
+            "    from displaydev.remotedisplay import mirror\n"
             "_d = getattr(board_config, 'display_drv', None)\n"
             "if _d is None:\n"
             "    raise RuntimeError('board_config has no display_drv')\n"
             "try:\n"
-            "    _rd.mirror(_d, port=80, password=None, advertise=False)\n"
+            "    mirror(_d, port=80, password=None, advertise=False)\n"
             "except TypeError:\n"
-            "    _rd.mirror(_d)\n"
+            "    mirror(_d)\n"
             "print('MIRROR_OK')\n"
         )
         tr.exit_raw_repl()
@@ -770,7 +775,7 @@ def _png_dimensions(png_bytes: bytes) -> tuple[int, int]:
 
 
 # ---------------------------------------------------------------------------
-# Display viewer HTML page (supports Native HW + RemoteDisplay + WASM engine)
+# Display viewer HTML page (supports Native HW + HttpDisplay + WASM engine)
 # ---------------------------------------------------------------------------
 
 _VIEWER_HTML = r"""<!doctype html>
@@ -821,7 +826,7 @@ _VIEWER_HTML = r"""<!doctype html>
     <option value="remote">Remote Display</option>
     <option value="hw">Hardware Capture</option>
   </select>
-  <button id="mirror-btn" title="Start displaydev.remotedisplay.mirror() on board">Mirror</button>
+  <button id="mirror-btn" title="Start displaydev.httpdisplay.mirror() on board">Mirror</button>
   <button id="shot-btn" title="Save current hardware frame as PNG">Screenshot</button>
   <button id="reset-btn" title="Hard reset emulated chip">Reset</button>
 </header>
@@ -894,7 +899,7 @@ $("shot-btn").addEventListener("click", () => {
 
 $("mirror-btn").addEventListener("click", async () => {
   $("mirror-btn").disabled = true;
-  statusText.textContent = "Starting remotedisplay.mirror()…";
+  statusText.textContent = "Starting httpdisplay.mirror()…";
   try {
     const r = await fetch("/api/mirror", { method: "POST" });
     const data = await r.json();
@@ -990,9 +995,9 @@ async function pollStatus() {
     const hw = st.hwFrame || {};
     const rem = st.remoteDisplay || {};
     if (rem.available && hw.available) {
-      statusText.textContent = `RemoteDisplay + HW (${hw.source} ${hw.width}x${hw.height})`;
+      statusText.textContent = `HttpDisplay + HW (${hw.source} ${hw.width}x${hw.height})`;
     } else if (rem.available) {
-      statusText.textContent = "RemoteDisplay live (/display/)";
+      statusText.textContent = "HttpDisplay live (/display/)";
     } else if (hw.available) {
       statusText.textContent = `Hardware capture (${hw.source} ${hw.width}x${hw.height} #${hw.seq})`;
     } else if (st.engine === "wasm") {

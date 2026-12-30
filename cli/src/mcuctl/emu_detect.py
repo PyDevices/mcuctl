@@ -742,7 +742,7 @@ def _scan_mpy_bytes(name: str, data: bytes, cfg: DetectedConfig) -> None:
             cfg.display_kind = "qspi"
         elif b"spibus" in low or b"fourwire" in low:
             cfg.display_kind = "spi"
-        elif b"remotedisplay" in low:
+        elif b"httpdisplay" in low or b"remotedisplay" in low:
             cfg.display_kind = "remote"
     if cfg.chip == "esp32p4" and not cfg.csi_sensor and (b"cameraif" in low or b"camera" in low):
         for sensor in CSI_SENSORS:
@@ -905,7 +905,7 @@ def scan_python_sources(sources: dict[str, str], cfg: DetectedConfig) -> None:
                         cfg.lcd_mosi = _int_const(_kwarg(node, "mosi"), env)
                     if dc is not None and cfg.lcd_dc is None:
                         cfg.lcd_dc = dc
-            elif short_low == "remotedisplay":
+            elif short_low in ("httpdisplay", "remotedisplay"):
                 if not cfg.display_kind:
                     cfg.display_kind = "remote"
             elif short_low in ("fbdisplay", "busdisplay", "lvgldisplay", "display"):
