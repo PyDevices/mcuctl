@@ -75,7 +75,7 @@ jobs:
 
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.tag }}
+          ref: ${{ github.ref }}
 
       - name: Confirm the tag matches the committed VERSION
         run: |

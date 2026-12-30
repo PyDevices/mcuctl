@@ -9,7 +9,7 @@
 # the VSIX), the same builds run from the release's tag and are attached to
 # the release, so one release carries the .whl, the .vsix and the desktop
 # installers together. To retry a release's attachment, run this workflow by
-# hand with that release's tag in release-ref.
+# hand with that release's tag selected in Run workflow and entered in release-ref.
 #
 # Windows cross-builds from Linux, the same way the app is built locally: a
 # Windows embeddable Python staged with mcuctl's Windows wheels, the web UI and
@@ -29,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       release-ref:
-        description: A release's vX.Y.Z tag, to build from it and attach the installers to it; empty builds the branch only
+        description: Select this same tag in Run workflow to attach installers. Leave empty to build only.
         default: ""
         type: string
 
@@ -48,7 +48,21 @@ env:
   WORKBENCH_REF: 9b8ed8adf56d6d03b1336771dd3eb953cb8065bb
 
 jobs:
+  require-release-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Match the dispatch ref to the requested release tag
+        if: github.event_name == 'workflow_dispatch' && inputs.release-ref != ''
+        run: |
+          if [[ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
+            echo "::error::Select the requested release tag in Run workflow and enter the same tag in the input."
+            exit 1
+          fi
+
   windows-installer:
+    needs: require-release-tag
     runs-on: ubuntu-latest
     # Room for a slow apt mirror on the run that fills the package cache.
     timeout-minutes: 60
@@ -57,7 +71,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ (env.RELEASE_TAG != '' && github.ref) || github.sha }}
 
       - name: Emulator runtime from Workbench
         uses: actions/checkout@v7
@@ -170,6 +184,7 @@ jobs:
           compression-level: 0
 
   linux-packages:
+    needs: require-release-tag
     # The oldest Ubuntu GitHub hosts: the packages need the glibc and WebKitGTK
     # they were built against, or newer.
     runs-on: ubuntu-22.04
@@ -178,7 +193,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ (env.RELEASE_TAG != '' && github.ref) || github.sha }}
 
       - name: Emulator runtime from Workbench
         uses: actions/checkout@v7
@@ -315,7 +330,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ (env.RELEASE_TAG != '' && github.ref) || github.sha }}
 
       - name: Confirm the tag matches the committed VERSION
         run: |
