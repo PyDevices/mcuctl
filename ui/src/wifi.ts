@@ -413,7 +413,7 @@ export function wifiAccessDialog(rpc: Rpc, device: string): Promise<string | nul
       writeBtn.hidden = true;
       diffView.hidden = true;
       let password: string | undefined;
-      if (action === "enable") {
+      if (action === "enable" && (pw1.value || pw2.value)) {
         if (pw1.value.length < MIN_NEW_PASSWORD || pw1.value.length > MAX_PASSWORD) {
           status.textContent = `Pick a password of ${MIN_NEW_PASSWORD} to ${MAX_PASSWORD} characters.`;
           pw1.focus();
@@ -433,11 +433,18 @@ export function wifiAccessDialog(rpc: Rpc, device: string): Promise<string | nul
           status.textContent = res.problems.join(" ");
           return;
         }
+        if (res.needs_password) {
+          status.textContent = "Enter a password twice, then show the change again.";
+          pw1.focus();
+          return;
+        }
         renderDiff(res.diff);
         pending = { action, password, sha256: res.sha256 };
         writeBtn.hidden = false;
         status.textContent =
-          (action === "enable"
+          (res.keeps_webrepl_cfg
+            ? "Using the existing WebREPL config. Enter its password when you connect. "
+            : action === "enable"
             ? "This is the change. The password shows as ***** here; the board gets the real one. "
             : "This is the change. ") + "Nothing is written until you say so.";
       } catch (e: any) {
@@ -489,7 +496,7 @@ export function wifiAccessDialog(rpc: Rpc, device: string): Promise<string | nul
         "p",
         { class: "mp-dialog-note" },
         "MicroPython: adds a marked block to the top of boot.py that joins Wi-Fi with the name and password " +
-          "in the board's settings.toml and starts WebREPL, and writes this password to webrepl_cfg.py. " +
+          "in the board's settings.toml and starts WebREPL. It asks for a new password when there is no WebREPL config. " +
           "CircuitPython: adds this web workflow password to the top of settings.toml, which already holds " +
           "CIRCUITPY_WIFI_SSID and CIRCUITPY_WIFI_PASSWORD. " +
           (overWifi ? "Connect over USB to enable it." : "")
