@@ -310,6 +310,7 @@ def _omip_land(
     # FAT can give the same path different spellings by case.
     reserved = {path.casefold() for path in protected}
     stage_paths: dict[str, str] = {}
+    recovering = False
     for dest in sorted(destinations | owner_records, key=lambda path: (path.casefold(), path)):
         part = dest + ".part"
         while True:
@@ -318,6 +319,9 @@ def _omip_land(
                 if not present(part):
                     break
                 if not is_dir(part):
+                    if not recovering:
+                        logs.append("Cleaning up temporary files from an interrupted install before retrying.")
+                        recovering = True
                     remove(part)
                     break
             part += ".part"
