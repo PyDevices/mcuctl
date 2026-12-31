@@ -16,10 +16,12 @@ import atexit
 import errno
 import hashlib
 import http.server
+import importlib.util
 import io
 import json
 import os
 import socket
+import sys
 import tempfile
 import threading
 import unittest
@@ -266,7 +268,11 @@ class Base(unittest.TestCase):
 
 
     def assert_interrupted_install_can_retry(self, channel: str, *, drive: bool = False):
-        files = {f"{name}.mpy": name.encode() * 3000 for name in "abc"}
+        files = {
+            "big/__init__.py": b"from .c import ready\n".ljust(3000),
+            "big/a.py": b"a = 1\n".ljust(3000),
+            "big/c.py": b"ready = True\n".ljust(3000),
+        }
         add_package(self.ours_root, channel, "big", files)
         self.board.space = 12000
         disconnected = False
@@ -276,7 +282,7 @@ class Base(unittest.TestCase):
 
         def check_link(path):
             nonlocal disconnected
-            if str(path).endswith("c.mpy.part"):
+            if str(path).endswith("c.py.part"):
                 disconnected = True
             if disconnected:
                 raise TransportError("unplugged")
@@ -310,7 +316,10 @@ class Base(unittest.TestCase):
             with self.assertRaisesRegex(TransportError, "unplugged"):
                 self.install_with_room("big", drive=drive)
 
-        self.assertEqual(self.on_board(), {f"/lib/{name}.mpy.part": files[f"{name}.mpy"] for name in "ab"})
+        self.assertEqual(self.on_board(), {
+            "/lib/big/__init__.py.part": files["big/__init__.py"],
+            "/lib/big/a.py.part": files["big/a.py"],
+        })
         # A disconnect later in the stage could also leave the package record.
         records = self.board_root / "lib" / omip.RECORDS
         records.mkdir(exist_ok=True)
@@ -323,7 +332,16 @@ class Base(unittest.TestCase):
         self.assertEqual(self.on_board(), {f"/lib/{path}": data for path, data in files.items()} | {
             "/lib/other.part": b"unrelated",
         })
-        self.assertEqual(self.records(), {"big": ["1.0", "/lib/a.mpy", "/lib/b.mpy", "/lib/c.mpy"]})
+        self.assertEqual(self.records(), {"big": ["1.0", *(f"/lib/{path}" for path in files)]})
+        spec = importlib.util.spec_from_file_location("_omip_retry_fixture", self.board_root / "lib/big/__init__.py")
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {spec.name: module}), mock.patch.object(sys, "dont_write_bytecode", True):
+            spec.loader.exec_module(module)
+            self.assertTrue(module.ready)
+
+        notice = "Cleaning up temporary files from an interrupted install before retrying."
+        self.assertEqual(result["output"].splitlines().count(notice), 1)
+        self.mod._notify.assert_any_call("omip_log", {"line": notice})
 
     def install_with_room(self, spec: str, *, drive: bool):
         if not drive:
@@ -1566,6 +1584,7 @@ class Progress(Base):
         sent = [c.args[1]["line"] for c in self.mod._notify.call_args_list if c.args[0] == "omip_log"]
         self.assertEqual(sent, result["output"].split("\n"))
         self.assertTrue(any(line.startswith("Copying: /lib/ourhelper.mpy") for line in sent))
+        self.assertNotIn("interrupted install", result["output"])
 
     def test_the_sidecar_client_passes_notes_on_while_it_waits(self):
         client = SidecarClient.__new__(SidecarClient)
