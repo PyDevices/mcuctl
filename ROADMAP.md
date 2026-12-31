@@ -23,3 +23,5 @@ if something is broken or missing for you, open an
   flows and links to Workbench for working with a board.
 - **Room for ROMFS on an ESP32.** Turn a spare OTA slot, or part of the
   filesystem, into a `romfs` partition, on firmware that supports ROMFS.
+- **Faster large package installs.** Batch small files over serial or run
+  `omip` on the board over Wi-Fi for packages with hundreds of files.
