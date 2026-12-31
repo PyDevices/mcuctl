@@ -18,7 +18,7 @@ export interface EmuInstanceInfo {
 
 /**
  * VS Code Webview panel showing an ESP32 hardware emulator's live display
- * (MIPI-DSI, SPI/QSPI LCD, HTTP RemoteDisplay / mirror, or WASM runner on Windows).
+ * (MIPI-DSI, SPI/QSPI LCD, HTTP HttpDisplay / mirror, or WASM runner on Windows).
  */
 export class EmuDisplayPanel {
   private readonly panels = new Map<string, vscode.WebviewPanel>();

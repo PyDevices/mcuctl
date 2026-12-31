@@ -3922,7 +3922,7 @@ def build_parser() -> argparse.ArgumentParser:
     ems.add_argument("--engine", choices=("auto", "native", "wasm"), default="auto", help="Execution engine")
     ems.add_argument("--sd-dir", dest="sd_dir", default="", help="Pack a directory into a FAT32 SD card image")
     ems.add_argument("--hosted-slave", dest="hosted_slave", default="", help="ESP32-C6/C5 ESP-Hosted slave .bin for P4")
-    ems.add_argument("--mirror", action="store_true", help="Start displaydev.remotedisplay.mirror() after boot")
+    ems.add_argument("--mirror", action="store_true", help="Mirror the display over HTTP after boot")
     ems.add_argument(
         "--open",
         dest="open_display",

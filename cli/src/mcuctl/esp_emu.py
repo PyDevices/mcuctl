@@ -1360,7 +1360,7 @@ def capture_screenshot(out_path: Path, name: str = "", timeout: float = 10.0) ->
             pass
         time.sleep(0.2)
 
-    # Fallback: read the live framebuffer via MicroPython if HTTP RemoteDisplay or FBDisplay is running
+    # Fallback: read the live framebuffer via MicroPython if HTTP HttpDisplay or FBDisplay is running
     uart_port = int(inst.get("uartPort") or 0)
     reason = "no serial port to read it through"
     if uart_port:
