@@ -71,7 +71,7 @@ class FolderBoard:
     def __init__(self, root: Path, mpy=6):
         self.root = root
         self.mpy = mpy
-        self.identity = ((1, 29, 0, ""), "MicroPython v1.29.0 on test", (1, 3, 5), (10, 18))
+        self.identity = ((1, 29, 0, ""), "3.4.0; MicroPython v1.29.0 on 2026-12-01", (1, 3, 5), (10, 18))
         # On CircuitPython: its major version, and whether the board has its
         # drive read-only, which leaves it to the computer.
         self.major = 11
@@ -1162,25 +1162,61 @@ class NativeBuilds(Base):
         ):
             with self.subTest(expected=expected, qstrs=qstrs):
                 self.assertEqual(omip._object_repr_from_ids(small, qstrs), expected)
-        for identity in (None, (), ((1, 29, 0, ""),), ((1, 28, 0, ""), "MicroPython v1.29.0 on test", (1, 3, 5), (10, 18)), ((1, 29, 0, ""), "other", (1, 3, 5), (10, 18))):
+        for identity in (None, (), ((1, 29, 0, ""),), ((1, 28, 0, ""), "3.4.0; MicroPython v1.29.0 on 2026-12-01", (1, 3, 5), (10, 18)), ((1, 29, 0, ""), "other", (1, 3, 5), (10, 18))):
             self.assertIsNone(omip._object_repr_from_identity(identity))
+
+    # sys.version as the boards and bin/micropython print it: Python's version, "; ", then the banner.
+    def test_release_identities_are_read_from_the_boards_tags(self):
+        tags = {"A": ((1, 3, 5), (10, 18)), "B": ((1, 5, 9), (11, 19)), "C": ((1, 3, 5), (22, 38))}
+        for version, banner in (
+            ((1, 29, 0, ""), "3.4.0; MicroPython v1.29.0 on 2026-12-01"),
+            ((1, 30, 0, ""), "3.4.0; MicroPython v1.30.0 on 2026-12-31"),
+            ((1, 30, 1, ""), "3.4.0; MicroPython v1.30.1 on 2027-01-10"),
+            ((1, 30, 0, "preview"), "3.4.0; MicroPython v1.30.0-preview.395.gced2dfa37c on 2026-12-31"),
+            ((1, 31, 0, ""), "3.4.0; MicroPython v1.31.0 on 2027-03-01"),
+        ):
+            for expected, (small, qstrs) in tags.items():
+                with self.subTest(banner=banner, expected=expected):
+                    self.assertEqual(omip._object_repr_from_identity((version, banner, small, qstrs)), expected)
+
+    def test_identities_that_are_not_stock_one_29_or_later_are_refused(self):
+        small, qstrs = (1, 3, 5), (10, 18)
+        for version, banner in (
+            ((1, 28, 0, ""), "3.4.0; MicroPython v1.28.0 on 2026-06-01"),
+            ((2, 0, 0, ""), "3.4.0; MicroPython v2.0.0 on 2027-06-01"),
+            ((1, 30, 0, ""), "3.4.0; MicroPython v1.29.0 on 2026-12-01"),
+            ((1, 30, 0, ""), "3.4.0; MicroPython v1.30.00 on 2026-12-31"),
+            ((1, 30, 0, ""), "3.4.0; Fork of MicroPython v1.30.0 on 2026-12-31"),
+            ((1, 30, 0, ""), "Fork of MicroPython v1.30.0 on 2026-12-31"),
+            ((1, 30, 0, ""), "3.4.0; CircuitPython v1.30.0 on 2026-12-31"),
+            ((1, 30, 0), "3.4.0; MicroPython v1.30.0 on 2026-12-31"),
+        ):
+            with self.subTest(banner=banner):
+                self.assertIsNone(omip._object_repr_from_identity((version, banner, small, qstrs)))
+
+    def test_final_release_identity_selects_a_build(self):
+        self.board.mpy = native_mpy("xtensawin")
+        self.board.identity = ((1, 30, 0, ""), "3.4.0; MicroPython v1.30.0 on 2026-12-31",
+                               (1, 3, 5), (186, 170))
+        self.session.omip_install(["gfx"])
+        self.assertEqual(self.on_board()["/lib/gfx/__init__.mpy"], b"xtensawin")
 
     def test_checked_preview_identity_selects_a_build(self):
         self.board.mpy = native_mpy("xtensawin")
-        self.board.identity = ((1, 30, 0, "preview"), "MicroPython v1.30.0-preview.478.g2c0bd59892 on board",
+        self.board.identity = ((1, 30, 0, "preview"), "3.4.0; MicroPython v1.30.0-preview.478.g2c0bd59892 on 2026-12-31",
                                (1, 3, 5), (186, 170))
         self.session.omip_install(["gfx"])
         self.assertEqual(self.on_board()["/lib/gfx/__init__.mpy"], b"xtensawin")
 
     def test_giga_representation_c_rejects_both_a_arm_fallbacks(self):
         self.board.mpy = native_mpy("armv7emdp")
-        self.board.identity = ((1, 29, 0, ""), "MicroPython v1.29.0 on Giga", (1, 3, 5), (22, 38))
+        self.board.identity = ((1, 29, 0, ""), "3.4.0; MicroPython v1.29.0 on 2026-12-01", (1, 3, 5), (22, 38))
         self.session.omip_install(["gfx"])
         self.assertEqual(self.on_board()["/lib/gfx/__init__.mpy"], b"python")
 
     def test_giga_representation_c_rejects_an_a_armv6m_only(self):
         self.board.mpy = native_mpy("armv7emdp")
-        self.board.identity = ((1, 29, 0, ""), "MicroPython v1.29.0 on Giga", (1, 3, 5), (22, 38))
+        self.board.identity = ((1, 29, 0, ""), "3.4.0; MicroPython v1.29.0 on 2026-12-01", (1, 3, 5), (22, 38))
         add_package(self.ours_root, "6", "gfx", {"gfx/__init__.mpy": b"python"},
                     native_v2={"6.3": {"armv6m": {"A": self.native["armv6m"]}}})
         self.session.omip_install(["gfx"])
@@ -1188,7 +1224,7 @@ class NativeBuilds(Base):
 
     def test_matching_c_build_wins_over_a_fallback(self):
         self.board.mpy = native_mpy("armv7emdp")
-        self.board.identity = ((1, 29, 0, ""), "MicroPython v1.29.0 on Giga", (1, 3, 5), (22, 38))
+        self.board.identity = ((1, 29, 0, ""), "3.4.0; MicroPython v1.29.0 on 2026-12-01", (1, 3, 5), (22, 38))
         add_package(self.ours_root, "6", "gfx", {"gfx/__init__.mpy": b"python"},
                     native_v2={"6.3": {"armv7emsp": {"C": self.native["armv7emsp"]},
                                          "armv6m": {"A": self.native["armv6m"]}}})
