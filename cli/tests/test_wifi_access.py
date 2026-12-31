@@ -718,24 +718,57 @@ class WifiAccessTests(unittest.TestCase):
         self.assertEqual(board.files, {"/boot.py": ORIGINAL_BOOT.encode()})
 
     def test_existing_webrepl_cfg_is_kept_byte_for_byte(self):
-        for password, base in ((None, b""), ("p4wifi", b'BASE = "http://example.test/wr/"')):
-            with self.subTest(password_given=bool(password)):
-                board = FakeBoard()
-                theirs = b'PASS = "theirs1"\r\n' + base
-                board.files["/webrepl_cfg.py"] = theirs
-                s = self.serial_session(board)
-                plan = s.wifi_access_plan("enable", password)
-                self.assertFalse(plan.get("needs_password"))
-                self.assertTrue(plan.get("keeps_webrepl_cfg"))
-                self.assertEqual(plan["paths"], ["/boot.py"])
-                self.assertNotIn("theirs1", json.dumps(plan))
-                s.wifi_access_apply("enable", password, plan["sha256"])
-                self.assertIn(b"mcuctl wifi-access", board.files["/boot.py"])
-                self.assertEqual(board.files["/webrepl_cfg.py"], theirs)
-                self.assertNotIn("/webrepl_cfg.py.mcuctl-orig", board.files)
-                plan = s.wifi_access_plan("disable")
-                s.wifi_access_apply("disable", None, plan["sha256"])
-                self.assertEqual(board.files, {"/boot.py": ORIGINAL_BOOT.encode(), "/webrepl_cfg.py": theirs})
+        board = FakeBoard()
+        theirs = b'PASS = "theirs1"\r\nBASE = "http://example.test/wr/"'
+        board.files["/webrepl_cfg.py"] = theirs
+        s = self.serial_session(board)
+        plan = s.wifi_access_plan("enable")
+        self.assertFalse(plan.get("needs_password"))
+        self.assertTrue(plan.get("keeps_webrepl_cfg"))
+        self.assertEqual(plan["paths"], ["/boot.py"])
+        self.assertNotIn("theirs1", json.dumps(plan))
+        s.wifi_access_apply("enable", None, plan["sha256"])
+        self.assertIn(b"mcuctl wifi-access", board.files["/boot.py"])
+        self.assertEqual(board.files["/webrepl_cfg.py"], theirs)
+        self.assertNotIn("/webrepl_cfg.py.mcuctl-orig", board.files)
+        plan = s.wifi_access_plan("disable")
+        s.wifi_access_apply("disable", None, plan["sha256"])
+        self.assertEqual(board.files, {"/boot.py": ORIGINAL_BOOT.encode(), "/webrepl_cfg.py": theirs})
+
+    def test_cli_replaces_existing_webrepl_config_and_saves_the_password(self):
+        boot = wifiboard.render_block() + ORIGINAL_BOOT
+        for enabled, has_backup in ((False, False), (True, False), (True, True)):
+            with self.subTest(enabled=enabled, has_backup=has_backup):
+                board = FakeBoard(boot=boot if enabled else ORIGINAL_BOOT)
+                board.files["/webrepl_cfg.py"] = b'PASS = "theirs1"\n'
+                if has_backup:
+                    board.files["/webrepl_cfg.py.mcuctl-orig"] = b'PASS = "older"\n'
+                session = self.serial_session(board)
+                client = mock.Mock()
+                client.call.side_effect = lambda method, params, session=session: getattr(session, method)(**params)
+                ns = cli.build_parser().parse_args(["wifi", "enable", "-d", "COM4", "--yes", "--password", "p4wifi"])
+                output = io.StringIO()
+                with (
+                    mock.patch.object(cli, "get_client", return_value=(client, "rpc")),
+                    mock.patch.object(cli, "connect_device", return_value={"board": {"uid": "board1"}}),
+                    mock.patch.object(boards, "set_password") as save,
+                    mock.patch.object(boards, "record_connect"),
+                    contextlib.redirect_stdout(output),
+                ):
+                    cli.cmd_wifi_access(ns)
+                save.assert_called_once_with("board1", "p4wifi")
+                self.assertIn("Replacing your WebREPL config; the old one is not kept.", output.getvalue().splitlines())
+                self.assertIn('-PASS = "*****"', output.getvalue())
+                self.assertIn('+PASS = "(new)"', output.getvalue())
+                for secret in ("theirs1", "older", "p4wifi"):
+                    self.assertNotIn(secret, output.getvalue())
+                self.assertEqual(board.files, {
+                    "/boot.py": boot.encode(),
+                    "/webrepl_cfg.py": wifiboard.webrepl_cfg_text("p4wifi").encode(),
+                })
+                plan = session.wifi_access_plan("disable")
+                session.wifi_access_apply("disable", None, plan["sha256"])
+                self.assertEqual(board.files, {"/boot.py": ORIGINAL_BOOT.encode()})
 
     def test_cli_explains_how_to_save_the_existing_password(self):
         board = FakeBoard()
@@ -743,7 +776,7 @@ class WifiAccessTests(unittest.TestCase):
         session = self.serial_session(board)
         client = mock.Mock()
         client.call.side_effect = lambda method, params: getattr(session, method)(**params)
-        ns = cli.build_parser().parse_args(["wifi", "enable", "-d", "COM4", "--yes", "--password", "p4wifi"])
+        ns = cli.build_parser().parse_args(["wifi", "enable", "-d", "COM4", "--yes"])
         output = io.StringIO()
         with (
             mock.patch.object(cli, "get_client", return_value=(client, "rpc")),
@@ -943,7 +976,8 @@ class WifiAccessTests(unittest.TestCase):
 
     def test_the_current_block_is_not_written_a_second_time(self):
         board = FakeBoard(boot=wifiboard.render_block() + ORIGINAL_BOOT)
-        plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
+        board.files["/webrepl_cfg.py"] = wifiboard.webrepl_cfg_text("p4wifi").encode()
+        plan = self.serial_session(board).wifi_access_plan("enable")
         self.assertIn("already has mcuctl's Wi-Fi block", plan["problems"][0])
 
     # A board whose drive is /flash (STM32: the Arduino Giga R1)

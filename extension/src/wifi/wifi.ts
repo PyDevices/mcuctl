@@ -621,7 +621,18 @@ export async function wifiAccessCommand(
     () => bridge.request<Plan>("wifi_access_plan", { action, password })
   );
   let plan = await readPlan();
-  if (plan.needs_password) {
+  let setPassword = plan.needs_password;
+  if (plan.keeps_webrepl_cfg) {
+    const replace = "Set a new WebREPL password";
+    const choice = await vscode.window.showQuickPick(["Use the existing WebREPL config", replace], {
+      placeHolder: "Choose which WebREPL password the board should use",
+    });
+    if (!choice) {
+      return;
+    }
+    setPassword = choice === replace;
+  }
+  if (setPassword) {
     password = await vscode.window.showInputBox({
       title: "Enable Wi-Fi access: board password (1 of 2)",
       prompt:
@@ -649,7 +660,7 @@ export async function wifiAccessCommand(
     return;
   }
 
-  if (bootDocs) {
+  if (bootDocs && (plan.current_masked !== null || plan.proposed_masked !== null)) {
     const stamp = String(Date.now());
     const left = bootDocs.set(`before-${stamp}`, plan.current_masked ?? "");
     const right = bootDocs.set(`after-${stamp}`, plan.proposed_masked ?? "");

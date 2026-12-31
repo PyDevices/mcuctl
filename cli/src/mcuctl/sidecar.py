@@ -3219,7 +3219,18 @@ class Session:
         boot = self._read_text(t, boot_path)
         has_block = boot is not None and wifiboard.find_block(boot) is not None
         changes: list[dict[str, Any]] = []
-        if backup is not None:
+        if action == "enable" and password is not None:
+            try:
+                new_cfg = wifiboard.webrepl_cfg_text(password)
+            except ValueError as e:
+                raise RuntimeError(str(e)) from e
+            changes.append({"path": cfg_path, "old": cfg, "new": new_cfg, "context": 3})
+            if backup is not None:
+                changes.append({
+                    "path": backup_path, "old": backup, "new": None,
+                    "summary": f"Remove {backup_path}.",
+                })
+        elif backup is not None:
             if cfg is None or wifiboard.cfg_is_ours(cfg):
                 # Move the original back without writing a second copy of it.
                 changes.append({
@@ -3239,12 +3250,6 @@ class Session:
                 if not changes and not problems:
                     problems.append(f"{boot_path} already has mcuctl's Wi-Fi block, so there is nothing to enable.")
                 return changes
-            if cfg is None and backup is None:
-                try:
-                    new_cfg = wifiboard.webrepl_cfg_text(password)
-                except ValueError as e:
-                    raise RuntimeError(str(e)) from e
-                changes.append({"path": cfg_path, "old": None, "new": new_cfg, "context": 3})
             new_boot = (
                 wifiboard.replace_block(boot, settings_path) if has_block
                 else wifiboard.add_block(boot, settings_path)
@@ -3368,8 +3373,9 @@ class Session:
         paths: dict[str, str] = {} if circuitpython else self._mp_paths(t)
         cfg = None if circuitpython else self._read_text(t, paths["cfg"])
         backup = None if circuitpython else self._read_text(t, paths["backup"])
-        keeps_cfg = action == "enable" and (cfg is not None or backup is not None)
-        if action == "enable" and not password and not keeps_cfg:
+        has_cfg = cfg is not None or backup is not None
+        keeps_cfg = action == "enable" and password is None and has_cfg
+        if action == "enable" and password is None and not has_cfg:
             return {
                 "action": action,
                 "needs_password": True,
@@ -3391,6 +3397,8 @@ class Session:
                 wifiboard.unified_diff(shown(c["old"]), shown(c["new"]), c["path"], c["context"])
                 for c in changes
             )
+            if action == "enable" and password is not None and has_cfg:
+                diff = "Replacing your WebREPL config; the old one is not kept.\n" + diff
         primary = wifiboard.SETTINGS_PATH if circuitpython else paths["boot"]
         main = next((c for c in changes if c["path"] == primary), None)
         sha256 = {c["path"]: wifiboard.sha256_text(c["old"]) for c in changes}

@@ -80,8 +80,8 @@ keys instead of needing a library on a stock board.
 The password lives in `webrepl_cfg.py` because that is where `webrepl.start()`
 looks for it, which keeps it out of a file people paste into issues. A config
 created by mcuctl includes a `BASE` line that points the board's WebREPL page
-at Workbench. An existing config stays as written. The block
-runs inside a function so its names don't linger in `boot.py`'s namespace, and
+at Workbench. An existing config stays as written unless you set a new password.
+The block runs inside a function so its names don't linger in `boot.py`'s namespace, and
 gives up after 20 seconds (30 with `wifi_manager`) so a missing network never holds a boot forever.
 
 On CircuitPython the same job is a setting in `settings.toml`, which the firmware

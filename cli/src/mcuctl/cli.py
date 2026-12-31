@@ -2339,7 +2339,7 @@ def cmd_wifi_access(ns: argparse.Namespace) -> None:
             res = connect_device(client, ns.device, ns.baud)
         password = None
         if action == "enable":
-            password = getattr(ns, "password", None) or None
+            password = getattr(ns, "password", None)
         plan = client.call("wifi_access_plan", {"action": action, "password": password})
         if plan.get("needs_password"):
             # The board has no WebREPL password file to keep, so one is needed.
@@ -3579,7 +3579,7 @@ def build_parser() -> argparse.ArgumentParser:
         we = wsub.add_parser(name, parents=[device_opts], help=text)
         if name == "enable":
             we.add_argument("--ssid", help="CircuitPython with its USB drive mounted here: the Wi-Fi name (the password is asked for)")
-            we.add_argument("--password", help="Set a 4-9 character password for a new WebREPL config or the CircuitPython web workflow. Prompts when needed.")
+            we.add_argument("--password", help="4-9 characters for WebREPL or the CircuitPython web workflow. Replaces an existing WebREPL config.")
         we.add_argument("--yes", action="store_true", help="Write without asking")
         we.add_argument(
             "--now",
