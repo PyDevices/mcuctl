@@ -3224,7 +3224,8 @@ class Session:
                 new_cfg = wifiboard.webrepl_cfg_text(password)
             except ValueError as e:
                 raise RuntimeError(str(e)) from e
-            changes.append({"path": cfg_path, "old": cfg, "new": new_cfg, "context": 3})
+            if new_cfg != cfg:
+                changes.append({"path": cfg_path, "old": cfg, "new": new_cfg, "context": 3})
             if backup is not None:
                 changes.append({
                     "path": backup_path, "old": backup, "new": None,
