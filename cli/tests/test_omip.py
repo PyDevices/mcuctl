@@ -1165,6 +1165,40 @@ class NativeBuilds(Base):
         for identity in (None, (), ((1, 29, 0, ""),), ((1, 28, 0, ""), "MicroPython v1.29.0 on test", (1, 3, 5), (10, 18)), ((1, 29, 0, ""), "other", (1, 3, 5), (10, 18))):
             self.assertIsNone(omip._object_repr_from_identity(identity))
 
+    def test_release_identities_are_read_from_the_boards_tags(self):
+        tags = {"A": ((1, 3, 5), (10, 18)), "B": ((1, 5, 9), (11, 19)), "C": ((1, 3, 5), (22, 38))}
+        for version, banner in (
+            ((1, 29, 0, ""), "MicroPython v1.29.0 on 2026-10-01; Board with RP2350"),
+            ((1, 30, 0, ""), "MicroPython v1.30.0 on 2026-12-20; Waveshare RP2350B with RP2350"),
+            ((1, 30, 1, ""), "MicroPython v1.30.1 on 2027-01-10; Board with RP2350"),
+            ((1, 30, 0, "preview"), "MicroPython v1.30.0-preview.395.gced2dfa37c on 2026-11-01; Board"),
+            ((1, 31, 0, ""), "MicroPython v1.31.0 on 2027-03-01; Board"),
+        ):
+            for expected, (small, qstrs) in tags.items():
+                with self.subTest(banner=banner, expected=expected):
+                    self.assertEqual(omip._object_repr_from_identity((version, banner, small, qstrs)), expected)
+
+    def test_identities_that_are_not_stock_one_29_or_later_are_refused(self):
+        small, qstrs = (1, 3, 5), (10, 18)
+        for version, banner in (
+            ((1, 28, 0, ""), "MicroPython v1.28.0 on 2026-06-01; Board"),
+            ((2, 0, 0, ""), "MicroPython v2.0.0 on 2027-06-01; Board"),
+            ((1, 30, 0, ""), "MicroPython v1.29.0 on 2026-10-01; Board"),
+            ((1, 30, 0, ""), "MicroPython v1.30.00 on 2026-12-20; Board"),
+            ((1, 30, 0, ""), "Fork of MicroPython v1.30.0 on 2026-12-20; Board"),
+            ((1, 30, 0, ""), "CircuitPython 10.0.0 on 2026-12-20; Board"),
+            ((1, 30, 0), "MicroPython v1.30.0 on 2026-12-20; Board"),
+        ):
+            with self.subTest(banner=banner):
+                self.assertIsNone(omip._object_repr_from_identity((version, banner, small, qstrs)))
+
+    def test_final_release_identity_selects_a_build(self):
+        self.board.mpy = native_mpy("xtensawin")
+        self.board.identity = ((1, 30, 0, ""), "MicroPython v1.30.0 on 2026-12-20; board",
+                               (1, 3, 5), (186, 170))
+        self.session.omip_install(["gfx"])
+        self.assertEqual(self.on_board()["/lib/gfx/__init__.mpy"], b"xtensawin")
+
     def test_checked_preview_identity_selects_a_build(self):
         self.board.mpy = native_mpy("xtensawin")
         self.board.identity = ((1, 30, 0, "preview"), "MicroPython v1.30.0-preview.478.g2c0bd59892 on board",

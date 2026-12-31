@@ -356,20 +356,24 @@ def _object_repr_from_ids(small: tuple, qstrs: tuple) -> Optional[str]:
 
 
 def _object_repr_from_identity(identity: object) -> Optional[str]:
-    """Accept only the supported release and a complete object-tag probe."""
+    """Name the object representation of a stock MicroPython 1.29 or later, or None.
+
+    The board's own object tags (the ``id()`` of small integers and qstrs) say
+    which representation it runs, so a release needs no entry of its own: any
+    1.x release from 1.29, final or preview, whose banner agrees with its
+    version tuple is asked for them. A fork, an older release or a tag set
+    that matches no known representation answers None.
+    """
     try:
         version, banner, small, qstrs = identity
         if not isinstance(banner, str):
             return None
-        if version == (1, 29, 0, ""):
-            supported = "MicroPython v1.29.0 on " in banner
-        elif version == (1, 30, 0, "preview"):
-            # Both commits retain v1.29.0's object tags and id() behavior.
-            supported = ("MicroPython v1.30.0-preview.395.gced2dfa37c on " in banner
-                         or "MicroPython v1.30.0-preview.478.g2c0bd59892 on " in banner)
-        else:
-            supported = False
-        if not supported:
+        major, minor, patch, pre = version
+        if (major, minor) < (1, 29) or major != 1 or any(type(v) is not int for v in (major, minor, patch)):
+            return None
+        # The banner is "MicroPython v1.30.0 on ..." or "MicroPython v1.30.0-preview.478.g... on ...".
+        stem = f"MicroPython v{major}.{minor}.{patch}"
+        if not banner.startswith(stem) or banner[len(stem):len(stem) + 1] not in (" ", "-"):
             return None
         if not isinstance(small, (tuple, list)) or not isinstance(qstrs, (tuple, list)):
             return None
