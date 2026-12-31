@@ -3210,92 +3210,55 @@ class Session:
         return wifiboard.mp_paths(boot_dir)
 
     def _mp_changes(
-        self, t: Any, action: str, password: Optional[str], problems: list[str], paths: dict[str, str]
+        self, t: Any, action: str, password: Optional[str], problems: list[str],
+        paths: dict[str, str], cfg: Optional[str], backup: Optional[str],
     ) -> list[dict[str, Any]]:
-        """The files "Enable/Disable Wi-Fi access" changes on a MicroPython board,
-        in the order they are written: webrepl's password file, then boot.py."""
+        """Plan the WebREPL config and boot.py changes on a MicroPython board."""
         boot_path, cfg_path, backup_path = paths["boot"], paths["cfg"], paths["backup"]
         settings_path = paths["settings"]
         boot = self._read_text(t, boot_path)
-        cfg = self._read_text(t, cfg_path)
-        backup = self._read_text(t, backup_path)
-        old = {
-            boot_path: boot,
-            cfg_path: cfg,
-            backup_path: backup,
-        }
-        new = dict(old)
-        order: list[str] = []
+        has_block = boot is not None and wifiboard.find_block(boot) is not None
+        changes: list[dict[str, Any]] = []
+        if backup is not None:
+            if cfg is None or wifiboard.cfg_is_ours(cfg):
+                # Move the original back without writing a second copy of it.
+                changes.append({
+                    "path": cfg_path, "old": cfg, "new": backup, "rename_from": backup_path,
+                    "summary": f"Restore {backup_path} to {cfg_path}.",
+                })
+            else:
+                changes.append({
+                    "path": backup_path, "old": backup, "new": None,
+                    "summary": f"Remove {backup_path}. Keep the current {cfg_path}.",
+                })
+
         if action == "enable":
-            if password:
-                try:
-                    wifiboard.check_new_password(password)
-                except ValueError as e:
-                    raise RuntimeError(str(e)) from e
             prereqs = wifiboard.parse_identity(t.exec(wifiboard.prereq_code(settings_path))) or {}
             problems.extend(wifiboard.prereq_problems(prereqs, settings_path))
-            # A block from an older mcuctl is swapped for this one in place.
-            replace = (
-                boot is not None
-                and wifiboard.find_block(boot) is not None
-                and not wifiboard.block_is_current(boot, settings_path)
-            )
-            # Without a new password the file is kept, with BASE added when it has none
-            # (a copy of a file mcuctl didn't write goes to the backup path).
-            add_base = (
-                not password
-                and cfg is not None
-                and wifiboard.existing_base_line(cfg) is None
-                and (wifiboard.cfg_is_ours(cfg) or backup is None)
-            )
-            if boot is not None and wifiboard.find_block(boot) and not replace:
-                if password:
-                    problems.append(
-                        f"{boot_path} already has mcuctl's Wi-Fi block. Disable Wi-Fi access first "
-                        "to change the password."
-                    )
-                elif not problems and not add_base:
+            if has_block and wifiboard.block_is_current(boot, settings_path):
+                if not changes and not problems:
                     problems.append(f"{boot_path} already has mcuctl's Wi-Fi block, so there is nothing to enable.")
-            if password and cfg is not None and not wifiboard.cfg_is_ours(cfg) and backup is not None:
-                problems.append(
-                    f"{backup_path} is already on the board, so "
-                    f"mcuctl can't keep a copy of the {cfg_path} that is there. "
-                    "Move one of them away first."
-                )
-            if not problems:
-                has_block = boot is not None and wifiboard.find_block(boot) is not None
-                if replace or not has_block:
-                    new[boot_path] = (
-                        wifiboard.replace_block(boot, settings_path)
-                        if replace
-                        else wifiboard.add_block(boot, settings_path)
-                    )
-                if password:
-                    new[cfg_path] = wifiboard.webrepl_cfg_text(password, wifiboard.existing_base_line(cfg))
-                    if cfg is not None and not wifiboard.cfg_is_ours(cfg):
-                        new[backup_path] = cfg
-                    order = [backup_path, cfg_path, boot_path]
-                elif add_base:
-                    new[cfg_path] = wifiboard.cfg_with_base(cfg)
-                    if not wifiboard.cfg_is_ours(cfg):
-                        new[backup_path] = cfg
-                    order = [backup_path, cfg_path, boot_path]
-                else:
-                    order = [boot_path]
+                return changes
+            if cfg is None and backup is None:
+                try:
+                    new_cfg = wifiboard.webrepl_cfg_text(password)
+                except ValueError as e:
+                    raise RuntimeError(str(e)) from e
+                changes.append({"path": cfg_path, "old": None, "new": new_cfg, "context": 3})
+            new_boot = (
+                wifiboard.replace_block(boot, settings_path) if has_block
+                else wifiboard.add_block(boot, settings_path)
+            )
         else:
-            if boot is None or not wifiboard.find_block(boot):
-                problems.append(f"{boot_path} has no mcuctl Wi-Fi block, so there is nothing to remove.")
-            else:
-                new[boot_path] = wifiboard.remove_block(boot)
-                if wifiboard.cfg_is_ours(cfg):
-                    new[cfg_path] = backup
-                    new[backup_path] = None
-                order = [boot_path, cfg_path, backup_path]
-        return [
-            {"path": p, "old": old[p], "new": new[p], "context": 3}
-            for p in order
-            if old[p] != new[p]
-        ]
+            if not has_block:
+                if not changes:
+                    problems.append(f"{boot_path} has no mcuctl Wi-Fi block, so there is nothing to remove.")
+                return changes
+            new_boot = wifiboard.remove_block(boot)
+            if backup is None and wifiboard.cfg_is_ours(cfg):
+                changes.append({"path": cfg_path, "old": cfg, "new": None, "context": 3})
+        changes.append({"path": boot_path, "old": boot, "new": new_boot, "context": 3})
+        return changes
 
     def _cp_changes(
         self, t: Any, action: str, password: Optional[str], problems: list[str]
@@ -3403,13 +3366,10 @@ class Session:
         problems: list[str] = []
         circuitpython = (self.interpreter or "micropython") == "circuitpython"
         paths: dict[str, str] = {} if circuitpython else self._mp_paths(t)
-        # No password given: a MicroPython board that already has its
-        # webrepl_cfg.py keeps it (mcuctl#274). Otherwise the caller has to ask for one.
-        if (
-            action == "enable"
-            and not password
-            and (circuitpython or self._read_text(t, paths["cfg"]) is None)
-        ):
+        cfg = None if circuitpython else self._read_text(t, paths["cfg"])
+        backup = None if circuitpython else self._read_text(t, paths["backup"])
+        keeps_cfg = action == "enable" and (cfg is not None or backup is not None)
+        if action == "enable" and not password and not keeps_cfg:
             return {
                 "action": action,
                 "needs_password": True,
@@ -3419,7 +3379,7 @@ class Session:
         if circuitpython:
             changes = self._cp_changes(t, action, password, problems)
         else:
-            changes = self._mp_changes(t, action, password, problems, paths)
+            changes = self._mp_changes(t, action, password, problems, paths, cfg, backup)
 
         def shown(text: Optional[str]) -> Optional[str]:
             return None if text is None else wifiboard.mask_secrets(text, password)
@@ -3427,19 +3387,25 @@ class Session:
         diff = ""
         if not problems:
             diff = "".join(
+                c["summary"] + "\n" if "summary" in c else
                 wifiboard.unified_diff(shown(c["old"]), shown(c["new"]), c["path"], c["context"])
                 for c in changes
             )
         primary = wifiboard.SETTINGS_PATH if circuitpython else paths["boot"]
         main = next((c for c in changes if c["path"] == primary), None)
+        sha256 = {c["path"]: wifiboard.sha256_text(c["old"]) for c in changes}
+        if not circuitpython:
+            sha256[paths["cfg"]] = wifiboard.sha256_text(cfg)
+            sha256[paths["backup"]] = wifiboard.sha256_text(backup)
         return {
             "action": action,
             "path": primary,
-            "paths": [c["path"] for c in changes],
+            "paths": [p for c in changes for p in (c.get("rename_from"), c["path"]) if p],
+            "keeps_webrepl_cfg": keeps_cfg,
             "exists": bool(main and main["old"] is not None),
             "delete": bool(main and main["old"] is not None and main["new"] is None),
             "problems": problems,
-            "sha256": {c["path"]: wifiboard.sha256_text(c["old"]) for c in changes},
+            "sha256": sha256,
             "current_masked": shown(main["old"]) if main else None,
             "proposed_masked": shown(main["new"]) if main and not problems else None,
             "diff": diff,
@@ -3489,6 +3455,9 @@ class Session:
                     host.write_bytes(new.encode("utf-8"))
             except OSError as e:
                 raise _circuitpy_write_error(e) from e
+            expected = new
+        elif source := change.get("rename_from"):
+            t.exec(f"import os\nos.rename({source!r}, {path!r})")
             expected = new
         elif new is None:
             t.fs_rmfile(path)

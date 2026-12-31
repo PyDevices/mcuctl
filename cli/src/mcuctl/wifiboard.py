@@ -29,8 +29,7 @@ BOOT_PATH = "/boot.py"
 #: MicroPython's webrepl reads its password from this module.
 WEBREPL_CFG_PATH = "/webrepl_cfg.py"
 
-#: Where "Enable Wi-Fi access" keeps a webrepl_cfg.py that was already there,
-#: so "Disable Wi-Fi access" can put it back.
+#: Where older versions kept the original WebREPL config.
 WEBREPL_CFG_BACKUP_PATH = "/webrepl_cfg.py.mcuctl-orig"
 
 #: The three paths above are for a board whose filesystem is mounted at ``/``.
@@ -83,13 +82,13 @@ def parse_boot_dir(text: Any) -> Optional[str]:
 
 
 def mp_paths(boot_dir: str) -> dict[str, str]:
-    """boot.py, webrepl_cfg.py, the kept copy of it and settings.toml, in the board's boot folder."""
+    """boot.py, webrepl_cfg.py, its legacy backup and settings.toml in the board's boot folder."""
     base = boot_dir.rstrip("/")
     return {
         "boot": f"{base}/boot.py",
         "settings": f"{base}/settings.toml",
-        "cfg": f"{base}/webrepl_cfg.py",
-        "backup": f"{base}/webrepl_cfg.py.mcuctl-orig",
+        "cfg": base + WEBREPL_CFG_PATH,
+        "backup": base + WEBREPL_CFG_BACKUP_PATH,
     }
 
 #: CircuitPython reads its Wi-Fi and web workflow settings from here.
@@ -345,32 +344,12 @@ def remove_block(content: str) -> Optional[str]:
 #: doesn't read it ignores the line.
 WEBREPL_BASE = "https://workbench.pydevices.com/"
 
-_BASE_LINE = re.compile(r"^BASE\s*=.*$", re.MULTILINE)
 
-
-def existing_base_line(content: Optional[str]) -> Optional[str]:
-    """The ``BASE = ...`` line of a webrepl_cfg.py someone else wrote, or None."""
-    m = _BASE_LINE.search(content or "")
-    return m.group(0).rstrip() if m else None
-
-
-def webrepl_cfg_text(password: str, base_line: Optional[str] = None) -> str:
-    """The /webrepl_cfg.py "Enable Wi-Fi access" writes: ``PASS = "..."``, the
-    line upstream's ``webrepl_setup`` writes, and ``BASE = "..."``, which points
-    the board's WebREPL page at Workbench, under a note saying who wrote it.
-    ``base_line`` carries a ``BASE`` line the replaced file already had."""
-    check_new_password(password)
+def webrepl_cfg_text(password: Optional[str]) -> str:
+    """The password and Workbench URL written when there is no WebREPL config."""
+    password = check_new_password(password)
     quoted = password.replace("\\", "\\\\").replace('"', '\\"')
-    base_line = base_line or f'BASE = "{WEBREPL_BASE}"'
-    return f"{CFG_NOTE}\nPASS = \"{quoted}\"\n{base_line}\n"
-
-
-def cfg_with_base(content: str) -> str:
-    """A webrepl_cfg.py that has no ``BASE``, with the default added and its
-    other lines as they were. A file mcuctl didn't write gets the note on top,
-    so "Disable Wi-Fi access" knows to put the original back."""
-    head = content if cfg_is_ours(content) else f"{CFG_NOTE}\n{content}"
-    return head + ("" if head.endswith("\n") else "\n") + f'BASE = "{WEBREPL_BASE}"\n'
+    return f'{CFG_NOTE}\nPASS = "{quoted}"\nBASE = "{WEBREPL_BASE}"\n'
 
 
 #: First line of a webrepl_cfg.py mcuctl wrote, so disable knows it is ours.
@@ -625,6 +604,8 @@ def parse_cp_enable(text: Any) -> Optional[str]:
 #: sidecar keeps only the MCUCTL-IP line: the helper's own messages name the
 #: network, and they stay out of every reply and log.
 START_NOW_CODE = """\
+import sys
+sys.modules.pop('webrepl_cfg', None)
 exec(open({boot!r}).read().split({end!r})[0])
 import network
 _w=network.WLAN(network.STA_IF)

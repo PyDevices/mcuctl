@@ -2340,8 +2340,6 @@ def cmd_wifi_access(ns: argparse.Namespace) -> None:
         password = None
         if action == "enable":
             password = getattr(ns, "password", None) or None
-            if password:
-                password = _wifi_password(ns, "")
         plan = client.call("wifi_access_plan", {"action": action, "password": password})
         if plan.get("needs_password"):
             # The board has no WebREPL password file to keep, so one is needed.
@@ -2350,7 +2348,10 @@ def cmd_wifi_access(ns: argparse.Namespace) -> None:
         if plan.get("problems"):
             raise SystemExit("mcuctl: " + " ".join(plan["problems"]))
         print(plan["diff"], end="")
-        if action == "enable":
+        keeps_cfg = plan.get("keeps_webrepl_cfg")
+        if keeps_cfg:
+            print("Using your existing WebREPL config. To save its password, run mcuctl wifi password BOARD.")
+        elif action == "enable":
             print("(passwords and the Wi-Fi name are hidden here; the board gets the real ones)")
         files = " and ".join(plan.get("paths") or [plan["path"]])
         if not ns.yes and not _confirm(f"Write this change to {files} on the board?"):
@@ -2374,10 +2375,14 @@ def cmd_wifi_access(ns: argparse.Namespace) -> None:
             params["credentials"] = {"ssid": ssid, "password": getpass.getpass("Wi-Fi password: ")}
         done = client.call("wifi_access_apply", params)
         board = done.get("board") or (res or {}).get("board") or {}
-        if action == "enable" and password and board.get("uid"):
+        if action == "enable" and password and not keeps_cfg and board.get("uid"):
             boards.set_password(board["uid"], password)
             boards.record_connect(ns.device or "", {"board": board})
-        elif action == "disable" and board.get("uid") and boards.forget_password(board["uid"]):
+        elif (
+            action == "disable" and board.get("uid")
+            and any(path.endswith(("/webrepl_cfg.py", "/settings.toml")) for path in plan["paths"])
+            and boards.forget_password(board["uid"])
+        ):
             # The password mcuctl saved at enable is no longer the board's.
             print("(forgot the saved WebREPL password for this board)", file=sys.stderr)
         out(done)
@@ -3574,7 +3579,7 @@ def build_parser() -> argparse.ArgumentParser:
         we = wsub.add_parser(name, parents=[device_opts], help=text)
         if name == "enable":
             we.add_argument("--ssid", help="CircuitPython with its USB drive mounted here: the Wi-Fi name (the password is asked for)")
-            we.add_argument("--password", help="4-9 characters (WebREPL password on MicroPython, web workflow password on CircuitPython); default: ask without echo")
+            we.add_argument("--password", help="Set a 4-9 character password for a new WebREPL config or the CircuitPython web workflow. Prompts when needed.")
         we.add_argument("--yes", action="store_true", help="Write without asking")
         we.add_argument(
             "--now",
