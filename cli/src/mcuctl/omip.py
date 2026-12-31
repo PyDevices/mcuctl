@@ -371,9 +371,12 @@ def _object_repr_from_identity(identity: object) -> Optional[str]:
         major, minor, patch, pre = version
         if (major, minor) < (1, 29) or major != 1 or any(type(v) is not int for v in (major, minor, patch)):
             return None
-        # The banner is "MicroPython v1.30.0 on ..." or "MicroPython v1.30.0-preview.478.g... on ...".
+        # sys.version is "3.4.0; MicroPython v1.30.0 on ..." or, for a preview,
+        # "3.4.0; MicroPython v1.30.0-preview.478.g... on ...": the Python
+        # version it follows comes first, so read what comes after "; ".
+        text = banner.split("; ", 1)[-1]
         stem = f"MicroPython v{major}.{minor}.{patch}"
-        if not banner.startswith(stem) or banner[len(stem):len(stem) + 1] not in (" ", "-"):
+        if not text.startswith(stem) or text[len(stem):len(stem) + 1] not in (" ", "-"):
             return None
         if not isinstance(small, (tuple, list)) or not isinstance(qstrs, (tuple, list)):
             return None
