@@ -583,6 +583,8 @@ export function registerWifi(context: vscode.ExtensionContext): void {
 }
 
 type Plan = {
+  needs_password?: boolean;
+  keeps_webrepl_cfg?: boolean;
   action: string;
   path: string;
   paths: string[];
@@ -614,7 +616,23 @@ export async function wifiAccessCommand(
     return;
   }
   let password: string | undefined;
-  if (action === "enable") {
+  const readPlan = () => vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: "mcuctl: reading the board's files…" },
+    () => bridge.request<Plan>("wifi_access_plan", { action, password })
+  );
+  let plan = await readPlan();
+  let setPassword = plan.needs_password;
+  if (plan.keeps_webrepl_cfg) {
+    const replace = "Set a new WebREPL password";
+    const choice = await vscode.window.showQuickPick(["Use the existing WebREPL config", replace], {
+      placeHolder: "Choose which WebREPL password the board should use",
+    });
+    if (!choice) {
+      return;
+    }
+    setPassword = choice === replace;
+  }
+  if (setPassword) {
     password = await vscode.window.showInputBox({
       title: "Enable Wi-Fi access: board password (1 of 2)",
       prompt:
@@ -635,18 +653,14 @@ export async function wifiAccessCommand(
     if (again !== password) {
       return;
     }
+    plan = await readPlan();
   }
-
-  const plan = await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: "mcuctl: reading the board's files…" },
-    () => bridge.request<Plan>("wifi_access_plan", { action, password })
-  );
   if (plan.problems?.length) {
     void vscode.window.showErrorMessage(plan.problems.join(" "));
     return;
   }
 
-  if (bootDocs) {
+  if (bootDocs && (plan.current_masked !== null || plan.proposed_masked !== null)) {
     const stamp = String(Date.now());
     const left = bootDocs.set(`before-${stamp}`, plan.current_masked ?? "");
     const right = bootDocs.set(`after-${stamp}`, plan.proposed_masked ?? "");
@@ -661,9 +675,11 @@ export async function wifiAccessCommand(
   const verb = "Write these changes";
   const detail =
     plan.diff +
-    (action === "enable"
-      ? "\nThe password shows as ***** here; the board gets the real one.\n" + passwords.whereSaved()
-      : "");
+    (plan.keeps_webrepl_cfg
+      ? "\nUsing the existing WebREPL config. Enter its password when you connect."
+      : action === "enable"
+        ? "\nThe password shows as ***** here; the board gets the real one.\n" + passwords.whereSaved()
+        : "");
   const choice = await vscode.window.showWarningMessage(
     action === "enable"
       ? `Make these changes to ${plan.paths.join(" and ")} on the board?`
@@ -691,7 +707,7 @@ export async function wifiAccessCommand(
   log.appendLine(`[mcuctl] Wi-Fi access ${action}d (${plan.paths.join(", ")})`);
   if (action === "enable") {
     const board = res.board;
-    if (password && board?.uid) {
+    if (password && !plan.keeps_webrepl_cfg && board?.uid) {
       await passwords.set(board.uid, password);
     }
     const remembered = rememberBoard(board);
