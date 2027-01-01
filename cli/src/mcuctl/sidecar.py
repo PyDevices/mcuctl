@@ -4711,6 +4711,7 @@ print(repr(_out))
         mpy: bool = True,
         index: Optional[str] = None,
         omip_file: bool = False,
+        force: bool = False,
     ) -> dict[str, Any]:
         """Install packages the way ``omip`` does on a board, from the host.
 
@@ -4719,6 +4720,8 @@ print(repr(_out))
         before the first write, so a package that can't be found leaves the
         board as it was, and each package gets its record in
         ``.omip-installed``. ``omip_file`` also copies ``omip.py`` itself.
+        ``force`` allows desktop-only packages on a microcontroller and lets a
+        named package replace a native module with Python.
 
         On CircuitPython the files go through the CIRCUITPY drive when the
         computer can write it, and over the serial REPL when the board has
@@ -4757,6 +4760,7 @@ print(repr(_out))
         def op(t):
             t.exec("import sys")
             cwd = t.eval("__import__('os').getcwd()")
+            platform = t.eval("sys.platform")
             drive = None
             object_repr = None
             if circuitpython:
@@ -4790,7 +4794,17 @@ print(repr(_out))
                 channel = omip.channel_for(interpreter, mpy, mpy_version=mpy_version)
             # What the firmware has frozen in isn't copied, as omip on the board
             # leaves it out: a frozen module runs ahead of a copy in /lib.
-            t.exec(self._OMIP_FIRMWARE_PROBE)
+            t.exec(self._OMIP_FIRMWARE_PROBE + (
+                "def _mcuctl_mpy_header(path):\n"
+                " try:\n"
+                "  with open(path, 'rb') as f:\n"
+                "   return f.read(4)\n"
+                " except OSError as e:\n"
+                # Emscripten's filesystem can report its libc's ENOENT (44).
+                "  if e.args and (e.args[0] == 2 or e.args[0] == 44 and sys.platform in ('webassembly', 'emscripten')):\n"
+                "   return b''\n"
+                "  raise\n"
+            ))
 
             def firmware(names, libs):
                 # A module that prints when imported (upysh does) would put its
@@ -4845,6 +4859,15 @@ print(repr(_out))
             def read_record(path: str) -> Optional[tuple[str, list[str]]]:
                 return parse_record(read(board_path(path, cwd)), cwd)
 
+            def mpy_header(path: str) -> bytes:
+                if drive is None:
+                    return t.eval(f"_mcuctl_mpy_header({path!r})")
+                try:
+                    with map_circuitpy_remote_path(drive, path).open("rb") as f:
+                        return f.read(4)
+                except FileNotFoundError:
+                    return b""
+
             def exists(path: str, short: str) -> bool:
                 if drive is not None:
                     host = map_circuitpy_remote_path(drive, path)
@@ -4882,6 +4905,7 @@ print(repr(_out))
                     interpreter=interpreter, cp_major=major, read_record=read_record,
                     mpy=board_mpy, object_repr=object_repr, firmware_packages=firmware_packages,
                     requires=requires, names=names, versions=versions, builtins=builtins, frozen=frozen,
+                    platform=platform, force=force,
                 )
                 omip.walk(plan, name, version or None, indexes)
                 omip.check_needs(plan)
@@ -4931,13 +4955,25 @@ print(repr(_out))
                 units.append(unit)
                 for f in files:
                     unit_of[f] = unit
+
+            def protect_native(path: str, name: str) -> None:
+                if (not force or name not in asked) and omip.is_native_mpy(mpy_header(path)):
+                    raise omip.OmipError(
+                        f"Installing {name} would replace native {path}. Install {name} with --force to allow it"
+                    )
+
             for dest, planned in planned_files:
+                name = planned.package.name if planned.package is not None else dest
+                if dest.endswith(".py"):
+                    protect_native(dest[:-3] + ".mpy", name)
                 if planned.short_hash and exists(dest, planned.short_hash):
                     logs.append(f"Exists: {dest}")
                     continue
                 data = omip.fetch(planned.url)
                 if data is None:
                     raise omip.OmipError(f"File not found: {planned.url}")
+                if dest.endswith(".mpy") and not omip.is_native_mpy(data):
+                    protect_native(dest, name)
                 logs.append(f"Copying: {dest} from {planned.url}")
                 unit = unit_of.get(dest)
                 if unit is None:
@@ -6797,6 +6833,7 @@ METHODS = {
         bool(p.get("mpy", True)),
         p.get("index"),
         bool(p.get("omip_file", False)),
+        bool(p.get("force", False)),
     ),
     "circup_install": lambda p: SESSION.circup_install(
         list(p.get("packages") or []),

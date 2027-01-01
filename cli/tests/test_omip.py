@@ -71,6 +71,7 @@ class FolderBoard:
     def __init__(self, root: Path, mpy=6):
         self.root = root
         self.mpy = mpy
+        self.platform = "esp32"
         self.identity = ((1, 29, 0, ""), "3.4.0; MicroPython v1.29.0 on 2026-12-01", (1, 3, 5), (10, 18))
         # On CircuitPython: its major version, and whether the board has its
         # drive read-only, which leaves it to the computer.
@@ -121,6 +122,11 @@ class FolderBoard:
         return b""
 
     def eval(self, expr, **kwargs):
+        if expr == "sys.platform":
+            return self.platform
+        if expr.startswith("_mcuctl_mpy_header("):
+            path = self._at(ast.literal_eval(expr[len("_mcuctl_mpy_header("):-1]))
+            return path.read_bytes()[:4] if path.exists() else b""
         if "id('__name__')" in expr:
             return self.identity
         if expr == "_mcuctl_found":
@@ -1125,6 +1131,50 @@ def native_mpy(arch: str, version: int = 6, sub: int = 3) -> int:
     return version | (sub | omip.ARCHS.index(arch) << 2) << 8
 
 
+class InstallProtection(Base):
+    def test_python_install_keeps_a_native_module_until_forced(self):
+        self.board.mpy = native_mpy("xtensawin")
+        native = b"M\x06\x2b\x1fxtensawin"
+        gifio = self.board_root / "lib" / "gifio.mpy"
+        gifio.parent.mkdir()
+        gifio.write_bytes(native)
+        for path, data in (("gifio.mpy", b"M\x06\x00\x1fbytecode"), ("gifio.py", b"PYTHON = True\n")):
+            with self.subTest(path=path):
+                add_package(self.ours_root, "6", "gifio", {"other.py": b"", path: data})
+                with self.assertRaisesRegex(omip.OmipError, "would replace native.*--force"):
+                    self.session.omip_install(["gifio"])
+                self.assertEqual(self.on_board(), {"/lib/gifio.mpy": native})
+                self.assertEqual(self.records(), {})
+                self.assertEqual(self.board.writes, [])
+
+        upgrade = b"M\x06\x2b\x1fupgrade"
+        add_package(self.ours_root, "6", "gifio", {"gifio.mpy": upgrade})
+        self.session.omip_install(["gifio"])
+        self.assertEqual(gifio.read_bytes(), upgrade)
+        bytecode = b"M\x06\x00\x1fbytecode"
+        add_package(self.ours_root, "6", "gifio", {"gifio.mpy": bytecode})
+        add_package(self.ours_root, "6", "viewer", {"viewer.py": b""}, deps=[["gifio", "latest"]])
+        with self.assertRaisesRegex(omip.OmipError, "Installing gifio would replace native"):
+            self.session.omip_install(["viewer"], force=True)
+        self.assertEqual(gifio.read_bytes(), upgrade)
+        self.session.omip_install(["gifio"], force=True)
+        self.assertEqual(gifio.read_bytes(), bytecode)
+
+    def test_desktop_only_package_requires_a_host_port_or_force(self):
+        add_package(self.ours_root, "6", "desktop-tool", {"desktop_tool.mpy": b"desktop"},
+                    deps=[["desktop-support", "latest"]], desktop_only=True)
+        add_package(self.ours_root, "6", "desktop-support", {"desktop_support.mpy": b"support"}, desktop_only=True)
+        with self.assertRaisesRegex(omip.OmipError, "desktop-tool is desktop-only.*esp32.*--force"):
+            self.session.omip_install(["desktop-tool"])
+        self.assertEqual(self.board.writes, [])
+        self.session.omip_install(["desktop-tool"], force=True)
+        self.assertEqual(self.on_board(), {"/lib/desktop_tool.mpy": b"desktop", "/lib/desktop_support.mpy": b"support"})
+        for platform in ("unix", "linux", "webassembly"):
+            with self.subTest(platform=platform):
+                self.board.platform = platform
+                self.session.omip_install(["desktop-tool"])
+
+
 class NativeBuilds(Base):
     """A package with a native module installs the build that fits the board, or its Python files."""
 
@@ -1882,6 +1932,10 @@ class Cli(unittest.TestCase):
         _, params = self._run("--self")
         self.assertEqual(params["packages"], [])
         self.assertTrue(params["omip_file"])
+
+    def test_force_reaches_the_sidecar(self):
+        _, params = self._run("desktop-tool", "--force")
+        self.assertTrue(params["force"])
 
     def test_nothing_to_do_is_an_error_not_a_quiet_success(self):
         ns = argparse.Namespace(packages=[], self_file=False)

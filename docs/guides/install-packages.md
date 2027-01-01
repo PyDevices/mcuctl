@@ -46,8 +46,13 @@ A package with a native module, as pygraphics has, goes on as the build for
 the board's architecture, read from the board's `sys.implementation._mpy`, and
 the output says so: `Installing pygraphics native, built for rv32imc (.mpy
 6.3)`. A board none fits gets the Python package, with `No native pygraphics
-for this MicroPython (...): installing the Python one`. Whichever goes on
-replaces the other's files.
+for this MicroPython (...): installing the Python one`. If the Python files
+would replace or shadow a native `.mpy`, the install stops before writing
+anything. To let the Python version take over, name the package that supplies
+it and pass `--force`.
+
+On a microcontroller, omip also refuses packages marked desktop-only, such as
+`omnipython-desktop`. Use `--force` to allow them when testing.
 
 To let the board install for itself, put `omip.py` on it:
 

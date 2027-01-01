@@ -161,6 +161,8 @@ class Plan:
     names: dict[str, str] = field(default_factory=dict)
 
     object_repr: Optional[str] = None
+    platform: str = ""
+    force: bool = False
     _empty_packages: list[Package] = field(default_factory=list, init=False, repr=False)
 
     @property
@@ -383,6 +385,11 @@ def _object_repr_from_identity(identity: object) -> Optional[str]:
         return _object_repr_from_ids(tuple(small), tuple(qstrs))
     except (TypeError, ValueError):
         return None
+
+
+def is_native_mpy(data: bytes) -> bool:
+    """Whether a MicroPython .mpy header carries a native architecture."""
+    return len(data) >= 4 and data[:1] == b"M" and bool((data[2] >> 2) & 0x2F)
 
 
 def pick_native(plan: Plan, spec: str, native: dict, hashes: list, urls: list, needed: bool = False) -> tuple[list, list]:
@@ -672,6 +679,10 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
             raise OmipError(f"Package not found: {spec} (looked on {', '.join(indexes)})")
         source = where
         indexes = [source]
+    if body.get("desktop_only") and not plan.force and plan.platform not in (
+        "unix", "linux", "darwin", "freebsd", "win32", "android", "webassembly", "emscripten",
+    ):
+        raise OmipError(f"{spec} is desktop-only and cannot be installed on {plan.platform}. Use --force to allow it")
     plan.names[asked] = plan.names[spec] = package.name
     package.version = body.get("version") or package.version
     plan.versions[spec] = (package.version, source)
