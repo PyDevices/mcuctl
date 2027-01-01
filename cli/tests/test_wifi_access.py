@@ -777,6 +777,12 @@ class WifiAccessTests(unittest.TestCase):
         self.assertEqual(plan["paths"], ["/boot.py"])
         self.assertNotIn("Replacing your WebREPL config", plan["diff"])
 
+    def test_fresh_board_plans_the_config_without_replacing(self):
+        board = FakeBoard()
+        plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
+        self.assertIn("/webrepl_cfg.py", plan["paths"])
+        self.assertNotIn("Replacing your WebREPL config", plan["diff"])
+
     def test_same_password_with_legacy_backup_still_says_replacing(self):
         board = FakeBoard()
         board.files["/webrepl_cfg.py"] = wifiboard.webrepl_cfg_text("p4wifi").encode()

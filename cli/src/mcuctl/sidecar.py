@@ -3405,7 +3405,7 @@ class Session:
             replaces_cfg = not circuitpython and any(
                 c["path"] in (paths["cfg"], paths["backup"]) for c in changes
             )
-            if action == "enable" and password is not None and replaces_cfg:
+            if action == "enable" and password is not None and has_cfg and replaces_cfg:
                 diff = "Replacing your WebREPL config; the old one is not kept.\n" + diff
         primary = wifiboard.SETTINGS_PATH if circuitpython else paths["boot"]
         main = next((c for c in changes if c["path"] == primary), None)
