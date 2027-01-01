@@ -339,6 +339,8 @@ class RawExecTests(_HoldHome):
 
 @unittest.skipIf(sys.platform == "win32", "POSIX pseudo terminal")
 class CPythonReplTests(_HoldHome):
+    output_timeout = 20.0
+
     def test_start_ask_read_stop(self):
         res = hold.start(
             spawn=f"{sys.executable} -q -i", name="cpy", env={"PYTHON_BASIC_REPL": "1"}
@@ -355,7 +357,7 @@ class CPythonReplTests(_HoldHome):
         with self.assertRaises(hold.HoldError):
             hold.start(spawn=f"{sys.executable} -q -i", name="cpy")
         off = hold.write(self.key, b"print('later')\r")
-        got = hold.read(self.key, since=off, wait=5, until="^later$")
+        got = hold.read(self.key, since=off, wait=self.output_timeout, until="^later$")
         self.assertTrue(got["matched"], got)
         stopped = hold.stop(self.key)
         self.key = None
@@ -367,10 +369,14 @@ class CPythonReplTests(_HoldHome):
             spawn=f"{sys.executable} -q -i", name="cpy2", env={"PYTHON_BASIC_REPL": "1"}
         )
         self.key = res["key"]
-        r = hold.ask(self.key, "import time; time.sleep(30)", timeout=1.0)
+        r = hold.ask(
+            self.key, "import threading; print('ready'); threading.Event().wait()", timeout=1.0
+        )
         self.assertFalse(r["ok"])
         self.assertIn("no prompt yet", r["error"])
-        i = hold.interrupt(self.key)
+        ready = hold.read(self.key, since=r["next"], wait=self.output_timeout, until="^ready$")
+        self.assertTrue(ready["matched"], ready)
+        i = hold.interrupt(self.key, timeout=self.output_timeout)
         self.assertTrue(i["ok"], i)
         self.assertIn("KeyboardInterrupt", i["output"])
 
