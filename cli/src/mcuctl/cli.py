@@ -2125,6 +2125,8 @@ def cmd_omip(ns: argparse.Namespace) -> None:
         }
         if ns.index:
             params["index"] = ns.index
+        if ns.force:
+            params["force"] = True
         result = client.call("omip_install", params, on_notify=_OmipProgress())
         out(result)
         skipped = result.get("skipped") if isinstance(result, dict) else None
@@ -3470,6 +3472,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Board install directory (default: /lib)",
     )
     omip.add_argument("--no-mpy", action="store_true", help="Take .py source rather than the board's compiled .mpy files")
+    omip.add_argument(
+        "--force", action="store_true",
+        help="Allow desktop-only packages and let named packages replace native modules with Python files",
+    )
     omip.add_argument(
         "--index",
         default=None,
