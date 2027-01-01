@@ -594,8 +594,9 @@ class HostWalk(Base):
             if blob.is_file():
                 blob.unlink()
         with self.assertRaisesRegex(omip.OmipError, "File not found"):
-            self.session.omip_install(["ourble"])
+            self.session.omip_install(["both", "ourble"])
         self.assertEqual(self.on_board(), {})
+        self.assertEqual(self.board.writes, [])
 
     def test_a_file_already_there_is_left_alone(self):
         self.session.omip_install(["ourble"])
@@ -996,6 +997,47 @@ class Records(Base):
 
     def test_an_interrupted_install_can_retry_on_a_tight_filesystem(self):
         self.assert_interrupted_install_can_retry("6")
+
+    def assert_package_survives_interruption(self, *, shared_dependency):
+        extra_files = {}
+        extra_records = {}
+        deps = []
+        if shared_dependency:
+            add_package(self.ours_root, "6", "helper", {"helper.py": b"helper"})
+            deps = [["helper", "latest"]]
+            extra_files["/lib/helper.py"] = b"helper"
+            extra_records["helper"] = ["1.0", "/lib/helper.py"]
+        add_package(self.ours_root, "6", "first", {"first.py": b"first"}, deps=deps)
+        add_package(self.ours_root, "6", "second", {"second.py": b"second"}, deps=deps)
+        write = self.board.fs_writefile
+
+        def disconnect(path, data, **kwargs):
+            if path == "/lib/second.py.part":
+                raise TransportError("unplugged")
+            write(path, data, **kwargs)
+
+        with (
+            mock.patch.object(self.board, "fs_writefile", side_effect=disconnect),
+            self.assertRaisesRegex(TransportError, "unplugged"),
+        ):
+            self.session.omip_install(["first", "second"])
+
+        files = {"/lib/first.py": b"first"} | extra_files
+        records = {"first": ["1.0", "/lib/first.py"]} | extra_records
+        self.assertEqual(self.on_board(), files)
+        self.assertEqual(self.records(), records)
+
+        self.board.writes.clear()
+        self.assertEqual(self.session.omip_install(["first", "second"])["skipped"], [])
+        self.assertEqual(self.on_board(), files | {"/lib/second.py": b"second"})
+        self.assertEqual(self.records(), records | {"second": ["1.0", "/lib/second.py"]})
+        self.assertFalse(any("first" in path or "helper" in path for path in self.board.writes))
+
+    def test_an_interruption_between_packages_keeps_the_first_installed(self):
+        self.assert_package_survives_interruption(shared_dependency=False)
+
+    def test_an_interruption_preserves_the_first_package_and_its_shared_dependency(self):
+        self.assert_package_survives_interruption(shared_dependency=True)
 
     def test_reclaims_owner_part_and_preserves_live_parts(self):
         self.assert_reclaims_owner_part("6")

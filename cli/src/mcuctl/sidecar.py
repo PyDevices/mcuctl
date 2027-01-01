@@ -280,11 +280,45 @@ def _omip_room_needed(unit: dict[str, Any], block: int) -> int:
     return sum((-(-size // block) + 1) * block for size in sizes)
 
 
+def _omip_publish_groups(ordered, asked, *, keep_new_dependencies=False):
+    """Keep units together when publishing one depends on another fitting."""
+    positions = {unit["name"]: i for i, unit in enumerate(ordered)}
+    ends = list(range(len(ordered)))
+    first_for_path: dict[str, int] = {}
+    for i, unit in enumerate(ordered):
+        for name in unit.get("needs", ()):
+            j = positions.get(name)
+            if j is None:
+                continue
+            new_dependency = ordered[j].get("new") and name not in asked
+            if j > i or (keep_new_dependencies and new_dependency):
+                # Keep a new dependency staged until we know a package still needs it.
+                first, last = sorted((i, j))
+                ends[first] = max(ends[first], last)
+
+        # A package may drop a file that another needs, or both may install
+        # variants of the same module. Decide what to keep after both are staged.
+        paths = set(unit.get("files", ())) | set(unit["stale"] + unit.get("shared_stale", []))
+        paths.update(path for path, _ in unit["writes"])
+        for path in paths:
+            sibling = _omip_sibling(path)
+            key = min(path.casefold(), sibling.casefold()) if sibling else path.casefold()
+            first = first_for_path.setdefault(key, i)
+            ends[first] = max(ends[first], i)
+
+    start = end = 0
+    for i, last in enumerate(ends):
+        end = max(end, last)
+        if i == end:
+            yield ordered[start : end + 1]
+            start = end + 1
+
+
 def _omip_land(
     first_removals, units, write, rename, remove, present, logs, remove_folder, room, asked,
     target, record_names, read_record, destinations, is_dir,
 ) -> list[str]:
-    """Stage package files and ownership records before publishing either."""
+    """Stage files and ownership records, then publish each completed group."""
     from . import omip
 
     skipped: list[str] = []
@@ -358,38 +392,42 @@ def _omip_land(
         logs.append(f"Skipping {unit['name']}: it needs {', '.join(missing)}, which didn't fit")
         return True
 
-    def staged_units() -> list[dict[str, Any]]:
+    def needed(units) -> set[str]:
+        by_name = {unit["name"]: unit for unit in units}
+        keep: set[str] = set()
+        wanted = [unit["name"] for unit in units if unit["name"] in asked or not unit.get("new")]
+        while wanted:
+            name = wanted.pop()
+            if name in keep:
+                continue
+            keep.add(name)
+            if name in by_name:
+                wanted.extend(by_name[name].get("needs", ()))
+        return keep
+
+    def staged_units(group) -> list[dict[str, Any]]:
         # Ownership staging can skip a dependency after its callers were staged.
         previous = -1
         while len(skipped) != previous:
             previous = len(skipped)
-            for unit in ordered:
+            for unit in group:
                 if unit["name"] not in skipped:
                     skip_missing(unit)
-        active = [unit for unit in ordered if unit["name"] not in skipped]
+        active = [unit for unit in group if unit["name"] not in skipped]
         if skipped:
-            by_name = {unit["name"]: unit for unit in active}
-            keep: set[str] = set()
-            wanted = [unit["name"] for unit in active if unit["name"] in asked or not unit.get("new")]
-            while wanted:
-                name = wanted.pop()
-                if name in keep:
-                    continue
-                keep.add(name)
-                if name in by_name:
-                    wanted.extend(by_name[name].get("needs", ()))
+            keep = needed(active)
             for unit in reversed(active):
                 if unit["name"] not in keep and unit.get("new") and unit["record"] is not None:
                     logs.append(f"Removing {unit['name']}: it was there only for {', '.join(skipped)}")
                     skipped.append(unit["name"])
             active = [unit for unit in active if unit["name"] not in skipped]
-        for unit in ordered:
+        for unit in group:
             if unit["name"] in skipped and id(unit) in package_parts:
                 discard(package_parts.pop(id(unit)))
         return active
 
-    try:
-        for unit in ordered:
+    def stage_group(group):
+        for unit in group:
             if skip_missing(unit):
                 continue
             if unit["writes"] or unit["record"] is not None:
@@ -418,12 +456,17 @@ def _omip_land(
                 skipped.append(unit["name"])
                 logs.append(f"Skipping {unit['name']}: the drive is full")
 
+    def publish_group(group, *, early=False) -> bool:
         while True:
-            active = staged_units()
+            active = staged_units(group)
             installed = {path for unit in active for path in unit.get("files", ())}
             siblings, owned, empty, pruned = _omip_sibling_records(
                 target, active, installed, records,
             )
+            # A rewrite can still fail for space and skip one of these
+            # packages, so keep its dependencies staged for later packages.
+            if early and pruned:
+                return False
             for path, data, superseded in pruned:
                 try:
                     stage(owner_parts, path, data)
@@ -470,12 +513,11 @@ def _omip_land(
             for path in first_removals:
                 remove(path)
         for unit in active:
-            if unit in empty_units:
-                continue
             parts = package_parts[id(unit)]
-            for part, path in parts:
+            count = len(parts) - (unit["record"] is not None)
+            for part, path in parts[:count]:
                 rename(part, path)
-            parts.clear()
+            del parts[:count]
         # Keep the sibling ownership records until those files are gone, so
         # an interrupted removal can be retried using the same records.
         stale = {
@@ -485,24 +527,49 @@ def _omip_land(
         for path in sorted((stale - installed) | owned | empty_stale):
             if present(path):
                 remove(path)
-        # An empty package directory can still import. Keep the old record
-        # until cleanup so a retry knows which files and folders it owned.
+        # Keep the old records until cleanup so a retry knows which files
+        # and package folders it still needs to remove.
         for folder in sorted(package_folders, reverse=True):
             if present(folder) and is_dir(folder):
                 remove_folder(folder)
-        for unit in empty_units:
+        for unit in active:
             parts = package_parts[id(unit)]
             for part, path in parts:
                 rename(part, path)
-            parts.clear()
+            del package_parts[id(unit)]
+            record = unit["record"]
+            if record is not None and record[0] == omip.record_path(target, unit["name"]):
+                records[unit["name"]] = omip.parse_record(record[1].decode("utf-8"))
         for part, path in owner_parts:
             rename(part, path)
         owner_parts.clear()
+        for path, data, _ in pruned:
+            records[posixpath.basename(path)] = omip.parse_record(data.decode("utf-8"))
         for path in empty:
             remove(path)
+            records.pop(posixpath.basename(path))
         for path in sorted(siblings - owned):
             if path.endswith(".py") and present(path):
                 logs.append(f"Keeping {path}: it will load ahead of the newly installed .mpy")
+
+        return True
+
+    try:
+        for group in _omip_publish_groups(ordered, asked, keep_new_dependencies=True):
+            pending = []
+            skipped_before = len(skipped)
+            for batch in _omip_publish_groups(group, asked):
+                stage_group(batch)
+                pending.extend(batch)
+                # A completed app makes its dependencies safe to publish,
+                # even if other apps later in the plan also need them.
+                needed_names = needed(pending)
+                if len(skipped) == skipped_before and all(
+                    unit["name"] in needed_names for unit in pending
+                ) and publish_group(pending, early=True):
+                    pending.clear()
+            if pending:
+                publish_group(pending)
     finally:
         discard(owner_parts)
         for parts in package_parts.values():
