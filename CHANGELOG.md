@@ -1,3 +1,12 @@
+## v0.4.1.dev3 (2027-01-01)
+
+- omip: native installs on MicroPython v1.30.0 and later releases (#444)
+- omip: say when a run cleans up after an interrupted install (#442)
+- CI: a gate job that waits for every other check (#439)
+- Publishing: require the selected mcuctl release tag before building (#438)
+- emu: mirror displays on OmniPython 0.11 and older firmware (#437)
+- firmware download: select older tags and the rolling nightly (#436)
+
 ## v0.4.1.dev2 (2026-12-28)
 
 - Resolve generic P4 firmware from board names (#434)
