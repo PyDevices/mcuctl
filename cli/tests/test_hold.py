@@ -16,6 +16,7 @@ import contextlib
 import io
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -122,22 +123,44 @@ class _HoldHome(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         holds = Path(self.tmp.name) / ".mcuctl" / "holds"
         env = {"HOME": self.tmp.name}
-        self.patches = [
+        patches = [
             mock.patch.dict(os.environ, env),
             mock.patch.object(hold, "HOLDS_DIR", holds),
         ]
-        for p in self.patches:
+        for p in patches:
             p.start()
+            self.addCleanup(p.stop)
         self.key = None
 
     def tearDown(self):
         if self.key:
             hold.stop(self.key)
-        for p in reversed(self.patches):
-            p.stop()
-        self.tmp.cleanup()
+
+    def start_holder(self, **kwargs):
+        # The CLI exits after starting a holder. The test runner stays alive
+        # and needs to reap the child even if start fails before returning.
+        popen = subprocess.Popen
+
+        def start_process(*args, **kwargs):
+            process = popen(*args, **kwargs)
+            self.addCleanup(self.reap_holder, process)
+            return process
+
+        with mock.patch.object(hold.subprocess, "Popen", side_effect=start_process):
+            result = hold.start(**kwargs)
+        self.key = result["key"]
+        return result
+
+    @staticmethod
+    def reap_holder(process: subprocess.Popen) -> None:
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
 
 
 class RawExecTests(_HoldHome):
@@ -168,7 +191,7 @@ class RawExecTests(_HoldHome):
             mock.patch.object(hold, "read_stream", self.read),
         ):
             patch.start()
-            self.patches.append(patch)
+            self.addCleanup(patch.stop)
 
     def reply(self, data: bytes) -> None:
         with (self.home / hold.STREAM).open("ab") as stream:
@@ -342,10 +365,9 @@ class CPythonReplTests(_HoldHome):
     output_timeout = 20.0
 
     def test_start_ask_read_stop(self):
-        res = hold.start(
+        res = self.start_holder(
             spawn=f"{sys.executable} -q -i", name="cpy", env={"PYTHON_BASIC_REPL": "1"}
         )
-        self.key = res["key"]
         self.assertTrue(res["prompt"], res)
         r = hold.ask(self.key, "print('@@', 6 * 7)", marker="@@")
         self.assertTrue(r["ok"], r)
@@ -365,10 +387,9 @@ class CPythonReplTests(_HoldHome):
         self.assertIsNone(hold.holder_pid("cpy"))
 
     def test_busy_says_no_prompt_yet_then_interrupt(self):
-        res = hold.start(
+        self.start_holder(
             spawn=f"{sys.executable} -q -i", name="cpy2", env={"PYTHON_BASIC_REPL": "1"}
         )
-        self.key = res["key"]
         r = hold.ask(
             self.key, "import threading; print('ready'); threading.Event().wait()", timeout=1.0
         )
@@ -381,10 +402,9 @@ class CPythonReplTests(_HoldHome):
         self.assertIn("KeyboardInterrupt", i["output"])
 
     def test_overlapping_asks_take_turns(self):
-        res = hold.start(
+        self.start_holder(
             spawn=f"{sys.executable} -q -i", name="cpy3", env={"PYTHON_BASIC_REPL": "1"}
         )
-        self.key = res["key"]
         first = {}
         slow = "import time; time.sleep(1.5); print('@@', 'first')"
         t = threading.Thread(
@@ -398,10 +418,9 @@ class CPythonReplTests(_HoldHome):
         self.assertEqual(second["marked"], ["second"], second)
 
     def test_a_second_ask_that_cannot_wait_is_busy(self):
-        res = hold.start(
+        self.start_holder(
             spawn=f"{sys.executable} -q -i", name="cpy4", env={"PYTHON_BASIC_REPL": "1"}
         )
-        self.key = res["key"]
         t = threading.Thread(target=lambda: hold.ask(self.key, "import time; time.sleep(2)"))
         t.start()
         time.sleep(0.3)
@@ -413,8 +432,7 @@ class CPythonReplTests(_HoldHome):
 @unittest.skipUnless(shutil.which("micropython") and sys.platform != "win32", "Linux MicroPython")
 class MicroPythonReplTests(_HoldHome):
     def test_paste_and_exec_then_back_to_the_friendly_prompt(self):
-        res = hold.start(spawn="micropython", name="mp")
-        self.key = res["key"]
+        res = self.start_holder(spawn="micropython", name="mp")
         self.assertTrue(res["prompt"], res)
         code = "def f(n):\n    return n * 2\n\nprint('@@', f(21))\n"
         self.assertEqual(hold.ask(self.key, code, marker="@@")["marked"], ["42"])
