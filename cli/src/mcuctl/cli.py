@@ -3474,7 +3474,7 @@ def build_parser() -> argparse.ArgumentParser:
     omip.add_argument("--no-mpy", action="store_true", help="Take .py source rather than the board's compiled .mpy files")
     omip.add_argument(
         "--force", action="store_true",
-        help="Allow desktop-only packages and let named packages replace native modules with Python files",
+        help="Allow desktop-only packages and missing firmware features, and let named packages replace or shadow native modules",
     )
     omip.add_argument(
         "--index",

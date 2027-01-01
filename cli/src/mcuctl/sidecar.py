@@ -31,6 +31,7 @@ import threading
 import time
 import traceback
 import zlib
+from functools import cache
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -4767,6 +4768,46 @@ print(repr(_out))
         "  sys.modules.pop('firmware_info', None)\n"
     )
 
+    # Unlike the frozen-package check, this runs the firmware module so its
+    # attributes can be inspected, even if a filesystem module would load first.
+    _OMIP_REQUIREMENTS_PROBE = """\
+def _mcuctl_requirements(features, heap):
+ import sys
+ def has(feature):
+  name, _, attribute = feature.partition('.')
+  before = sys.modules.get(name)
+  if before is None and name in sys.modules:
+   return False
+  if before is not None and not (hasattr(before, '__file__') or hasattr(before, '__path__')):
+   return not attribute or hasattr(before, attribute)
+  path = sys.path[:]
+  sys.path[:] = [p for p in path if p in ('.frozen', '/rom', '/rom/lib')]
+  if before is not None:
+   del sys.modules[name]
+  found = False
+  try:
+   module = __import__(name)
+   found = not attribute or hasattr(module, attribute)
+   return found
+  except Exception:
+   return False
+  finally:
+   sys.path[:] = path
+   if not found:
+    sys.modules.pop(name, None)
+   if before is not None:
+    sys.modules[name] = before
+ found = {feature: has(feature) for feature in features}
+ largest = None
+ if heap:
+  try:
+   import esp32
+   largest = max([block[2] for block in esp32.idf_heap_info(esp32.HEAP_EXEC)] or [0])
+  except (ImportError, AttributeError, OSError):
+   pass
+ return found, largest
+"""
+
     #: What CircuitPython writes as ``code.py`` on a fresh filesystem: this, or
     #: an empty file on a build too small for the text.
     _CP_DEFAULT_CODE = (b'print("Hello World!")\n', b"")
@@ -4787,8 +4828,9 @@ print(repr(_out))
         before the first write, so a package that can't be found leaves the
         board as it was, and each package gets its record in
         ``.omip-installed``. ``omip_file`` also copies ``omip.py`` itself.
-        ``force`` allows desktop-only packages on a microcontroller and lets a
-        named package replace a native module with Python.
+        ``force`` allows desktop-only packages and packages with missing firmware
+        features. It lets a named package replace a native module with Python or
+        shadow it with a folder.
 
         On CircuitPython the files go through the CIRCUITPY drive when the
         computer can write it, and over the serial REPL when the board has
@@ -4873,17 +4915,19 @@ print(repr(_out))
                 "  raise\n"
             ))
 
+            @cache
             def firmware(names, libs):
                 # A module that prints when imported (upysh does) would put its
                 # text ahead of the answer, so the answer is read separately
                 # from what the import printed (mcuctl#270).
-                t.exec("_mcuctl_found = _mcuctl_firmware(%r, %r)" % (names, libs))
+                t.exec("_mcuctl_found = _mcuctl_firmware(%r, %r)" % (list(names), libs))
                 answer = t.eval("_mcuctl_found")
                 if answer is None:
                     return None
                 found, left, versions = answer
                 return list(found), tuple(left), versions
 
+            @cache
             def firmware_packages(libs):
                 # What the firmware froze in, with versions, from its firmware_info.
                 t.exec("_mcuctl_found = _mcuctl_packages(%r)" % (libs,))
@@ -4952,44 +4996,67 @@ print(repr(_out))
                         return False
                     raise
 
+            specs_and_versions = [spec.partition("@") for spec in specs]
+            requested = {name for name, _, _ in specs_and_versions}
+            read_json = cache(omip._read_json)
+            plan_read_record = cache(read_record)
+
+            def plan_packages(scan, features, exec_heap):
+                seen, missing_features = set(), set()
+                versions, builtins, requires, names = {}, {}, {}, {}
+                frozen = []
+                plans = []
+                for spec, (name, _, version) in zip(specs, specs_and_versions):
+                    if scan is not None:
+                        _notify("mip_progress", {"package": spec, "target": resolved_target, "phase": "start"})
+                    plan = omip.Plan(
+                        str(channel), resolved_target, seen=seen, interpreter=interpreter, cp_major=major,
+                        firmware=lambda modules, libs: firmware(tuple(modules), libs), read_record=plan_read_record,
+                        mpy=board_mpy, object_repr=object_repr, firmware_packages=firmware_packages,
+                        requires=requires, names=names, versions=versions, builtins=builtins, frozen=frozen,
+                        platform=platform, force=force, requested=requested, missing_features=missing_features,
+                        requirement_scan=scan, features=features, exec_heap=exec_heap, read_json=read_json,
+                    )
+                    omip.walk(plan, name, version or None, indexes)
+                    if scan is None or not (scan.features or scan.heap):
+                        omip.check_needs(plan)
+                    plans.append(plan)
+                return plans, names, requires
+
+            scan = omip.RequirementScan()
+            plans, names, requires = plan_packages(scan, {}, None)
+            if scan.features or scan.heap:
+                features = sorted(scan.features)
+                # Imports can print. Read the marked answer from the same reply.
+                reply = t.exec(self._OMIP_REQUIREMENTS_PROBE + (
+                    f"print('\\nMCUCTL_REQUIREMENTS', repr(_mcuctl_requirements({features!r}, {scan.heap!r})))"
+                ))
+                found, largest = ast.literal_eval(reply.rpartition(b"MCUCTL_REQUIREMENTS ")[2].strip().decode())
+                plans, names, requires = plan_packages(None, found, largest)
+
             # Each package is laid out as its own `omip.install` would, so one
             # that names its own folder doesn't move where the others go.
-            planned_files: list[tuple[str, omip.PlannedFile]] = []
+            planned_files: list[tuple[str, str, omip.PlannedFile]] = []
             records: list[tuple[str, str, list[str]]] = []
-            seen: set[str] = set()
-            # Later apps can require a version of something an earlier walk already saw.
-            versions: dict[str, tuple[str, str]] = {}
-            builtins: dict[str, str] = {}
-            frozen: list[str] = []
-            requires: dict[str, set[str]] = {}
-            names: dict[str, str] = {}
             logs = _OmipLog()
-            for spec in specs:
-                name, _, version = spec.partition("@")
-                _notify("mip_progress", {"package": spec, "target": resolved_target, "phase": "start"})
-                plan = omip.Plan(
-                    str(channel), resolved_target, seen=seen, firmware=firmware,
-                    interpreter=interpreter, cp_major=major, read_record=read_record,
-                    mpy=board_mpy, object_repr=object_repr, firmware_packages=firmware_packages,
-                    requires=requires, names=names, versions=versions, builtins=builtins, frozen=frozen,
-                    platform=platform, force=force,
-                )
-                omip.walk(plan, name, version or None, indexes)
-                omip.check_needs(plan)
+            for plan in plans:
                 for line in plan.logs:
                     # Many packages can need the same thing skipped: say so once.
                     if not (line.startswith("Skipping ") and line in logs):
                         logs.append(line)
                 # Keep the plan's layout and compare paths in the same form as installed records.
-                planned_files.extend((board_path(plan.dest(f), cwd), f) for f in plan.files)
+                planned_files.extend(
+                    (board_path(plan.dest(f), cwd), board_path(f.root.folder or plan.libs, cwd), f)
+                    for f in plan.files
+                )
                 records.extend(
                     (board_path(path, cwd), version, [board_path(file, cwd) for file in files])
                     for path, version, files in omip.records(plan)
                 )
 
-            asked = {names.get(spec.partition("@")[0], omip.record_name(spec.partition("@")[0])) for spec in specs}
+            asked = {names.get(name, omip.record_name(name)) for name in requested}
             first_removals: list[str] = []
-            if circuitpython and any(dest == "/main.py" for dest, _ in planned_files):
+            if circuitpython and any(dest == "/main.py" for dest, _, _ in planned_files):
                 code = read("/code.py")
                 if code is not None and code not in self._CP_DEFAULT_CODE:
                     raise omip.OmipError(
@@ -5003,7 +5070,7 @@ print(repr(_out))
             units: list[dict[str, Any]] = []
             unit_of: dict[str, dict[str, Any]] = {}
             claimed = {file for _, _, files in records for file in files}
-            destinations = {dest for dest, _ in planned_files} | {path for path, _, _ in records}
+            destinations = {dest for dest, _, _ in planned_files} | {path for path, _, _ in records}
             for path, version, files in records:
                 old = read_record(path)
                 name = path.rpartition("/")[2]
@@ -5023,14 +5090,22 @@ print(repr(_out))
                 for f in files:
                     unit_of[f] = unit
 
-            def protect_native(path: str, name: str) -> None:
+            def protect_native(path: str, name: str, action: str = "replace") -> None:
                 if (not force or name not in asked) and omip.is_native_mpy(mpy_header(path)):
                     raise omip.OmipError(
-                        f"Installing {name} would replace native {path}. Install {name} with --force to allow it"
+                        f"Installing {name} would {action} native {path}. Install {name} with --force to allow it"
                     )
 
-            for dest, planned in planned_files:
+            checked_folders: set[tuple[str, str]] = set()
+            for dest, root, planned in planned_files:
                 name = planned.package.name if planned.package is not None else dest
+                if not circuitpython:
+                    # MicroPython imports a folder first, even without an initializer.
+                    parent = dest.rpartition("/")[0]
+                    while parent.startswith(root.rstrip("/") + "/") and (parent, name) not in checked_folders:
+                        protect_native(parent + ".mpy", name, "shadow")
+                        checked_folders.add((parent, name))
+                        parent = parent.rpartition("/")[0]
                 if dest.endswith(".py"):
                     protect_native(dest[:-3] + ".mpy", name)
                 if planned.short_hash and exists(dest, planned.short_hash):
@@ -5090,6 +5165,11 @@ print(repr(_out))
                     if present(folder) else [],
                     read_record, destinations, t.fs_isdir,
                 )
+                if not circuitpython:
+                    # Publishing can prune an old package's folder.
+                    for dest in dict.fromkeys(dest for dest, _, _ in planned_files if dest.endswith(".mpy")):
+                        if unit_of.get(dest, {}).get("name") not in skipped and t.fs_isdir(dest[:-4]):
+                            logs.append(f"Keeping {dest[:-4]}: it will load ahead of the newly installed .mpy")
                 self._sync_remote_fs(t)
             else:
                 skipped = None

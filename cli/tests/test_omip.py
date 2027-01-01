@@ -85,6 +85,9 @@ class FolderBoard:
         self.frozen_wins = True
         # The firmware's firmware_info: each package it froze in, with its version.
         self.packages: dict[str, str] = {}
+        self.features: set[str] = set()
+        self.exec_heap = None
+        self.feature_probes: list[tuple[list[str], bool]] = []
         # Whether a computer sees the drive over USB, which stops the board
         # remounting it for itself.
         self.usb_visible = True
@@ -99,6 +102,12 @@ class FolderBoard:
         return self.root / path.lstrip("/")
 
     def exec(self, code, **kwargs):
+        if code.startswith("def _mcuctl_requirements("):
+            probe = code.rsplit("_mcuctl_requirements", 1)[1].removesuffix("))")
+            names, heap = ast.literal_eval(probe)
+            self.feature_probes.append((names, heap))
+            answer = ({name: name in self.features for name in names}, self.exec_heap if heap else None)
+            return f"Output from an imported module\r\nMCUCTL_REQUIREMENTS {answer!r}\r\n".encode()
         if "storage.remount('/', False)" in code and not self.usb_visible:
             self.readonly = False
             return b""
@@ -1174,6 +1183,27 @@ def native_mpy(arch: str, version: int = 6, sub: int = 3) -> int:
 
 
 class InstallProtection(Base):
+    def test_package_folder_cannot_shadow_native_module_until_forced(self):
+        native = b"M\x06\x2b\x1fxtensawin"
+        folder = self.board.root / "lib"
+        folder.mkdir()
+        (folder / "gifio.mpy").write_bytes(native)
+        add_package(self.ours_root, "6", "gifio", {"gifio/helpers/reader.py": b"python"})
+        with self.assertRaisesRegex(omip.OmipError, r"would shadow native /lib/gifio\.mpy.*--force"):
+            self.session.omip_install(["gifio"])
+        self.assertEqual(self.on_board(), {"/lib/gifio.mpy": native})
+        self.session.omip_install(["gifio"], force=True)
+        self.assertEqual(self.on_board()["/lib/gifio/helpers/reader.py"], b"python")
+
+    def test_folder_that_still_shadows_mpy_is_reported_after_install(self):
+        folder = self.board.root / "lib" / "gifio"
+        folder.mkdir(parents=True)
+        (folder / "reader.py").write_bytes(b"python")
+        add_package(self.ours_root, "6", "gifio", {"gifio.mpy": b"M\x06\x2b\x1fxtensawin"})
+        result = self.session.omip_install(["gifio"])
+        self.assertIn("Keeping /lib/gifio: it will load ahead of the newly installed .mpy", result["output"])
+        self.assertIn("/lib/gifio.mpy", self.on_board())
+
     def test_python_install_keeps_a_native_module_until_forced(self):
         self.board.mpy = native_mpy("xtensawin")
         native = b"M\x06\x2b\x1fxtensawin"
@@ -1215,6 +1245,71 @@ class InstallProtection(Base):
             with self.subTest(platform=platform):
                 self.board.platform = platform
                 self.session.omip_install(["desktop-tool"])
+
+
+class FirmwareRequirements(Base):
+    def test_a_named_package_needs_the_firmware_feature_unless_forced(self):
+        add_package(self.ours_root, "6", "meter", {"meter.py": b""}, requires=["machine.CAN"])
+        with self.assertRaisesRegex(omip.OmipError, r"^meter needs machine\.CAN, which this board lacks\. Use --force to install anyway$"):
+            self.session.omip_install(["meter"])
+        self.assertEqual(self.board.writes, [])
+        self.assertEqual(self.board.feature_probes, [(["machine.CAN"], False)])
+        self.board.feature_probes.clear()
+        self.session.omip_install(["meter"], force=True)
+        self.assertEqual(self.board.feature_probes, [])
+        self.assertEqual(self.on_board(), {"/lib/meter.py": b""})
+
+    def test_missing_dependency_is_skipped_with_its_subtree_and_minimum(self):
+        add_package(self.ours_root, "6", "meter", {"meter.py": b""},
+                    requires=["lvgl"], exec_heap=40000, deps=[["canio", ">=1.0"], ["helper", "latest"]])
+        add_package(self.ours_root, "6", "canio", {"canio.py": b""}, version="1.0",
+                    requires=["machine.CAN"], deps=[["can-controller", "latest"]])
+        add_package(self.ours_root, "6", "helper", {"helper.py": b""}, requires=["lvgl"])
+        self.board.features.add("lvgl")
+        self.board.exec_heap = 40000
+        result = self.session.omip_install(["meter"])
+        self.assertEqual(self.board.feature_probes, [(["lvgl", "machine.CAN"], True)])
+        self.assertEqual(result["output"].count("Skipping canio: it needs machine.CAN, which this board lacks"), 1)
+        self.assertEqual(self.on_board(), {"/lib/meter.py": b"", "/lib/helper.py": b""})
+        self.assertEqual(set(self.records()), {"meter", "helper"})
+        with self.assertRaisesRegex(omip.OmipError, "^canio needs machine.CAN"):
+            self.session.omip_install(["meter", "canio"])
+        add_package(self.ours_root, "6", "can-controller", {"controller.py": b""})
+        self.session.omip_install(["meter"], force=True)
+        self.assertIn("/lib/canio.py", self.on_board())
+        self.assertIn("/lib/controller.py", self.on_board())
+
+    def test_exec_heap_warns_below_the_largest_block_even_with_force(self):
+        add_package(self.ours_root, "6", "meter", {"meter.py": b""}, exec_heap=40000)
+        self.board.exec_heap = 39999
+        result = self.session.omip_install(["meter"], force=True)
+        self.assertIn("Warning: meter needs 40000 bytes of executable heap; largest free block is 39999 bytes",
+                      result["output"])
+        self.assertEqual(self.board.feature_probes, [([], True)])
+        self.board.exec_heap = 40000
+        self.assertNotIn("Warning:", self.session.omip_install(["meter"])["output"])
+        self.board.platform = "rp2"
+        self.board.feature_probes.clear()
+        self.assertNotIn("Warning:", self.session.omip_install(["meter"])["output"])
+        self.assertEqual(self.board.feature_probes, [])
+
+    def test_another_dependency_can_use_a_release_hidden_by_a_skipped_branch(self):
+        add_package(self.ours_root, "6", "meter", {"meter.py": b""},
+                    deps=[["canio", "latest"], ["helper", "latest"]])
+        add_package(self.ours_root, "6", "canio", {"canio.py": b""},
+                    requires=["machine.CAN"], deps=[["helper", "1.0"]])
+        add_package(self.ours_root, "6", "helper", {"helper.py": b"old"})
+        latest = self.ours_root / "package/6/helper/latest.json"
+        latest.rename(latest.with_name("1.0.json"))
+        add_package(self.ours_root, "6", "helper", {"helper.py": b"new"}, version="2.0", requires=["lvgl"])
+        self.board.features.add("lvgl")
+        self.session.omip_install(["meter"])
+        self.assertEqual(self.board.feature_probes, [(["lvgl", "machine.CAN"], False)])
+        self.assertEqual(self.on_board(), {"/lib/meter.py": b"", "/lib/helper.py": b"new"})
+
+    def test_packages_without_requirements_do_not_probe(self):
+        self.session.omip_install(["ourble"])
+        self.assertEqual(self.board.feature_probes, [])
 
 
 class NativeBuilds(Base):

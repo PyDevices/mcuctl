@@ -46,13 +46,23 @@ A package with a native module, as pygraphics has, goes on as the build for
 the board's architecture, read from the board's `sys.implementation._mpy`, and
 the output says so: `Installing pygraphics native, built for rv32imc (.mpy
 6.3)`. A board none fits gets the Python package, with `No native pygraphics
-for this MicroPython (...): installing the Python one`. If the Python files
-would replace or shadow a native `.mpy`, the install stops before writing
-anything. To let the Python version take over, name the package that supplies
-it and pass `--force`.
+for this MicroPython (...): installing the Python one`. If the install would
+replace a native `.mpy` with Python files or put a package folder ahead of it
+on MicroPython, it stops before writing anything. To allow the install, name
+the package that supplies the files and pass `--force`. On MicroPython, omip
+also warns when an existing package folder loads ahead of a newly installed
+same-named `.mpy`.
 
 On a microcontroller, omip also refuses packages marked desktop-only, such as
 `omnipython-desktop`. Use `--force` to allow them when testing.
+
+Packages can require a firmware module or an attribute such as `machine.CAN`.
+If a feature is missing, omip refuses a package you named or skips a dependency
+that needs it and installs the rest. Omip checks built-in, frozen and ROMFS
+modules for these features. Use `--force` to install despite missing features.
+
+On MicroPython ESP32 boards, omip warns when the largest free block of
+executable memory is smaller than a package needs. The install continues.
 
 To let the board install for itself, put `omip.py` on it:
 
