@@ -770,6 +770,26 @@ class WifiAccessTests(unittest.TestCase):
                 session.wifi_access_apply("disable", None, plan["sha256"])
                 self.assertEqual(board.files, {"/boot.py": ORIGINAL_BOOT.encode()})
 
+    def test_same_password_plans_no_replacement(self):
+        board = FakeBoard()
+        board.files["/webrepl_cfg.py"] = wifiboard.webrepl_cfg_text("p4wifi").encode()
+        plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
+        self.assertEqual(plan["paths"], ["/boot.py"])
+        self.assertNotIn("Replacing your WebREPL config", plan["diff"])
+
+    def test_fresh_board_plans_the_config_without_replacing(self):
+        board = FakeBoard()
+        plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
+        self.assertIn("/webrepl_cfg.py", plan["paths"])
+        self.assertNotIn("Replacing your WebREPL config", plan["diff"])
+
+    def test_same_password_with_legacy_backup_still_says_replacing(self):
+        board = FakeBoard()
+        board.files["/webrepl_cfg.py"] = wifiboard.webrepl_cfg_text("p4wifi").encode()
+        board.files["/webrepl_cfg.py.mcuctl-orig"] = b'PASS = "older"\n'
+        plan = self.serial_session(board).wifi_access_plan("enable", "p4wifi")
+        self.assertIn("Replacing your WebREPL config; the old one is not kept.", plan["diff"])
+
     def test_cli_explains_how_to_save_the_existing_password(self):
         board = FakeBoard()
         board.files["/webrepl_cfg.py"] = b'PASS = "theirs1"\n'

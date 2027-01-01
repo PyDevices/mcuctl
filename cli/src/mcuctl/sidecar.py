@@ -3402,7 +3402,10 @@ class Session:
                 wifiboard.unified_diff(shown(c["old"]), shown(c["new"]), c["path"], c["context"])
                 for c in changes
             )
-            if action == "enable" and password is not None and has_cfg:
+            replaces_cfg = not circuitpython and any(
+                c["path"] in (paths["cfg"], paths["backup"]) for c in changes
+            )
+            if action == "enable" and password is not None and has_cfg and replaces_cfg:
                 diff = "Replacing your WebREPL config; the old one is not kept.\n" + diff
         primary = wifiboard.SETTINGS_PATH if circuitpython else paths["boot"]
         main = next((c for c in changes if c["path"] == primary), None)
