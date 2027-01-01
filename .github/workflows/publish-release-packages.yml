@@ -18,7 +18,7 @@ on:
         required: true
         type: string
 
-# publishing-v5 needs contents:write (attach release assets) and
+# Release publishing needs contents:write (attach release assets) and
 # id-token:write (PyPI Trusted Publishing); a called workflow may not
 # exceed the caller's grant, so the ceiling is set here.
 permissions:
@@ -26,24 +26,8 @@ permissions:
   id-token: write
 
 jobs:
-  require-release-tag:
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    permissions: {}
-    steps:
-      - name: Match the dispatch ref to the requested release tag
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          RELEASE_TAG: ${{ inputs.release-ref }}
-        run: |
-          if [[ -z "$RELEASE_TAG" || "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
-            echo "::error::Select the requested release tag in Run workflow and enter the same tag in the input."
-            exit 1
-          fi
-
   publish:
-    needs: require-release-tag
-    uses: PyDevices/.github/.github/workflows/reusable-publish-release-packages.yml@publishing-v38
+    uses: PyDevices/.github/.github/workflows/reusable-publish-release-packages.yml@publishing-v42
     with:
       build-kind: pure-python
       distribution-name: mcuctl
@@ -76,6 +60,21 @@ jobs:
         with:
           skip-existing: true
 
+  verify:
+    permissions:
+      contents: read
+    needs: [publish, pypi]
+    if: >-
+      !cancelled() && needs.pypi.result == 'success'
+    uses: PyDevices/.github/.github/workflows/reusable-verify-release.yml@publishing-v42
+    with:
+      release-ref: v${{ needs.publish.outputs.version }}
+      distribution-names: mcuctl
+      import-smoke-command: python -c "import mcuctl"
+      expected-assets: |
+        *.whl
+        *.tar.gz
+
   report-pypi:
     # The coordinator's Release Health report went out with pypi "pending";
     # this fills in the outcome on the same row.
@@ -84,7 +83,7 @@ jobs:
       - pypi
     if: >-
       !cancelled() && needs.publish.outputs.pypi-publish == 'true'
-    uses: PyDevices/.github/.github/workflows/reusable-report-pypi-result.yml@publishing-v38
+    uses: PyDevices/.github/.github/workflows/reusable-report-pypi-result.yml@publishing-v42
     with:
       distribution-name: mcuctl
       version: ${{ needs.publish.outputs.version }}
