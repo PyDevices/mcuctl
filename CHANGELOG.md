@@ -1,3 +1,14 @@
+## v0.4.1.dev4 (2027-01-01)
+
+- Gate: count other jobs named gate or evaluate (#454)
+- omip: firmware requirements and package-folder shadowing (#453)
+- Gate: decide from events and never hold a runner while other checks wait (#452)
+- omip: keep completed packages after an interrupted install (#450)
+- omip: keep native modules and desktop-only packages as the board installer does (#449)
+- sidecar: reconfigure each stdio stream only if it can be (#447)
+- wifi enable: say a config is being replaced only when it is (#446)
+- Wi-Fi access: keep your existing WebREPL config (#443)
+
 ## v0.4.1.dev3 (2027-01-01)
 
 - omip: native installs on MicroPython v1.30.0 and later releases (#444)
