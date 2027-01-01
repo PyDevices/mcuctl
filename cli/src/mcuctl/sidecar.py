@@ -4788,7 +4788,7 @@ print(repr(_out))
         board as it was, and each package gets its record in
         ``.omip-installed``. ``omip_file`` also copies ``omip.py`` itself.
         ``force`` allows desktop-only packages on a microcontroller and lets a
-        named package replace a native module with Python.
+        named package replace a native module with Python or shadow it with a folder.
 
         On CircuitPython the files go through the CIRCUITPY drive when the
         computer can write it, and over the serial REPL when the board has
@@ -4954,7 +4954,7 @@ print(repr(_out))
 
             # Each package is laid out as its own `omip.install` would, so one
             # that names its own folder doesn't move where the others go.
-            planned_files: list[tuple[str, omip.PlannedFile]] = []
+            planned_files: list[tuple[str, str, omip.PlannedFile]] = []
             records: list[tuple[str, str, list[str]]] = []
             seen: set[str] = set()
             # Later apps can require a version of something an earlier walk already saw.
@@ -4981,7 +4981,10 @@ print(repr(_out))
                     if not (line.startswith("Skipping ") and line in logs):
                         logs.append(line)
                 # Keep the plan's layout and compare paths in the same form as installed records.
-                planned_files.extend((board_path(plan.dest(f), cwd), f) for f in plan.files)
+                planned_files.extend(
+                    (board_path(plan.dest(f), cwd), board_path(f.root.folder or plan.libs, cwd), f)
+                    for f in plan.files
+                )
                 records.extend(
                     (board_path(path, cwd), version, [board_path(file, cwd) for file in files])
                     for path, version, files in omip.records(plan)
@@ -4989,7 +4992,7 @@ print(repr(_out))
 
             asked = {names.get(spec.partition("@")[0], omip.record_name(spec.partition("@")[0])) for spec in specs}
             first_removals: list[str] = []
-            if circuitpython and any(dest == "/main.py" for dest, _ in planned_files):
+            if circuitpython and any(dest == "/main.py" for dest, _, _ in planned_files):
                 code = read("/code.py")
                 if code is not None and code not in self._CP_DEFAULT_CODE:
                     raise omip.OmipError(
@@ -5003,7 +5006,7 @@ print(repr(_out))
             units: list[dict[str, Any]] = []
             unit_of: dict[str, dict[str, Any]] = {}
             claimed = {file for _, _, files in records for file in files}
-            destinations = {dest for dest, _ in planned_files} | {path for path, _, _ in records}
+            destinations = {dest for dest, _, _ in planned_files} | {path for path, _, _ in records}
             for path, version, files in records:
                 old = read_record(path)
                 name = path.rpartition("/")[2]
@@ -5023,14 +5026,22 @@ print(repr(_out))
                 for f in files:
                     unit_of[f] = unit
 
-            def protect_native(path: str, name: str) -> None:
+            def protect_native(path: str, name: str, action: str = "replace") -> None:
                 if (not force or name not in asked) and omip.is_native_mpy(mpy_header(path)):
                     raise omip.OmipError(
-                        f"Installing {name} would replace native {path}. Install {name} with --force to allow it"
+                        f"Installing {name} would {action} native {path}. Install {name} with --force to allow it"
                     )
 
-            for dest, planned in planned_files:
+            checked_folders: set[tuple[str, str]] = set()
+            for dest, root, planned in planned_files:
                 name = planned.package.name if planned.package is not None else dest
+                if not circuitpython:
+                    # MicroPython imports a folder first, even without an initializer.
+                    parent = dest.rpartition("/")[0]
+                    while parent.startswith(root.rstrip("/") + "/") and (parent, name) not in checked_folders:
+                        protect_native(parent + ".mpy", name, "shadow")
+                        checked_folders.add((parent, name))
+                        parent = parent.rpartition("/")[0]
                 if dest.endswith(".py"):
                     protect_native(dest[:-3] + ".mpy", name)
                 if planned.short_hash and exists(dest, planned.short_hash):
@@ -5090,6 +5101,11 @@ print(repr(_out))
                     if present(folder) else [],
                     read_record, destinations, t.fs_isdir,
                 )
+                if not circuitpython:
+                    # Publishing can prune an old package's folder.
+                    for dest in dict.fromkeys(dest for dest, _, _ in planned_files if dest.endswith(".mpy")):
+                        if unit_of.get(dest, {}).get("name") not in skipped and t.fs_isdir(dest[:-4]):
+                            logs.append(f"Keeping {dest[:-4]}: it will load ahead of the newly installed .mpy")
                 self._sync_remote_fs(t)
             else:
                 skipped = None

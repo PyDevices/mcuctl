@@ -1174,6 +1174,27 @@ def native_mpy(arch: str, version: int = 6, sub: int = 3) -> int:
 
 
 class InstallProtection(Base):
+    def test_package_folder_cannot_shadow_native_module_until_forced(self):
+        native = b"M\x06\x2b\x1fxtensawin"
+        folder = self.board.root / "lib"
+        folder.mkdir()
+        (folder / "gifio.mpy").write_bytes(native)
+        add_package(self.ours_root, "6", "gifio", {"gifio/helpers/reader.py": b"python"})
+        with self.assertRaisesRegex(omip.OmipError, r"would shadow native /lib/gifio\.mpy.*--force"):
+            self.session.omip_install(["gifio"])
+        self.assertEqual(self.on_board(), {"/lib/gifio.mpy": native})
+        self.session.omip_install(["gifio"], force=True)
+        self.assertEqual(self.on_board()["/lib/gifio/helpers/reader.py"], b"python")
+
+    def test_folder_that_still_shadows_mpy_is_reported_after_install(self):
+        folder = self.board.root / "lib" / "gifio"
+        folder.mkdir(parents=True)
+        (folder / "reader.py").write_bytes(b"python")
+        add_package(self.ours_root, "6", "gifio", {"gifio.mpy": b"M\x06\x2b\x1fxtensawin"})
+        result = self.session.omip_install(["gifio"])
+        self.assertIn("Keeping /lib/gifio: it will load ahead of the newly installed .mpy", result["output"])
+        self.assertIn("/lib/gifio.mpy", self.on_board())
+
     def test_python_install_keeps_a_native_module_until_forced(self):
         self.board.mpy = native_mpy("xtensawin")
         native = b"M\x06\x2b\x1fxtensawin"
