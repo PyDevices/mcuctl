@@ -1230,11 +1230,11 @@ def build_circup_web_argv(
     return argv
 
 
-# Ensure UTF-8 stdio on Windows
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+# Ensure UTF-8 stdio on Windows. Each stream is checked on its own: a test
+# runner may swap one for an object without reconfigure().
+for _stream in (sys.stdout, sys.stderr, sys.stdin):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 #: The JSON-RPC channel. ``main()`` points it at the real stdout and sends
