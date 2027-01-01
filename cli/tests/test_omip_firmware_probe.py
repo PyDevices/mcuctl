@@ -107,6 +107,38 @@ class FirmwareProbe(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(ast.literal_eval(out.stdout.strip()), {"romworker": "1.0"})
 
+    def test_requirements_use_firmware_paths_and_restore_shadowing_modules(self):
+        libs = self.root / "lib"
+        libs.mkdir()
+        (libs / "local.py").write_text("ready = True\n")
+        (libs / "driver.py").write_text("only_in_lib = True\n")
+        (self.root / "firmware" / "driver.py").write_text("ready = True\n")
+        (self.root / "firmware" / "esp32.py").write_text(
+            "HEAP_EXEC = 1\n"
+            "def idf_heap_info(cap):\n"
+            " assert cap == HEAP_EXEC\n"
+            " return [(100000, 80000, 16000, 0), (90000, 60000, 39999, 0)]\n"
+        )
+        probe = _load_sidecar().Session._OMIP_REQUIREMENTS_PROBE.replace("'.frozen'", "'firmware'")
+        script = """
+import sys
+sys.path[0:0] = ['lib', 'firmware']
+import driver, local
+path = sys.path[:]
+""" + probe + """
+print(repr(_mcuctl_requirements(['sys.platform', 'driver.ready', 'driver.only_in_lib', 'local'], True)))
+assert sys.path == path
+assert sys.modules['driver'] is driver and sys.modules['local'] is local
+"""
+        for python in self.pythons():
+            with self.subTest(python=python):
+                out = subprocess.run([python, "-c", script], cwd=self.root, capture_output=True, text=True, timeout=60)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                features, heap = ast.literal_eval(out.stdout.strip())
+                self.assertEqual(features, {"sys.platform": True, "driver.ready": True,
+                                            "driver.only_in_lib": False, "local": False})
+                self.assertEqual(heap, 39999)
+
 
 if __name__ == "__main__":
     unittest.main()

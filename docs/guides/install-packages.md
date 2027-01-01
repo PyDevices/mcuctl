@@ -56,6 +56,14 @@ same-named `.mpy`.
 On a microcontroller, omip also refuses packages marked desktop-only, such as
 `omnipython-desktop`. Use `--force` to allow them when testing.
 
+Packages can require a firmware module or an attribute such as `machine.CAN`.
+If a feature is missing, omip refuses a package you named or skips a dependency
+that needs it and installs the rest. Omip checks built-in, frozen and ROMFS
+modules for these features. Use `--force` to install despite missing features.
+
+On MicroPython ESP32 boards, omip warns when the largest free block of
+executable memory is smaller than a package needs. The install continues.
+
 To let the board install for itself, put `omip.py` on it:
 
 ```bash

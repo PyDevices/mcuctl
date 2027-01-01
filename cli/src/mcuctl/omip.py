@@ -110,6 +110,15 @@ class PlannedFile:
 
 
 @dataclass
+class RequirementScan:
+    """Board features and heap to ask about after reading the package tree."""
+
+    features: set[str] = field(default_factory=set)
+    heap: bool = False
+    visited: set[tuple] = field(default_factory=set)
+
+
+@dataclass
 class Plan:
     """What `walk` found for one package, laid out as ``omip.install`` on a board would.
 
@@ -163,6 +172,12 @@ class Plan:
     object_repr: Optional[str] = None
     platform: str = ""
     force: bool = False
+    requested: set[str] = field(default_factory=set)
+    missing_features: set[str] = field(default_factory=set)
+    requirement_scan: Optional[RequirementScan] = None
+    features: dict[str, bool] = field(default_factory=dict)
+    exec_heap: Optional[int] = None
+    read_json: Callable[[str], Optional[dict]] = field(default_factory=lambda: _read_json)
     _empty_packages: list[Package] = field(default_factory=list, init=False, repr=False)
 
     @property
@@ -449,7 +464,7 @@ def look_up(plan: Plan, spec: str, version: Optional[str], indexes: list[str]):
     for index in indexes:
         channel = f"{plan.cp_major}.x" if index == ADAFRUIT and plan.circuitpython else plan.channel
         try:
-            body = _read_json(f"{index}/package/{channel}/{spec}/{version or 'latest'}.json")
+            body = plan.read_json(f"{index}/package/{channel}/{spec}/{version or 'latest'}.json")
         except OmipError:
             if index != UPSTREAM or plan.firmware is None:
                 raise
@@ -500,7 +515,7 @@ def board_config_for_here(plan: Plan, spec: str, version: Optional[str], indexes
         # Board configs nobody has run on a board yet, looked in only to say so.
         untested_index = INDEX + "/untested"
         try:
-            untested = _read_json(f"{untested_index}/package/{plan.channel}/{twin}/{version or 'latest'}.json")
+            untested = plan.read_json(f"{untested_index}/package/{plan.channel}/{twin}/{version or 'latest'}.json")
         except OmipError:
             untested = None
         if untested:
@@ -588,10 +603,11 @@ def check_needs(plan: Plan) -> None:
     runs is the firmware's when it froze the package in and that copy comes
     first, omnipython-stock's when that stands in, and otherwise the index's.
     """
-    if not plan.needs:
+    needs = [need for need in plan.needs if need[2] not in plan.missing_features]
+    if not needs:
         return
     firmware = (plan.firmware_packages(plan.libs) if plan.firmware_packages else None) or {}
-    for who, who_version, spec, need in plan.needs:
+    for who, who_version, spec, need in needs:
         try:
             version_key(need)
         except ValueError:
@@ -628,6 +644,28 @@ def check_needs(plan: Plan) -> None:
         raise OmipError(wanted + f"The newest {spec} on {where} is {have or 'of no known version'}")
 
 
+def _allows_requirements(plan: Plan, asked: str, spec: str, body: dict, dependency: bool) -> bool:
+    features = () if plan.force else body.get("requires", ())
+    heap = body.get("exec_heap") if not plan.circuitpython and plan.platform == "esp32" else None
+    scan = plan.requirement_scan
+    if scan is not None:
+        scan.features.update(features)
+        scan.heap |= bool(heap)
+        return True
+    for feature in features:
+        if not plan.features[feature]:
+            if dependency and asked not in plan.requested and spec not in plan.requested:
+                plan.logs.append(f"Skipping {spec}: it needs {feature}, which this board lacks")
+                plan.missing_features.update((asked, spec))
+                return False
+            raise OmipError(f"{spec} needs {feature}, which this board lacks. Use --force to install anyway")
+    if heap and plan.exec_heap is not None and plan.exec_heap < heap:
+        plan.logs.append(
+            f"Warning: {spec} needs {heap} bytes of executable heap; largest free block is {plan.exec_heap} bytes"
+        )
+    return True
+
+
 def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owner: Optional[Root] = None) -> Optional[str]:
     """Add the files of ``spec``, and of everything it needs, to ``plan``.
 
@@ -638,8 +676,28 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
         The name ``spec``'s record goes by, or None when nothing of it is
         installed (the firmware or a stock package has it).
     """
-    if spec in plan.seen:
+    scan = plan.requirement_scan
+    if scan is not None:
+        # Skipping a branch can expose another version or index of a package
+        # that the first visit would have hidden.
+        key = (spec, version, tuple(indexes), plan.libs, owner is None, not plan.roots)
+        if key in scan.visited or (spec in plan.seen and not scan.features):
+            return plan.names.get(spec)
+        scan.visited.add(key)
+    elif spec in plan.seen:
         return plan.names.get(spec)
+    try:
+        return _walk(plan, spec, version, indexes, owner)
+    except OmipError:
+        # A branch with an unmet requirement can hide a missing package.
+        # Resolve errors on the second walk once the board's features are known.
+        if scan is None or not scan.features:
+            raise
+        return None
+
+
+def _walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owner: Optional[Root]) -> Optional[str]:
+    dependency = bool(plan.roots)
     if plan.roots and skip_for_stock(plan, spec):
         return None
     plan.seen.add(spec)
@@ -662,7 +720,7 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
             return package.name
         if not spec.endswith(".json"):
             url = url.rstrip("/") + "/package.json"
-        body = _read_json(url)
+        body = plan.read_json(url)
         if body is None:
             raise OmipError(f"Package not found: {url}")
         base = url.rpartition("/")[0]
@@ -683,9 +741,7 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
         "unix", "linux", "darwin", "freebsd", "win32", "android", "webassembly", "emscripten",
     ):
         raise OmipError(f"{spec} is desktop-only and cannot be installed on {plan.platform}. Use --force to allow it")
-    plan.names[asked] = plan.names[spec] = package.name
     package.version = body.get("version") or package.version
-    plan.versions[spec] = (package.version, source)
     folder = body.get("target")
     if folder:
         # Its own folder: what it needs is a root of its own, bound for the library folder.
@@ -697,10 +753,9 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
             plan.libs = libs_for_app(plan.target)
     hashes = list(body.get("hashes", ()))
     urls = list(body.get("urls", ()))
-    if not hashes and not urls and "native" not in body and "native_v2" not in body:
-        # A manifest with no payload can replace an older record that owned files.
-        plan._empty_packages.append(package)
-    if not folder and skip_stand_in(plan, spec, body.get("stands_in_for")):
+    empty = not hashes and not urls and "native" not in body and "native_v2" not in body
+    stand_in = not folder and skip_stand_in(plan, spec, body.get("stands_in_for"))
+    if stand_in:
         hashes = urls = []
     elif not folder:
         if "native" in body or "native_v2" in body:
@@ -713,6 +768,15 @@ def walk(plan: Plan, spec: str, version: Optional[str], indexes: list[str], owne
         elif drop:
             hashes = [h for h in hashes if not in_modules(h[0], drop)]
             urls = [u for u in urls if not in_modules(u[0], drop)]
+    if (hashes or urls or (empty and not stand_in)) and not _allows_requirements(plan, asked, spec, body, dependency):
+        if plan.roots[-1] is entry:
+            plan.roots.pop()
+        return None
+    plan.names[asked] = plan.names[spec] = package.name
+    plan.versions[spec] = (package.version, source)
+    if empty:
+        # A manifest with no payload can replace an older record that owned files.
+        plan._empty_packages.append(package)
     for path, short_hash in hashes:
         plan.files.append(PlannedFile(path, f"{source}/file/{short_hash[:2]}/{short_hash}", short_hash, owner, package))
     # A URL file whose sha256 the package gives is left alone when the copy there matches.
