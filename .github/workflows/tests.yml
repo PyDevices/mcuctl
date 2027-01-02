@@ -20,7 +20,7 @@ permissions:
 jobs:
   # A Release pull request gets this check in place of the tests below.
   release:
-    uses: PyDevices/.github/.github/workflows/reusable-release-pr-check.yml@publishing-v42
+    uses: PyDevices/.github/.github/workflows/reusable-release-pr-check.yml@publishing-v43
     with:
       release-files: |
         .claude-plugin/marketplace.json
