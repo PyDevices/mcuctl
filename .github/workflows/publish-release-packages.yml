@@ -27,7 +27,7 @@ permissions:
 
 jobs:
   publish:
-    uses: PyDevices/.github/.github/workflows/reusable-publish-release-packages.yml@publishing-v43
+    uses: PyDevices/.github/.github/workflows/reusable-publish-release-packages.yml@publishing-v44
     with:
       build-kind: pure-python
       distribution-name: mcuctl
@@ -66,7 +66,7 @@ jobs:
     needs: [publish, pypi]
     if: >-
       !cancelled() && needs.pypi.result == 'success'
-    uses: PyDevices/.github/.github/workflows/reusable-verify-release.yml@publishing-v43
+    uses: PyDevices/.github/.github/workflows/reusable-verify-release.yml@publishing-v44
     with:
       release-ref: v${{ needs.publish.outputs.version }}
       distribution-names: mcuctl
@@ -83,7 +83,7 @@ jobs:
       - pypi
     if: >-
       !cancelled() && needs.publish.outputs.pypi-publish == 'true'
-    uses: PyDevices/.github/.github/workflows/reusable-report-pypi-result.yml@publishing-v43
+    uses: PyDevices/.github/.github/workflows/reusable-report-pypi-result.yml@publishing-v44
     with:
       distribution-name: mcuctl
       version: ${{ needs.publish.outputs.version }}
