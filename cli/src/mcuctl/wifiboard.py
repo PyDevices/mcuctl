@@ -117,19 +117,20 @@ except Exception:
  pass
 try:
  import network
- try:
-  _r['hostname']=network.hostname()
- except Exception:
-  pass
- _w=network.WLAN(network.STA_IF)
- if _w.active() and _w.isconnected():
-  _r['ip']=_w.ifconfig()[0]
- del _w
+ _r['hostname']=network.hostname()
 except Exception:
  pass
 try:
- import webrepl
- _r['webrepl']=bool(getattr(webrepl,'listen_s',None))
+ # On P4, WLAN() can start ESP-Hosted before the board configures its SDIO pins.
+ if not _r.get('machine','').endswith(' with ESP32-P4'):
+  _w=network.WLAN(network.STA_IF)
+  if _w.active() and _w.isconnected():
+   _r['ip']=_w.ifconfig()[0]
+  del _w
+except Exception:
+ pass
+try:
+ _r['webrepl']=bool(getattr(sys.modules.get('webrepl'),'listen_s',None))
 except Exception:
  _r['webrepl']=False
 print(repr(_r))

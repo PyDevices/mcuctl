@@ -6,7 +6,7 @@
 
 Remembered boards live in ``~/.mcuctl/config.json`` under ``wifiBoards``,
 keyed by the board's ``machine.unique_id()`` in hex. A serial connection to a
-board whose Wi-Fi is up records its address there, so the Wi-Fi connect list
+board that reports a Wi-Fi address records it there, so the Wi-Fi connect list
 can offer it by name afterwards. Every address a board is reached at (an IP, a
 ``NAME.local``) is kept in the entry's ``addresses``, so its password works at
 each one; ``ip`` stays the Wi-Fi address the board reported.
@@ -62,8 +62,8 @@ def remember(identity: dict[str, Any], *, address: Optional[str] = None) -> Opti
     """Record what a connect found. Returns the stored entry, or None.
 
     ``identity`` is the sidecar's ``board`` result. Over serial it carries the
-    board's ``ip`` when Wi-Fi is up. Over Wi-Fi ``address`` is the ws:// device
-    that just worked, so a board reached by a typed address is remembered too.
+    board's ``ip`` when the probe reports it. Over Wi-Fi ``address`` is the ws://
+    device that just worked, so a board reached by a typed address is remembered too.
     """
     uid = str(identity.get("uid") or "").strip().lower()
     if not uid:
