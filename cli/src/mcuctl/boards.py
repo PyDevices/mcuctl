@@ -62,8 +62,8 @@ def remember(identity: dict[str, Any], *, address: Optional[str] = None) -> Opti
     """Record what a connect found. Returns the stored entry, or None.
 
     ``identity`` is the sidecar's ``board`` result. Over serial it carries the
-    board's ``ip`` if it can be read passively. Over Wi-Fi ``address`` is the ws:// device
-    that just worked, so a board reached by a typed address is remembered too.
+    board's ``ip`` when the probe reports it. Over Wi-Fi ``address`` is the ws://
+    device that just worked, so a board reached by a typed address is remembered too.
     """
     uid = str(identity.get("uid") or "").strip().lower()
     if not uid:

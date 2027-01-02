@@ -3239,7 +3239,7 @@ class Session:
     # --- Wi-Fi access: identity, boot.py, discovery ---
 
     def wifi_status(self) -> dict[str, Any]:
-        """The board's identity and its Wi-Fi address if it can be read passively."""
+        """The board's identity and its Wi-Fi address when the probe can read it."""
         self._require_micropython("wifi_status")
 
         def op(t):
@@ -3618,7 +3618,7 @@ class Session:
                 identity = wifiboard.parse_identity(t.exec(wifiboard.IDENTITY_CODE))
                 if identity:
                     if result["ip"]:
-                        identity["ip"] = result["ip"]
+                        identity.setdefault("ip", result["ip"])
                     self.board_identity = identity
                     result["board"] = identity
             elif now and action == "disable":

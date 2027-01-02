@@ -102,9 +102,7 @@ SETTINGS_KEYS = ("CIRCUITPY_WIFI_SSID", "CIRCUITPY_WIFI_PASSWORD", "CIRCUITPY_WE
 # --------------------------------------------------------------------------
 
 #: One exec over the raw REPL. Prints a single ``repr(dict)`` line. Reads no
-#: file, so ``secrets.py`` is never touched. Only read a station address where
-#: getting its handle leaves the radio alone. Importing network does not prove
-#: the driver is up, and on ESP32 even retrieving a WLAN handle initializes it.
+#: file, so ``secrets.py`` is never touched.
 IDENTITY_CODE = """\
 _r={}
 try:
@@ -123,8 +121,8 @@ try:
 except Exception:
  pass
 try:
- # On ESP8266 and CYW43, WLAN only returns a static handle.
- if sys.platform == 'esp8266' or network.WLAN.__name__ == 'CYW43':
+ # On P4, WLAN() can start ESP-Hosted before the board configures its SDIO pins.
+ if not _r.get('machine','').endswith(' with ESP32-P4'):
   _w=network.WLAN(network.STA_IF)
   if _w.active() and _w.isconnected():
    _r['ip']=_w.ifconfig()[0]

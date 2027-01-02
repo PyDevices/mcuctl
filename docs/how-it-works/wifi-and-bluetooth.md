@@ -62,10 +62,10 @@ session spawned from WSL can't see your Linux environment or home folder. The
 session keeps it in memory for reconnects, and the activity log redacts it.
 
 **Discovery.** On MicroPython, connect reads the board's uid and hostname when
-available. The IP appears only on ports where mcuctl can read it without starting
-the radio, including ESP8266 and boards with CYW43. On ESP32, a serial connect
-can omit the IP even when Wi-Fi is up. **Enable Wi-Fi access** on MicroPython
-reports the IP from its own join.
+available, and reports the Wi-Fi address of an active, connected station.
+On ESP32-P4, a USB connection omits the Wi-Fi address so the probe leaves the
+hosted radio alone. You can still connect over WebREPL using a saved or known
+address. **Enable Wi-Fi access** on MicroPython reports the IP from its own join.
 A `NAME.local` lookup asks the OS resolver first and then sends its own
 mDNS query ([`cli/src/mcuctl/mdns.py`](../../cli/src/mcuctl/mdns.py), standard library only); the lookup runs in
 the session, which on WSL is the Windows Python.

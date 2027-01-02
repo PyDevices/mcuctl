@@ -322,21 +322,30 @@ class SettingsTomlTests(unittest.TestCase):
 
 
 class IdentityProbeTests(unittest.TestCase):
-    def test_no_wlan_construction_on_connect(self):
+    def test_p4_never_constructs_wlan(self):
         script = """
 import sys
 sys.path.insert(0, ".")
+class BoardSys:
+ implementation=type("Implementation", (), {{ "_machine": {machine!r} }})()
+ modules=sys.modules
+sys.modules["sys"]=BoardSys()
 assert "network" not in sys.modules
 {prelude}
 {probe}
 {probe}
 """
-        # CI always covers CPython. Use the same optional Unix binaries as the
-        # convert-secrets round trip to check the two board interpreters locally.
+        # CI always covers CPython. The same optional binaries as the
+        # convert-secrets tests exercise the probe on both board interpreters.
         binaries = (
             sys.executable,
             os.environ.get("OMNIPYTHON_MICROPYTHON"),
             os.environ.get("OMNIPYTHON_CIRCUITPYTHON"),
+        )
+        machines = (
+            "Generic ESP32P4 module with ESP32-P4",
+            "Generic ESP32P4 module with pre revision 3 chip and ESP32C6 hosted WIFI with ESP32-P4",
+            "Waveshare ESP32-P4-WIFI6-DEV-KIT, USB device on H2 with ESP32-P4",
         )
         with tempfile.TemporaryDirectory() as folder:
             Path(folder, "network.py").write_text(
@@ -348,31 +357,39 @@ assert "network" not in sys.modules
                 ' raise RuntimeError("radio must stay untouched")\n',
                 encoding="utf-8",
             )
-            Path(folder, "webrepl.py").write_text(
-                'import network\nnetwork.WLAN(network.STA_IF)\n',
-                encoding="utf-8",
-            )
+            Path(folder, "webrepl.py").write_text("listen_s = object()\n", encoding="utf-8")
             for binary in filter(None, binaries):
-                for prelude in ("", "import network"):
-                    with self.subTest(binary=binary, network_preloaded=bool(prelude)):
-                        proc = subprocess.run(
-                            [binary, "-c", script.format(prelude=prelude, probe=wifiboard.IDENTITY_CODE)],
-                            cwd=folder,
-                            capture_output=True,
-                            text=True,
-                            timeout=10,
-                            check=True,
-                        )
-                        self.assertNotIn("WLAN constructed", proc.stdout)
-                        identity = wifiboard.parse_identity(proc.stdout)
-                        self.assertEqual(identity["hostname"], "test-board")
-                        self.assertNotIn("ip", identity)
-                        self.assertFalse(identity["webrepl"])
+                for machine in machines:
+                    for running in (False, True):
+                        with self.subTest(binary=binary, machine=machine, webrepl_started=running):
+                            proc = subprocess.run(
+                                [binary, "-c", script.format(
+                                    machine=machine, prelude="import network,webrepl" if running else "",
+                                    probe=wifiboard.IDENTITY_CODE,
+                                )],
+                                cwd=folder,
+                                capture_output=True,
+                                text=True,
+                                timeout=10,
+                                check=True,
+                            )
+                            self.assertNotIn("WLAN constructed", proc.stdout)
+                            identity = wifiboard.parse_identity(proc.stdout)
+                            self.assertEqual(identity["machine"], machine)
+                            self.assertEqual(identity["hostname"], "test-board")
+                            self.assertNotIn("ip", identity)
+                            self.assertEqual(identity["webrepl"], running)
 
-    def test_passive_wlan_only_reports_an_active_connected_station(self):
+    def test_other_boards_report_an_active_connected_station(self):
         wlan = mock.Mock()
         wlan.ifconfig.return_value = ("192.0.2.7",)
-        for platform, driver in (("esp8266", "WLAN"), ("rp2", "CYW43"), ("pyboard", "CYW43")):
+        for machine, driver in (
+            ("ESP32 module with ESP32", "WLAN"),
+            ("ESP32S3 module with ESP32-S3", "WLAN"),
+            ("ESP module with ESP8266", "WLAN"),
+            ("Raspberry Pi Pico W with RP2040", "CYW43"),
+            ("Arduino GIGA R1 with STM32H747", "CYW43"),
+        ):
             get_wlan = mock.Mock(__name__=driver, return_value=wlan)
             network = mock.Mock(WLAN=get_wlan, STA_IF=0, hostname=lambda: "board")
             modules = {"network": network, "webrepl": mock.Mock(listen_s=object())}
@@ -381,20 +398,22 @@ assert "network" not in sys.modules
                 (True, False, None),
                 (True, True, "192.0.2.7"),
             ):
-                with self.subTest(platform=platform, active=active, connected=connected):
+                with self.subTest(machine=machine, active=active, connected=connected):
                     wlan.reset_mock()
+                    get_wlan.reset_mock()
                     wlan.active.return_value = active
                     wlan.isconnected.return_value = connected
                     stdout = io.StringIO()
                     with (
                         mock.patch.dict(sys.modules, modules),
-                        mock.patch.object(sys, "platform", platform),
+                        mock.patch.object(sys.implementation, "_machine", machine, create=True),
                         contextlib.redirect_stdout(stdout),
                     ):
                         exec(wifiboard.IDENTITY_CODE, {})
                     identity = wifiboard.parse_identity(stdout.getvalue())
                     self.assertEqual(identity.get("ip"), expected)
                     self.assertTrue(identity["webrepl"])
+                    get_wlan.assert_called_once_with(network.STA_IF)
                     wlan.active.assert_called_once_with()
                     if expected:
                         wlan.ifconfig.assert_called_once_with()
